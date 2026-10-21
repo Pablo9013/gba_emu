@@ -8,6 +8,8 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'save_states.dart';
+
 class GameFiles {
   GameFiles({required this.rom, required this.save, required this.stateDir});
 
@@ -17,7 +19,9 @@ class GameFiles {
 
   String get name => p.basenameWithoutExtension(rom.path);
 
-  File stateSlot(int slot) => File(p.join(stateDir.path, '$name.ss$slot'));
+  /// Save-state slots (auto + 4 manual) for this game.
+  SaveStateManager get states =>
+      SaveStateManager(stateDir: stateDir, gameName: name);
 }
 
 class GameLibrary {

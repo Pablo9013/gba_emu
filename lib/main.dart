@@ -88,9 +88,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
     if (mounted) _play(game);
   }
 
-  Future<void> _play(GameFiles game) async {
+  Future<void> _play(GameFiles game, {bool resume = false}) async {
     await Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => EmulatorScreen(game: game)),
+      MaterialPageRoute<void>(
+        builder: (_) => EmulatorScreen(game: game, resume: resume),
+      ),
     );
     await _refresh();
   }
@@ -118,9 +120,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
               itemCount: _games.length,
               itemBuilder: (context, i) {
                 final game = _games[i];
+                final canResume = game.states.hasAutoSave();
                 return ListTile(
                   leading: const Icon(Icons.videogame_asset_outlined),
                   title: Text(game.name),
+                  subtitle: canResume ? const Text('Has a resume point') : null,
+                  trailing: canResume
+                      ? TextButton(
+                          onPressed: () => _play(game, resume: true),
+                          child: const Text('Resume'),
+                        )
+                      : null,
                   onTap: () => _play(game),
                 );
               },

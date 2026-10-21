@@ -8,8 +8,16 @@ runs on its own native thread inside the bridge; Dart only talks to it through a
 thread-safe command API, pulling finished frames from a triple buffer once per
 vsync. Audio plays through **Oboe** (low-latency), resampled from mGBA's
 32,768 Hz output to the device rate, and audio consumption drives emulation
-timing at 1.0x. Milestones 2–6 (save-state thumbnails, controllers, layout
-editor, cheats, ROM patching) are next.
+timing at 1.0x.
+
+**Milestone 2 (done): save states + fast-forward.** Five slots per game (an auto
+slot plus four manual), each with a PNG thumbnail (rendered from the framebuffer
+in Dart) and a timestamp, shown in a grid. The auto slot is written when you
+background or leave a game, and the library offers **Resume**. Fast-forward has
+2×/3×/4×/max speeds, a toggle and a hold button, audio muted while fast, and its
+speed no longer depends on the display refresh rate.
+
+Milestones 3–6 (controllers, layout editor, cheats, ROM patching) are next.
 
 ```
 lib/
@@ -141,11 +149,10 @@ LD_LIBRARY_PATH=build/tsan ./build/tsan/bridge_smoke_test build/test.gba build
 
 ## Known limits of v0.5 so far
 
-- Fast-forward is still a simple 3× multiplier from the menu; the proper speed
-  options (2×/3×/4×/max, hold-to-FF) land in Milestone 2. It no longer depends
-  on the display refresh rate — the emulation thread paces itself.
-- Save-state thumbnails, physical controllers, the layout editor, cheats and
-  ROM patching are Milestones 2–6.
+- Physical controllers, the on-screen layout editor, cheats and ROM patching are
+  Milestones 3–6.
+- Save-state thumbnails are rendered from the last displayed frame, so they
+  match the save within a frame or two.
 
 ## License notes
 

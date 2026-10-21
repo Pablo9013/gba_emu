@@ -287,6 +287,9 @@ static void* emuThreadMain(void* arg) {
 			break;
 		}
 		if (state == RS_PAUSED) {
+			// Run anything queued before idling (e.g. an auto-save state the UI
+			// requested just before backgrounding the app).
+			drainCommands(emu);
 			if (audioOk) {
 				audio_backend_pause(emu->audio);
 			}
