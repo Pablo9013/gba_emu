@@ -1,4 +1,9 @@
 // Dart wrapper over native/gba_bridge.h via dart:ffi.
+//
+// v0.5: the core runs on its own native emulation thread. This class is a thin,
+// synchronous shim over the thread-safe C API — it never blocks the UI isolate.
+// Video is pulled once per vsync with [nextFrame]; state-save/load results come
+// back through [pollEvent].
 
 import 'dart:ffi';
 import 'dart:io';
@@ -20,20 +25,51 @@ abstract final class GbaButton {
   static const l = 1 << 9;
 }
 
+/// Command codes for [GbaCore.request], matching GBA_CMD_* in gba_bridge.h.
+abstract final class GbaCmd {
+  static const saveState = 1;
+  static const loadState = 2;
+  static const reset = 3;
+}
+
+/// Result of a completed command (see [GbaCore.pollEvent]).
+class GbaEvent {
+  const GbaEvent(this.id, this.cmd, this.ok);
+  final int id;
+  final int cmd;
+  final bool ok;
+}
+
 final class _GbaEmu extends Opaque {}
+
+final class _NativeEvent extends Struct {
+  @Uint32()
+  external int id;
+  @Int32()
+  external int cmd;
+  @Int32()
+  external int ok;
+}
 
 typedef _CreateC = Pointer<_GbaEmu> Function();
 typedef _VoidEmuC = Void Function(Pointer<_GbaEmu>);
 typedef _VoidEmu = void Function(Pointer<_GbaEmu>);
 typedef _PathC = Int32 Function(Pointer<_GbaEmu>, Pointer<Utf8>);
 typedef _Path = int Function(Pointer<_GbaEmu>, Pointer<Utf8>);
-typedef _FramebufferC = Pointer<Uint32> Function(Pointer<_GbaEmu>);
-typedef _SetKeysC = Void Function(Pointer<_GbaEmu>, Uint32);
-typedef _SetKeys = void Function(Pointer<_GbaEmu>, int);
 typedef _IntEmuC = Int32 Function(Pointer<_GbaEmu>);
 typedef _IntEmu = int Function(Pointer<_GbaEmu>);
-typedef _ReadAudioC = Size Function(Pointer<_GbaEmu>, Pointer<Int16>, Size);
-typedef _ReadAudio = int Function(Pointer<_GbaEmu>, Pointer<Int16>, int);
+typedef _SetKeysC = Void Function(Pointer<_GbaEmu>, Uint32);
+typedef _SetKeys = void Function(Pointer<_GbaEmu>, int);
+typedef _SetSpeedC = Int32 Function(Pointer<_GbaEmu>, Float);
+typedef _SetSpeed = int Function(Pointer<_GbaEmu>, double);
+typedef _SetIntC = Int32 Function(Pointer<_GbaEmu>, Int32);
+typedef _SetInt = int Function(Pointer<_GbaEmu>, int);
+typedef _RequestC = Int32 Function(Pointer<_GbaEmu>, Int32, Pointer<Utf8>, Uint32);
+typedef _Request = int Function(Pointer<_GbaEmu>, int, Pointer<Utf8>, int);
+typedef _PollC = Int32 Function(Pointer<_GbaEmu>, Pointer<_NativeEvent>);
+typedef _Poll = int Function(Pointer<_GbaEmu>, Pointer<_NativeEvent>);
+typedef _AcquireC = Pointer<Uint32> Function(Pointer<_GbaEmu>, Pointer<Uint32>);
+typedef _Acquire = Pointer<Uint32> Function(Pointer<_GbaEmu>, Pointer<Uint32>);
 typedef _TitleC = Pointer<Utf8> Function(Pointer<_GbaEmu>);
 typedef _FrameCountC = Uint32 Function(Pointer<_GbaEmu>);
 
@@ -55,91 +91,121 @@ class _Bindings {
         loadRom = lib.lookupFunction<_PathC, _Path>('gba_load_rom'),
         loadSave = lib.lookupFunction<_PathC, _Path>('gba_load_save'),
         loadBios = lib.lookupFunction<_PathC, _Path>('gba_load_bios'),
-        reset = lib.lookupFunction<_VoidEmuC, _VoidEmu>('gba_reset'),
-        runFrame = lib.lookupFunction<_VoidEmuC, _VoidEmu>('gba_run_frame'),
-        framebuffer = lib.lookupFunction<_FramebufferC, _FramebufferC>('gba_framebuffer'),
+        start = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_start'),
+        pause = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_pause'),
+        resume = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_resume'),
+        stop = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_stop'),
         setKeys = lib.lookupFunction<_SetKeysC, _SetKeys>('gba_set_keys'),
-        audioSampleRate = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_audio_sample_rate'),
-        readAudio = lib.lookupFunction<_ReadAudioC, _ReadAudio>('gba_read_audio'),
-        saveState = lib.lookupFunction<_PathC, _Path>('gba_save_state'),
-        loadState = lib.lookupFunction<_PathC, _Path>('gba_load_state'),
+        setSpeed = lib.lookupFunction<_SetSpeedC, _SetSpeed>('gba_set_speed'),
+        setUnthrottled = lib.lookupFunction<_SetIntC, _SetInt>('gba_set_unthrottled'),
+        request = lib.lookupFunction<_RequestC, _Request>('gba_request'),
+        pollEvent = lib.lookupFunction<_PollC, _Poll>('gba_poll_event'),
+        acquireFrame = lib.lookupFunction<_AcquireC, _Acquire>('gba_acquire_frame'),
         gameTitle = lib.lookupFunction<_TitleC, _TitleC>('gba_game_title'),
-        frameCount = lib.lookupFunction<_FrameCountC, _IntEmu>('gba_frame_count');
+        frameCount = lib.lookupFunction<_FrameCountC, _IntEmu>('gba_frame_count'),
+        audioSampleRate = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_audio_sample_rate');
 
   final _CreateC create;
   final _VoidEmu destroy;
   final _Path loadRom;
   final _Path loadSave;
   final _Path loadBios;
-  final _VoidEmu reset;
-  final _VoidEmu runFrame;
-  final _FramebufferC framebuffer;
+  final _IntEmu start;
+  final _IntEmu pause;
+  final _IntEmu resume;
+  final _IntEmu stop;
   final _SetKeys setKeys;
-  final _IntEmu audioSampleRate;
-  final _ReadAudio readAudio;
-  final _Path saveState;
-  final _Path loadState;
+  final _SetSpeed setSpeed;
+  final _SetInt setUnthrottled;
+  final _Request request;
+  final _Poll pollEvent;
+  final _Acquire acquireFrame;
   final _TitleC gameTitle;
   final _IntEmu frameCount;
+  final _IntEmu audioSampleRate;
 }
 
 final _Bindings _bindings = _Bindings(_openBridge());
 
-/// One emulated Game Boy Advance. Call [dispose] when done.
+/// One emulated Game Boy Advance running on a native thread. Call [dispose]
+/// when done (it stops the thread and frees everything).
 class GbaCore {
   GbaCore() : _emu = _bindings.create() {
     if (_emu == nullptr) {
       throw StateError('gba_create failed');
     }
-    _pixels = _bindings
-        .framebuffer(_emu)
-        .cast<Uint8>()
-        .asTypedList(screenWidth * screenHeight * 4);
+    _seqOut = calloc<Uint32>();
+    _event = calloc<_NativeEvent>();
   }
 
   static const screenWidth = 240;
   static const screenHeight = 160;
+  static const _pixelBytes = screenWidth * screenHeight * 4;
 
   /// GBA refresh rate: 16.78 MHz / 280,896 cycles per frame.
   static const framesPerSecond = 59.7275;
 
   final Pointer<_GbaEmu> _emu;
-  late final Uint8List _pixels;
+  late final Pointer<Uint32> _seqOut;
+  late final Pointer<_NativeEvent> _event;
   bool _disposed = false;
 
-  /// Live RGBA8888 view of the screen. It changes on every [runFrame];
-  /// copy it before handing it to anything asynchronous.
-  Uint8List get pixels => _pixels;
-
+  // Loading (call while stopped). True on success (native GBA_OK == 0).
   bool loadRom(String path) => _withPath(path, _bindings.loadRom);
   bool loadSave(String path) => _withPath(path, _bindings.loadSave);
   bool loadBios(String path) => _withPath(path, _bindings.loadBios);
-  bool saveState(String path) => _withPath(path, _bindings.saveState);
-  bool loadState(String path) => _withPath(path, _bindings.loadState);
 
-  void reset() => _bindings.reset(_check());
-  void runFrame() => _bindings.runFrame(_check());
+  // Emulation-thread control. True on success.
+  bool start() => _bindings.start(_check()) == 0;
+  bool pause() => _bindings.pause(_check()) == 0;
+  bool resume() => _bindings.resume(_check()) == 0;
+  bool stop() => _bindings.stop(_check()) == 0;
+
   void setKeys(int buttons) => _bindings.setKeys(_check(), buttons);
+  void setSpeed(double multiplier) => _bindings.setSpeed(_check(), multiplier);
+  void setUnthrottled(bool on) => _bindings.setUnthrottled(_check(), on ? 1 : 0);
+
+  /// Queues a [GbaCmd]; the result arrives via [pollEvent] with the same [id].
+  bool request(int cmd, {String? path, required int id}) {
+    final native = (path ?? '').toNativeUtf8();
+    try {
+      return _bindings.request(_check(), cmd, native, id) == 0;
+    } finally {
+      malloc.free(native);
+    }
+  }
+
+  /// Returns one completed command result, or null if none are pending.
+  GbaEvent? pollEvent() {
+    if (_bindings.pollEvent(_check(), _event) != 1) {
+      return null;
+    }
+    final e = _event.ref;
+    return GbaEvent(e.id, e.cmd, e.ok == 1);
+  }
+
+  /// The newest frame if it changed since [sinceSeq], else null. The returned
+  /// pixels are a fresh copy (RGBA8888), safe to hand to async decoders.
+  ({int seq, Uint8List pixels})? nextFrame(int sinceSeq) {
+    final p = _bindings.acquireFrame(_check(), _seqOut);
+    final seq = _seqOut.value;
+    if (p == nullptr || seq == sinceSeq) {
+      return null;
+    }
+    final view = p.cast<Uint8>().asTypedList(_pixelBytes);
+    return (seq: seq, pixels: Uint8List.fromList(view));
+  }
 
   String get title => _bindings.gameTitle(_check()).toDartString();
   int get frameCount => _bindings.frameCount(_check());
   int get audioSampleRate => _bindings.audioSampleRate(_check());
 
-  /// Drains up to [maxFrames] stereo frames of audio (interleaved L/R int16).
-  Int16List readAudio(int maxFrames) {
-    final buffer = calloc<Int16>(maxFrames * 2);
-    try {
-      final got = _bindings.readAudio(_check(), buffer, maxFrames);
-      return Int16List.fromList(buffer.asTypedList(got * 2));
-    } finally {
-      calloc.free(buffer);
-    }
-  }
-
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    _bindings.destroy(_emu);
+    _bindings.destroy(_emu); // stops the thread and flushes the battery save
+    calloc.free(_seqOut);
+    calloc.free(_event);
   }
 
   Pointer<_GbaEmu> _check() {
@@ -150,9 +216,9 @@ class GbaCore {
   bool _withPath(String path, _Path fn) {
     final native = path.toNativeUtf8();
     try {
-      return fn(_check(), native) == 1;
+      return fn(_check(), native) == 0; // GBA_OK == 0
     } finally {
-      malloc.free(native); // toNativeUtf8 allocates with malloc
+      malloc.free(native);
     }
   }
 }

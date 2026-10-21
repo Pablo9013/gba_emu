@@ -1,8 +1,11 @@
 // gba_bridge.h — a small, FFI-friendly C API over the mGBA core.
 //
-// Flutter talks to this through dart:ffi (see lib/emulator/gba_core.dart).
-// Keep every function here plain C with simple types so the Dart bindings
-// stay trivial and the same file works on Android (NDK) and iOS.
+// v0.5: the core runs on its own native emulation thread inside the bridge.
+// Every mCore call happens on that thread; Dart (dart:ffi, see
+// lib/emulator/gba_core.dart) only talks to it through the thread-safe
+// functions below. Keep this header plain C with simple types so the Dart
+// bindings stay trivial and the same file works on Android (NDK) and iOS.
+// C++ is used internally (Oboe) but never leaks into this header.
 
 #ifndef GBA_BRIDGE_H
 #define GBA_BRIDGE_H
@@ -37,45 +40,95 @@ enum {
 	GBA_BTN_L      = 1 << 9,
 };
 
+// Result codes. 0 is success; negatives are errors. (This differs from v0.1,
+// which returned 1 on success — the whole API changed for the threaded design.)
+enum {
+	GBA_OK            =  0,
+	GBA_ERR_ARG       = -1, // null or invalid argument
+	GBA_ERR_BADSTATE  = -2, // called in the wrong lifecycle state (see below)
+	GBA_ERR_IO        = -3, // file open / read / write failed
+	GBA_ERR_QUEUE     = -4, // command queue was full
+};
+
+// Commands queued with gba_request() and run on the emulation thread between
+// frames. Results come back through gba_poll_event(). New values (cheats,
+// patches) will be added in later milestones without breaking existing ones.
+enum {
+	GBA_CMD_SAVE_STATE = 1, // path = state file to write
+	GBA_CMD_LOAD_STATE = 2, // path = state file to read
+	GBA_CMD_RESET      = 3, // path ignored
+};
+
+// Result of a completed command, returned by gba_poll_event().
+typedef struct GbaEvent {
+	uint32_t id;  // the id the caller passed to gba_request()
+	int32_t cmd;  // which GBA_CMD_* this is answering
+	int32_t ok;   // 1 = success, 0 = failure
+} GbaEvent;
+
 typedef struct GbaEmu GbaEmu;
 
-// Lifecycle
+// ---------------------------------------------------------------------------
+// Lifecycle & state machine
+//
+//   created --load_rom--> loaded --start--> running <--pause/resume--> paused
+//                                     \--stop------------------------------/
+//                                            (back to loaded)
+//
+// gba_load_rom/save/bios may only be called while stopped (created or loaded,
+// i.e. the emulation thread is not running); otherwise they return
+// GBA_ERR_BADSTATE. gba_start requires a ROM to be loaded.
+// ---------------------------------------------------------------------------
+
 GBA_API GbaEmu* gba_create(void);
+// Stops the emulation thread first if it is still running.
 GBA_API void gba_destroy(GbaEmu* emu);
 
-// Loading. Return 1 on success, 0 on failure.
-// Load the ROM first, then the battery save, then call gba_reset().
+// Loading (stopped only). Load the ROM first, then the battery save, then start.
 GBA_API int gba_load_rom(GbaEmu* emu, const char* rom_path);
-// Battery save (.sav). Created if missing; the core writes to it as the game saves.
+// Battery save (.sav). Created if missing; the core writes to it as the game
+// saves, and the data is flushed on gba_stop().
 GBA_API int gba_load_save(GbaEmu* emu, const char* save_path);
 // Optional BIOS. Without one, mGBA's built-in HLE BIOS is used.
 GBA_API int gba_load_bios(GbaEmu* emu, const char* bios_path);
-GBA_API void gba_reset(GbaEmu* emu);
 
-// Emulation. Runs exactly one GBA frame (about 1/59.73 s of game time).
-GBA_API void gba_run_frame(GbaEmu* emu);
+// Emulation thread control. Return GBA_OK or an error code.
+// gba_start spawns the thread, resets the core and opens audio. If audio can't
+// open, emulation still starts (clock-timed, silent) — that is NOT a failure.
+GBA_API int gba_start(GbaEmu* emu);
+GBA_API int gba_pause(GbaEmu* emu);  // also stops the audio stream
+GBA_API int gba_resume(GbaEmu* emu); // restarts audio, refilling cleanly
+// Drains the command queue, flushes the battery save, then joins the thread.
+GBA_API int gba_stop(GbaEmu* emu);
 
-// Video: GBA_SCREEN_WIDTH * GBA_SCREEN_HEIGHT pixels, RGBA8888 bytes, alpha = 0xFF.
-// The pointer stays valid until gba_destroy().
-GBA_API const uint32_t* gba_framebuffer(GbaEmu* emu);
-
-// Input: OR together GBA_BTN_* bits for every button currently held.
+// Input. Lock-free: safe to call from any thread at any time.
 GBA_API void gba_set_keys(GbaEmu* emu, uint32_t keys);
 
-// Audio: interleaved stereo int16 at gba_audio_sample_rate().
-// Reads up to max_frames stereo frames into out (out must hold max_frames * 2 samples).
-// Returns the number of frames read.
-GBA_API int gba_audio_sample_rate(GbaEmu* emu);
-GBA_API size_t gba_read_audio(GbaEmu* emu, int16_t* out, size_t max_frames);
+// Speed. Audio drives timing only at exactly 1.0x. Any other multiplier (or
+// unthrottled) switches to clock timing with audio muted; returning to 1.0x
+// refills the audio buffer without crackle.
+GBA_API int gba_set_speed(GbaEmu* emu, float multiplier);   // e.g. 1,2,3,4
+GBA_API int gba_set_unthrottled(GbaEmu* emu, int on);       // 1 = run flat out
 
-// Save states. Return 1 on success, 0 on failure.
-GBA_API int gba_save_state(GbaEmu* emu, const char* path);
-GBA_API int gba_load_state(GbaEmu* emu, const char* path);
+// Commands. Queued and run between frames on the emulation thread. Returns
+// GBA_OK if queued, GBA_ERR_QUEUE if the queue is full. `path` is copied.
+GBA_API int gba_request(GbaEmu* emu, int cmd, const char* path, uint32_t id);
+// Polls one completed command. Returns 1 and fills *out, or 0 if none pending.
+GBA_API int gba_poll_event(GbaEmu* emu, GbaEvent* out);
 
-// Game info: internal title from the ROM header ("" if none). Valid until the next load.
+// Video. Returns the newest fully-rendered frame (triple-buffered: no tearing,
+// never a half-written frame). The returned pointer is valid until the NEXT
+// gba_acquire_frame() call — the reader owns its buffer slot until then.
+// *seq is a monotonic counter; if it is unchanged since the last call, the
+// frame is identical and Dart can skip re-decoding it. Returns NULL if no
+// frame has been produced yet.
+GBA_API const uint32_t* gba_acquire_frame(GbaEmu* emu, uint32_t* seq);
+
+// Info. gba_game_title is set at load and stable while running. gba_frame_count
+// and gba_audio_sample_rate read atomics updated by the thread (0 if silent).
 GBA_API const char* gba_game_title(GbaEmu* emu);
-// Frames run since the last reset.
 GBA_API uint32_t gba_frame_count(GbaEmu* emu);
+GBA_API int gba_audio_sample_rate(GbaEmu* emu);
 
 #ifdef __cplusplus
 }

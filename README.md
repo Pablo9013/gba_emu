@@ -1,18 +1,31 @@
-# GBA Emu — v0.1 (Android MVP)
+# GBA Emu — v0.5 (in progress)
 
-Flutter app on top of the mGBA core, following the roadmap: **v0.1 = import a ROM, play, battery saves, touch controls**. Save-state slots, fast-forward and reset are already in the menu too.
+Flutter app on top of the mGBA core. **v0.1** (shipped): import a ROM, play,
+battery saves, touch controls, save-state slots, fast-forward, reset.
+
+**v0.5 — Milestone 1 (done): native emulation thread + audio.** The core now
+runs on its own native thread inside the bridge; Dart only talks to it through a
+thread-safe command API, pulling finished frames from a triple buffer once per
+vsync. Audio plays through **Oboe** (low-latency), resampled from mGBA's
+32,768 Hz output to the device rate, and audio consumption drives emulation
+timing at 1.0x. Milestones 2–6 (save-state thumbnails, controllers, layout
+editor, cheats, ROM patching) are next.
 
 ```
 lib/
   main.dart                  game library + "Import ROM"
-  emulator/gba_core.dart     dart:ffi bindings to the native bridge
+  emulator/gba_core.dart     dart:ffi bindings to the threaded native bridge
   emulator/game_library.dart where ROMs, .sav files and states are stored
-  ui/emulator_screen.dart    frame loop, rendering, menu
+  ui/emulator_screen.dart    display-only Ticker (grabs newest frame), menu
   ui/gamepad.dart            multi-touch on-screen gamepad
 native/
-  gba_bridge.h / .c          small C API over mGBA (same code for Android and iOS)
-  CMakeLists.txt             builds mGBA (GBA core only) + libgbabridge
-  test/bridge_smoke_test.c   desktop test of the bridge
+  gba_bridge.h / .c          threaded C API over mGBA (same code for Android/iOS)
+  audio_backend.h            platform-agnostic audio interface (C)
+  audio_android.cpp          Oboe backend (Android)
+  audio_null.c               silent virtual backend (desktop + tests)
+  pcm_ring.h                 thread-safe PCM ring buffer shared by the backends
+  CMakeLists.txt             builds mGBA (GBA core only) + libgbabridge (C + C++)
+  test/bridge_smoke_test.c   desktop test of the threaded bridge (ASan/TSan)
   third_party/mgba           mGBA source (git submodule)
 tools/make_test_rom.py       builds a tiny homebrew test ROM (no Nintendo code)
 ```
@@ -61,6 +74,12 @@ android {
 
 Gradle now builds `libgbabridge.so` for each ABI and packages it into the APK, where `gba_core.dart` loads it.
 
+The native build also pulls in **Oboe** for audio. That is wired up already:
+`android/app/build.gradle.kts` enables `buildFeatures { prefab = true }` and
+declares `implementation("com.google.oboe:oboe:1.9.3")`, and
+`native/CMakeLists.txt` consumes it with `find_package(oboe REQUIRED CONFIG)`.
+No manual step is needed beyond `flutter pub get` + the Gradle sync.
+
 ## 3. Run it
 
 ```bash
@@ -74,26 +93,59 @@ Use `--release` (or `--profile`) when judging speed. Debug builds of Dart are mu
 
 ## Test the bridge on your computer (Linux/macOS)
 
+Needs a C **and C++** toolchain (the bridge is C++ internally now) plus zlib.
+On Debian/Ubuntu: `sudo apt install build-essential clang cmake ninja-build pkg-config zlib1g-dev`.
+The desktop build uses the silent null audio backend, so no audio device is
+required.
+
 ```bash
-cmake -S native -B build/native -DGBA_BRIDGE_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+cmake -S native -B build/native -DGBA_BRIDGE_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/native
 python3 tools/make_test_rom.py build/test.gba
 ./build/native/bridge_smoke_test build/test.gba build
 ```
 
-It checks ROM loading, the header title, video output, the A button, audio output, and that save states rewind the game. Expected last line: `all checks passed`.
+It drives the whole threaded API: create, load ROM/save, start the emulation
+thread, verify frames and the triple-buffer sequence, that the screen responds
+to the A button, save/load state and reset through the command queue + event
+poll, fast-forward vs unthrottled timing, pause/resume, and a clean stop
+(drain + battery flush + join) that leaves the core restartable. Expected last
+line: `all checks passed`.
+
+Run it under the sanitizers to check the threading and memory (use clang):
+
+```bash
+# ThreadSanitizer (data races / lock order)
+cmake -S native -B build/tsan -G Ninja -DGBA_BRIDGE_TESTS=ON \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread \
+  -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread
+cmake --build build/tsan
+LD_LIBRARY_PATH=build/tsan ./build/tsan/bridge_smoke_test build/test.gba build
+
+# AddressSanitizer + leak check: swap thread -> address above.
+```
 
 ## What's verified and what isn't yet
 
-- **Verified:** the C bridge and CMake build against mGBA on Linux; the smoke test passes all 17 checks.
-- **Not compiled yet:** the Dart code and the Android NDK build. Flutter and the NDK weren't available where this was written. Run `flutter analyze` first and fix anything it reports.
-- **Battery saves:** wired up (the core writes `.sav` files directly as games save), but the test ROM doesn't save, so check with a real game: save in-game, close the app, reopen.
+- **Verified:** the threaded C/C++ bridge builds against mGBA on Linux and the
+  smoke test passes, clean under both ThreadSanitizer and AddressSanitizer; the
+  Android NDK build links Oboe for all ABIs; `flutter analyze` is clean.
+- **Verify on a device:** audio has no desktop output (null backend), so sound
+  quality, underrun behaviour and device changes (headphones/Bluetooth) need a
+  phone. The `emulator_screen` display loop and background pause/resume also
+  want a real run.
+- **Battery saves:** the core writes `.sav` files directly as games save, and
+  `gba_stop()` flushes them. The test ROM doesn't save, so check with a real
+  game: save in-game, close the app, reopen.
 
-## Known limits of v0.1 (planned for v0.5)
+## Known limits of v0.5 so far
 
-- **No sound yet.** The bridge already outputs audio (`gba_read_audio`, 32,768 Hz stereo). Playback should go through Oboe in native code for low latency.
-- The core runs on the UI isolate. mGBA is fast enough for that, but a native emulation thread (added together with audio) gives steadier timing.
-- Fast-forward is a simple 3× multiplier, and its speed depends on the display refresh rate.
+- Fast-forward is still a simple 3× multiplier from the menu; the proper speed
+  options (2×/3×/4×/max, hold-to-FF) land in Milestone 2. It no longer depends
+  on the display refresh rate — the emulation thread paces itself.
+- Save-state thumbnails, physical controllers, the layout editor, cheats and
+  ROM patching are Milestones 2–6.
 
 ## License notes
 

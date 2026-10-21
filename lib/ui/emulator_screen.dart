@@ -1,8 +1,7 @@
-// Runs one game: frame pacing, rendering, touch input, save states.
-//
-// v0.1 runs the core on the UI isolate, which mGBA is fast enough for.
-// Moving emulation to its own native thread, together with audio, is planned
-// for v0.5.
+// Runs one game. The emulation + audio run on a native thread inside the
+// bridge (see native/gba_bridge.c); this screen is display-only: a Ticker pulls
+// the newest finished frame once per vsync, renders it, and polls the bridge
+// for state-save/load results. Input and commands go straight to the thread.
 
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -25,18 +24,20 @@ class EmulatorScreen extends StatefulWidget {
 
 class _EmulatorScreenState extends State<EmulatorScreen>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  static const _frameTime = Duration(microseconds: 1000000 ~/ GbaCore.framesPerSecond);
-  static const _maxCatchUpFrames = 3; // after a hitch, skip ahead instead of spiralling
+  static const _fastForwardSpeed = 3.0;
 
   late final GbaCore _core;
   late final Ticker _ticker;
-  Duration _lastTick = Duration.zero;
-  Duration _behind = Duration.zero;
   ui.Image? _image;
+  int _lastSeq = -1;
   bool _decoding = false;
   bool _paused = false;
   bool _fastForward = false;
   String? _error;
+
+  // Pending state commands, by request id, so we can toast their results.
+  int _nextRequestId = 1;
+  final Map<int, String> _pending = {};
 
   @override
   void initState() {
@@ -57,42 +58,25 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       _error = 'Could not open the save file for ${game.name}.';
       return;
     }
-    _core.reset();
+    if (!_core.start()) {
+      _error = 'Could not start ${game.name}.';
+      return;
+    }
     _ticker.start();
   }
 
-  void _onTick(Duration elapsed) {
-    if (_paused) {
-      _lastTick = elapsed;
-      return;
-    }
-    _behind += elapsed - _lastTick;
-    _lastTick = elapsed;
-
-    var frames = 0;
-    final limit = _fastForward ? _maxCatchUpFrames * 3 : _maxCatchUpFrames;
-    while (_behind >= _frameTime && frames < limit) {
-      _core.runFrame();
-      _behind -= _frameTime;
-      frames++;
-    }
-    if (_fastForward) {
-      // Fast-forward: run the extra frames now, drop the debt.
-      for (; frames < limit; frames++) {
-        _core.runFrame();
-      }
-      _behind = Duration.zero;
-    } else if (_behind > _frameTime * _maxCatchUpFrames) {
-      _behind = Duration.zero; // we fell far behind (app paused, GC…): resync
-    }
-    if (frames > 0) _present();
+  // Display loop: grab the newest frame (if it changed) and drain events.
+  void _onTick(Duration _) {
+    _drainEvents();
+    if (_decoding) return; // a previous frame is still decoding
+    final frame = _core.nextFrame(_lastSeq);
+    if (frame == null) return;
+    _lastSeq = frame.seq;
+    _present(frame.pixels);
   }
 
-  void _present() {
-    if (_decoding) return; // previous frame still decoding; show the next one
+  void _present(Uint8List pixels) {
     _decoding = true;
-    // Copy: the native buffer changes on the next runFrame().
-    final pixels = Uint8List.fromList(_core.pixels);
     ui.decodeImageFromPixels(
       pixels,
       GbaCore.screenWidth,
@@ -111,17 +95,31 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     );
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Stop emulating in the background; battery data is already on disk.
-    final active = state == AppLifecycleState.resumed;
-    if (active == !_paused) return;
-    setState(() => _paused = !active);
+  void _drainEvents() {
+    for (GbaEvent? e = _core.pollEvent(); e != null; e = _core.pollEvent()) {
+      final label = _pending.remove(e.id);
+      if (label != null) _toast(e.ok ? label : 'Could not $label'.toLowerCase());
+    }
   }
 
-  Future<void> _saveState(int slot) async {
-    final ok = _core.saveState(widget.game.stateSlot(slot).path);
-    _toast(ok ? 'Saved to slot $slot' : 'Could not save state');
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Pause emulation + audio in the background; battery data is already safe.
+    final active = state == AppLifecycleState.resumed;
+    if (active == !_paused) return;
+    _paused = !active;
+    if (_error != null) return;
+    if (_paused) {
+      _core.pause();
+    } else {
+      _core.resume();
+    }
+  }
+
+  void _saveState(int slot) {
+    final id = _nextRequestId++;
+    _pending[id] = 'Saved to slot $slot';
+    _core.request(GbaCmd.saveState, path: widget.game.stateSlot(slot).path, id: id);
   }
 
   Future<void> _loadState(int slot) async {
@@ -130,8 +128,9 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       _toast('Slot $slot is empty');
       return;
     }
-    final ok = _core.loadState(file.path);
-    _toast(ok ? 'Loaded slot $slot' : 'Could not load state');
+    final id = _nextRequestId++;
+    _pending[id] = 'Loaded slot $slot';
+    _core.request(GbaCmd.loadState, path: file.path, id: id);
   }
 
   void _toast(String message) {
@@ -141,8 +140,13 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       ..showSnackBar(SnackBar(content: Text(message), duration: const Duration(seconds: 1)));
   }
 
+  void _toggleFastForward() {
+    setState(() => _fastForward = !_fastForward);
+    _core.setSpeed(_fastForward ? _fastForwardSpeed : 1.0);
+  }
+
   Future<void> _openMenu() async {
-    setState(() => _paused = true);
+    _core.pause();
     await showModalBottomSheet<void>(
       context: context,
       builder: (context) => SafeArea(
@@ -174,20 +178,20 @@ class _EmulatorScreenState extends State<EmulatorScreen>
             title: const Text('Reset game'),
             onTap: () {
               Navigator.pop(context);
-              _core.reset();
+              _core.request(GbaCmd.reset, id: _nextRequestId++);
             },
           ),
         ]),
       ),
     );
-    if (mounted) setState(() => _paused = false);
+    if (mounted) _core.resume();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _ticker.dispose();
-    _core.dispose(); // closes the battery save file
+    _core.dispose(); // stops the thread and flushes the battery save
     _image?.dispose();
     super.dispose();
   }
@@ -212,7 +216,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
               color: _fastForward ? Theme.of(context).colorScheme.primary : Colors.white70,
               tooltip: 'Fast-forward',
               icon: const Icon(Icons.fast_forward),
-              onPressed: () => setState(() => _fastForward = !_fastForward),
+              onPressed: _toggleFastForward,
             ),
             IconButton(
               color: Colors.white70,

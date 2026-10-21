@@ -4,9 +4,17 @@
 #   - Android: android/app/build.gradle.kts -> externalNativeBuild { cmake { path = "../../native/CMakeLists.txt" } }
 #   - Desktop: cmake -S native -B build -DGBA_BRIDGE_TESTS=ON   (smoke test, see native/test/README.md)
 #   - iOS (v1.5): same sources, built as a static library / XCFramework
+#
+# C++ is enabled for the Oboe audio backend (Android). The public bridge API
+# stays plain C (gba_bridge.h); C++ never leaks into it.
 
 cmake_minimum_required(VERSION 3.18)
-project(gbabridge C)
+project(gbabridge C CXX)
+
+set(CMAKE_C_STANDARD 11)        # stdatomic.h, _Atomic
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)      # Oboe
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(GBA_BRIDGE_TESTS "Build the desktop smoke test" OFF)
 
@@ -22,18 +30,35 @@ set(M_CORE_GB OFF CACHE BOOL "" FORCE)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 add_subdirectory("${MGBA_DIR}" mgba EXCLUDE_FROM_ALL)
 
-add_library(gbabridge SHARED gba_bridge.c)
+# Audio backend: Oboe on Android, a silent virtual backend everywhere else.
+if(ANDROID)
+	set(GBA_AUDIO_SRC audio_android.cpp)
+else()
+	set(GBA_AUDIO_SRC audio_null.c)
+endif()
+
+add_library(gbabridge SHARED gba_bridge.c ${GBA_AUDIO_SRC})
 target_include_directories(gbabridge PRIVATE
 	"${MGBA_DIR}/include"
 	"${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
 target_link_libraries(gbabridge PRIVATE mgba)
+
+# pthreads for the emulation thread (no-op on Android, -pthread on Linux).
+find_package(Threads REQUIRED)
+target_link_libraries(gbabridge PRIVATE Threads::Threads)
+
 # mGBA's headers expose parts of the API (e.g. VFileOpen) only under the same
 # feature defines the library was built with, so the bridge reuses them.
 get_target_property(MGBA_DEFINES mgba COMPILE_DEFINITIONS)
 target_compile_definitions(gbabridge PRIVATE ${MGBA_DEFINES})
 # A missing declaration silently truncates 64-bit pointers in C; make it fatal.
-target_compile_options(gbabridge PRIVATE -Werror=implicit-function-declaration -Werror=int-conversion)
-set_target_properties(gbabridge PROPERTIES C_VISIBILITY_PRESET hidden)
+# (C-only flags — guard so they are not passed to the C++ backend.)
+target_compile_options(gbabridge PRIVATE
+	$<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>
+	$<$<COMPILE_LANGUAGE:C>:-Werror=int-conversion>)
+set_target_properties(gbabridge PROPERTIES
+	C_VISIBILITY_PRESET hidden
+	CXX_VISIBILITY_PRESET hidden)
 if(NOT APPLE)
 	# Export only the gba_* API, not every symbol of the static mGBA library.
 	target_link_options(gbabridge PRIVATE "-Wl,--exclude-libs,ALL")
@@ -43,9 +68,12 @@ if(ANDROID)
 	# 16 KB page alignment, required for new Play Store uploads on Android 15+.
 	target_link_options(gbabridge PRIVATE "-Wl,-z,max-page-size=16384")
 	target_link_libraries(gbabridge PRIVATE log)
+	# Oboe, delivered as an AAR prefab (see android/app/build.gradle.kts).
+	find_package(oboe REQUIRED CONFIG)
+	target_link_libraries(gbabridge PRIVATE oboe::oboe)
 endif()
 
 if(GBA_BRIDGE_TESTS)
 	add_executable(bridge_smoke_test test/bridge_smoke_test.c)
-	target_link_libraries(bridge_smoke_test PRIVATE gbabridge)
+	target_link_libraries(bridge_smoke_test PRIVATE gbabridge Threads::Threads)
 endif()

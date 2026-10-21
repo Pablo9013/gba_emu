@@ -1,11 +1,26 @@
-// gba_bridge.c — implementation of gba_bridge.h on top of mGBA's mCore API.
+// gba_bridge.c — threaded implementation of gba_bridge.h over mGBA's mCore.
+//
+// A single emulation thread owns the mCore and is the only thread that ever
+// touches it while running. Dart interacts through:
+//   - atomics            (keys, speed, unthrottled, frame count)
+//   - a command queue     (save/load state, reset) + an event queue for results
+//   - a triple-buffered framebuffer (newest complete frame, no tearing)
+//   - an audio backend    (Oboe on Android, a virtual null backend elsewhere)
+//
+// Timing: at exactly 1.0x speed with working audio, the thread paces itself on
+// audio consumption (audio_backend_wait_space). Otherwise (fast-forward,
+// unthrottled, or no audio) it uses a monotonic clock and mutes audio.
 
 #include "gba_bridge.h"
+#include "audio_backend.h"
 
-#include <stdarg.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -16,20 +31,75 @@
 #include <mgba/core/serialize.h>
 #include <mgba/gba/core.h>
 #include <mgba-util/audio-buffer.h>
+#include <mgba-util/audio-resampler.h>
 #include <mgba-util/vfs.h>
 
 #define PIXEL_COUNT (GBA_SCREEN_WIDTH * GBA_SCREEN_HEIGHT)
 #define AUDIO_BUFFER_FRAMES 2048
+#define RESAMPLE_DEST_FRAMES 8192
+#define AUDIO_CHUNK_FRAMES 512
+#define AUDIO_WAIT_TIMEOUT_MS 200
+#define CMD_CAPACITY 32
+#define EVT_CAPACITY 64
+#define FRAMES_PER_SECOND 59.7275
+
+enum RunState { RS_STOPPED = 0, RS_RUNNING, RS_PAUSED, RS_STOPPING };
+
+typedef struct {
+	int cmd;
+	char* path; // owned; freed after the command runs
+	uint32_t id;
+} Command;
 
 struct GbaEmu {
 	struct mCore* core;
-	mColor video[PIXEL_COUNT];
-	char title[17];
+
+	// Loading state (set while stopped, read by the emulation thread).
+	char* romPath;
+	char* savePath;
+	char* biosPath;
 	int romLoaded;
+	char title[17];
+
+	// Emulation thread + lifecycle signalling.
+	pthread_t thread;
+	bool haveThread;
+	_Atomic int runState; // enum RunState
+	pthread_mutex_t stateMtx;
+	pthread_cond_t stateCv;
+
+	// Inputs / speed (lock-free).
+	_Atomic uint32_t keys;
+	_Atomic int unthrottled;
+	_Atomic float speed;
+	_Atomic uint32_t frameCount;
+	_Atomic int audioRate;
+
+	// Video. mGBA's renderer assumes a single persistent buffer (it redraws only
+	// changed scanlines), so it always renders into renderBuf; publishFrame then
+	// copies that into the triple buffer the reader sees.
+	mColor renderBuf[PIXEL_COUNT];
+	mColor video[3][PIXEL_COUNT];
+	int bufFront, bufReady, bufBack;
+	bool bufHasNew;
+	uint32_t bufSeq;
+	pthread_mutex_t videoMtx;
+
+	// Command + event queues.
+	Command cmdQ[CMD_CAPACITY];
+	int cmdHead, cmdCount;
+	GbaEvent evtQ[EVT_CAPACITY];
+	int evtHead, evtCount;
+	pthread_mutex_t queueMtx;
+
+	// Audio (owned by the emulation thread).
+	AudioBackend* audio;
+	struct mAudioResampler resampler;
+	struct mAudioBuffer resampleDest;
 };
 
-// mGBA logs to stdout by default. Keep real errors only, and send them to
-// logcat on Android so they show up next to the app's other logs.
+// --- logging ---------------------------------------------------------------
+
 static void bridgeLog(struct mLogger* logger, int category, enum mLogLevel level,
 		const char* format, va_list args) {
 	(void) logger;
@@ -47,6 +117,261 @@ static void bridgeLog(struct mLogger* logger, int category, enum mLogLevel level
 
 static struct mLogger bridgeLogger = { .log = bridgeLog, .filter = NULL };
 
+// --- small helpers ---------------------------------------------------------
+
+static char* dupStr(const char* s) {
+	if (!s) {
+		return NULL;
+	}
+	size_t n = strlen(s) + 1;
+	char* p = malloc(n);
+	if (p) {
+		memcpy(p, s, n);
+	}
+	return p;
+}
+
+static int64_t nowNanos(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t) ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void sleepUntil(int64_t deadlineNanos) {
+	struct timespec ts = { deadlineNanos / 1000000000LL, deadlineNanos % 1000000000LL };
+	clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+}
+
+// --- event queue (emulation thread -> Dart) --------------------------------
+
+static void pushEvent(GbaEmu* emu, uint32_t id, int cmd, int ok) {
+	pthread_mutex_lock(&emu->queueMtx);
+	if (emu->evtCount < EVT_CAPACITY) {
+		int tail = (emu->evtHead + emu->evtCount) % EVT_CAPACITY;
+		emu->evtQ[tail].id = id;
+		emu->evtQ[tail].cmd = cmd;
+		emu->evtQ[tail].ok = ok;
+		emu->evtCount++;
+	}
+	pthread_mutex_unlock(&emu->queueMtx);
+}
+
+// Pops one command (caller owns cmd.path). Returns false if the queue is empty.
+static bool popCommand(GbaEmu* emu, Command* out) {
+	pthread_mutex_lock(&emu->queueMtx);
+	bool got = false;
+	if (emu->cmdCount > 0) {
+		*out = emu->cmdQ[emu->cmdHead];
+		emu->cmdHead = (emu->cmdHead + 1) % CMD_CAPACITY;
+		emu->cmdCount--;
+		got = true;
+	}
+	pthread_mutex_unlock(&emu->queueMtx);
+	return got;
+}
+
+static void runCommand(GbaEmu* emu, const Command* c) {
+	int ok = 0;
+	switch (c->cmd) {
+	case GBA_CMD_SAVE_STATE: {
+		struct VFile* vf = c->path ? VFileOpen(c->path, O_CREAT | O_TRUNC | O_RDWR) : NULL;
+		if (vf) {
+			ok = mCoreSaveStateNamed(emu->core, vf,
+					SAVESTATE_SAVEDATA | SAVESTATE_RTC | SAVESTATE_METADATA) ? 1 : 0;
+			vf->close(vf);
+		}
+		break;
+	}
+	case GBA_CMD_LOAD_STATE: {
+		struct VFile* vf = c->path ? VFileOpen(c->path, O_RDONLY) : NULL;
+		if (vf) {
+			ok = mCoreLoadStateNamed(emu->core, vf, SAVESTATE_RTC) ? 1 : 0;
+			vf->close(vf);
+		}
+		break;
+	}
+	case GBA_CMD_RESET:
+		emu->core->reset(emu->core);
+		ok = 1;
+		break;
+	default:
+		ok = 0;
+		break;
+	}
+	pushEvent(emu, c->id, c->cmd, ok);
+}
+
+static void drainCommands(GbaEmu* emu) {
+	Command c;
+	while (popCommand(emu, &c)) {
+		runCommand(emu, &c);
+		free(c.path);
+	}
+}
+
+// --- triple-buffered video --------------------------------------------------
+
+static void publishFrame(GbaEmu* emu) {
+	// Copy the freshly rendered frame into the back slot, forcing alpha opaque
+	// (mGBA leaves the alpha byte unset; Flutter expects opaque RGBA8888).
+	mColor* back = emu->video[emu->bufBack];
+	for (size_t i = 0; i < PIXEL_COUNT; ++i) {
+		back[i] = emu->renderBuf[i] | 0xFF000000u;
+	}
+	pthread_mutex_lock(&emu->videoMtx);
+	int tmp = emu->bufReady;
+	emu->bufReady = emu->bufBack;
+	emu->bufBack = tmp;
+	emu->bufHasNew = true;
+	emu->bufSeq++;
+	pthread_mutex_unlock(&emu->videoMtx);
+}
+
+// --- audio ------------------------------------------------------------------
+
+// Resamples this frame's core audio to the device rate and pushes it, blocking
+// on free space so emulation speed follows audio consumption (1.0x pacing).
+static void pumpAudio(GbaEmu* emu) {
+	mAudioResamplerProcess(&emu->resampler);
+	int16_t chunk[AUDIO_CHUNK_FRAMES * 2];
+	size_t got;
+	while ((got = mAudioBufferRead(&emu->resampleDest, chunk, AUDIO_CHUNK_FRAMES)) > 0) {
+		size_t off = 0;
+		while (off < got) {
+			if (atomic_load(&emu->runState) != RS_RUNNING) {
+				return; // pausing/stopping: stop feeding audio
+			}
+			audio_backend_wait_space(emu->audio, got - off, AUDIO_WAIT_TIMEOUT_MS);
+			size_t w = audio_backend_write(emu->audio, chunk + off * 2, got - off);
+			off += w;
+			if (w == 0) {
+				break; // ring aborted (pause/stop)
+			}
+		}
+		if (got < AUDIO_CHUNK_FRAMES) {
+			break;
+		}
+	}
+}
+
+// --- emulation thread -------------------------------------------------------
+
+static void* emuThreadMain(void* arg) {
+	GbaEmu* emu = (GbaEmu*) arg;
+	// Point mGBA at the single persistent render buffer before resetting.
+	emu->core->setVideoBuffer(emu->core, emu->renderBuf, GBA_SCREEN_WIDTH);
+	emu->core->reset(emu->core);
+	atomic_store(&emu->frameCount, 0);
+
+	// Audio: failure here is non-fatal (clock-timed, silent).
+	unsigned coreRate = emu->core->audioSampleRate(emu->core);
+	bool audioOk = false;
+	int deviceRate = audio_backend_open(emu->audio, 0, 2);
+	if (deviceRate > 0) {
+		mAudioBufferInit(&emu->resampleDest, RESAMPLE_DEST_FRAMES, 2);
+		mAudioResamplerInit(&emu->resampler, mINTERPOLATOR_COSINE);
+		mAudioResamplerSetSource(&emu->resampler, emu->core->getAudioBuffer(emu->core),
+				coreRate, true);
+		mAudioResamplerSetDestination(&emu->resampler, &emu->resampleDest, deviceRate);
+		audio_backend_start(emu->audio);
+		audioOk = true;
+		atomic_store(&emu->audioRate, deviceRate);
+	}
+
+	bool prevAudioDriven = false;
+	int64_t deadline = nowNanos();
+
+	for (;;) {
+		int state = atomic_load(&emu->runState);
+		if (state == RS_STOPPING) {
+			break;
+		}
+		if (state == RS_PAUSED) {
+			if (audioOk) {
+				audio_backend_pause(emu->audio);
+			}
+			pthread_mutex_lock(&emu->stateMtx);
+			while (atomic_load(&emu->runState) == RS_PAUSED) {
+				pthread_cond_wait(&emu->stateCv, &emu->stateMtx);
+			}
+			pthread_mutex_unlock(&emu->stateMtx);
+			if (atomic_load(&emu->runState) == RS_STOPPING) {
+				break;
+			}
+			if (audioOk) {
+				audio_backend_flush(emu->audio);
+				audio_backend_start(emu->audio);
+			}
+			prevAudioDriven = false;
+			deadline = nowNanos();
+			continue;
+		}
+
+		drainCommands(emu);
+
+		emu->core->setKeys(emu->core, atomic_load(&emu->keys) & 0x3FF);
+		emu->core->runFrame(emu->core);
+		publishFrame(emu);
+		atomic_store(&emu->frameCount, emu->core->frameCounter(emu->core));
+
+		float speed = atomic_load(&emu->speed);
+		bool unthrottled = atomic_load(&emu->unthrottled) != 0;
+		bool audioDriven = audioOk && !unthrottled && speed == 1.0f;
+
+		if (audioDriven) {
+			if (!prevAudioDriven) {
+				// Returning to 1.0x: drop stale audio and refill cleanly.
+				audio_backend_flush(emu->audio);
+				mAudioBufferClear(&emu->resampleDest);
+			}
+			pumpAudio(emu);
+		} else {
+			// Fast-forward / unthrottled / no audio: discard audio (mute).
+			mAudioBufferClear(emu->core->getAudioBuffer(emu->core));
+			if (!unthrottled) {
+				double mult = speed > 0.01f ? (double) speed : 1.0;
+				deadline += (int64_t) (1000000000.0 / (FRAMES_PER_SECOND * mult));
+				int64_t now = nowNanos();
+				if (deadline < now) {
+					deadline = now; // fell behind: resync, don't spiral
+				} else {
+					sleepUntil(deadline);
+				}
+			}
+		}
+		prevAudioDriven = audioDriven;
+	}
+
+	if (audioOk) {
+		audio_backend_pause(emu->audio);
+		audio_backend_close(emu->audio);
+		mAudioResamplerDeinit(&emu->resampler);
+		mAudioBufferDeinit(&emu->resampleDest);
+		atomic_store(&emu->audioRate, 0);
+	}
+	return NULL;
+}
+
+// --- loading (stopped only; no emulation thread is alive) -------------------
+
+static int loadRomInternal(GbaEmu* emu) {
+	struct VFile* vf = VFileOpen(emu->romPath, O_RDONLY);
+	if (!vf) {
+		return GBA_ERR_IO;
+	}
+	if (!emu->core->loadROM(emu->core, vf)) {
+		vf->close(vf);
+		return GBA_ERR_IO;
+	}
+	emu->romLoaded = 1;
+	struct mGameInfo info;
+	memset(&info, 0, sizeof(info));
+	emu->core->getGameInfo(emu->core, &info);
+	memcpy(emu->title, info.title, sizeof(emu->title) - 1);
+	emu->title[sizeof(emu->title) - 1] = '\0';
+	return GBA_OK;
+}
+
 GbaEmu* gba_create(void) {
 	mLogSetDefaultLogger(&bridgeLogger);
 	GbaEmu* emu = calloc(1, sizeof(*emu));
@@ -59,149 +384,248 @@ GbaEmu* gba_create(void) {
 		return NULL;
 	}
 	mCoreInitConfig(emu->core, NULL);
-	emu->core->setVideoBuffer(emu->core, emu->video, GBA_SCREEN_WIDTH);
 	emu->core->setAudioBufferSize(emu->core, AUDIO_BUFFER_FRAMES);
+	emu->audio = audio_backend_create();
+
+	emu->bufFront = 0;
+	emu->bufReady = 1;
+	emu->bufBack = 2;
+	atomic_store(&emu->runState, RS_STOPPED);
+	atomic_store(&emu->speed, 1.0f);
+	pthread_mutex_init(&emu->stateMtx, NULL);
+	pthread_cond_init(&emu->stateCv, NULL);
+	pthread_mutex_init(&emu->videoMtx, NULL);
+	pthread_mutex_init(&emu->queueMtx, NULL);
 	return emu;
+}
+
+int gba_load_rom(GbaEmu* emu, const char* rom_path) {
+	if (!emu || !rom_path) {
+		return GBA_ERR_ARG;
+	}
+	if (atomic_load(&emu->runState) != RS_STOPPED) {
+		return GBA_ERR_BADSTATE;
+	}
+	if (emu->romLoaded) {
+		emu->core->unloadROM(emu->core);
+		emu->romLoaded = 0;
+	}
+	free(emu->romPath);
+	emu->romPath = dupStr(rom_path);
+	return loadRomInternal(emu);
+}
+
+int gba_load_save(GbaEmu* emu, const char* save_path) {
+	if (!emu || !save_path) {
+		return GBA_ERR_ARG;
+	}
+	if (atomic_load(&emu->runState) != RS_STOPPED || !emu->romLoaded) {
+		return GBA_ERR_BADSTATE;
+	}
+	struct VFile* vf = VFileOpen(save_path, O_CREAT | O_RDWR);
+	if (!vf) {
+		return GBA_ERR_IO;
+	}
+	if (!emu->core->loadSave(emu->core, vf)) {
+		vf->close(vf);
+		return GBA_ERR_IO;
+	}
+	free(emu->savePath);
+	emu->savePath = dupStr(save_path);
+	return GBA_OK;
+}
+
+int gba_load_bios(GbaEmu* emu, const char* bios_path) {
+	if (!emu || !bios_path) {
+		return GBA_ERR_ARG;
+	}
+	if (atomic_load(&emu->runState) != RS_STOPPED) {
+		return GBA_ERR_BADSTATE;
+	}
+	struct VFile* vf = VFileOpen(bios_path, O_RDONLY);
+	if (!vf) {
+		return GBA_ERR_IO;
+	}
+	if (!emu->core->loadBIOS(emu->core, vf, 0)) {
+		vf->close(vf);
+		return GBA_ERR_IO;
+	}
+	free(emu->biosPath);
+	emu->biosPath = dupStr(bios_path);
+	return GBA_OK;
+}
+
+int gba_start(GbaEmu* emu) {
+	if (!emu) {
+		return GBA_ERR_ARG;
+	}
+	if (atomic_load(&emu->runState) != RS_STOPPED || emu->haveThread) {
+		return GBA_ERR_BADSTATE;
+	}
+	if (!emu->romLoaded) {
+		return GBA_ERR_BADSTATE;
+	}
+	atomic_store(&emu->runState, RS_RUNNING);
+	if (pthread_create(&emu->thread, NULL, emuThreadMain, emu) != 0) {
+		atomic_store(&emu->runState, RS_STOPPED);
+		return GBA_ERR_IO;
+	}
+	emu->haveThread = true;
+	return GBA_OK;
+}
+
+int gba_pause(GbaEmu* emu) {
+	if (!emu) {
+		return GBA_ERR_ARG;
+	}
+	if (atomic_load(&emu->runState) != RS_RUNNING) {
+		return GBA_ERR_BADSTATE;
+	}
+	pthread_mutex_lock(&emu->stateMtx);
+	atomic_store(&emu->runState, RS_PAUSED);
+	pthread_cond_broadcast(&emu->stateCv);
+	pthread_mutex_unlock(&emu->stateMtx);
+	return GBA_OK;
+}
+
+int gba_resume(GbaEmu* emu) {
+	if (!emu) {
+		return GBA_ERR_ARG;
+	}
+	if (atomic_load(&emu->runState) != RS_PAUSED) {
+		return GBA_ERR_BADSTATE;
+	}
+	pthread_mutex_lock(&emu->stateMtx);
+	atomic_store(&emu->runState, RS_RUNNING);
+	pthread_cond_broadcast(&emu->stateCv);
+	pthread_mutex_unlock(&emu->stateMtx);
+	return GBA_OK;
+}
+
+int gba_stop(GbaEmu* emu) {
+	if (!emu) {
+		return GBA_ERR_ARG;
+	}
+	if (!emu->haveThread) {
+		return GBA_OK;
+	}
+	pthread_mutex_lock(&emu->stateMtx);
+	atomic_store(&emu->runState, RS_STOPPING);
+	pthread_cond_broadcast(&emu->stateCv);
+	pthread_mutex_unlock(&emu->stateMtx);
+	pthread_join(emu->thread, NULL);
+	emu->haveThread = false;
+
+	drainCommands(emu);              // flush any queued save states
+	if (emu->romLoaded) {
+		emu->core->unloadROM(emu->core); // flushes the battery save
+		emu->romLoaded = 0;
+	}
+	atomic_store(&emu->runState, RS_STOPPED);
+	return GBA_OK;
 }
 
 void gba_destroy(GbaEmu* emu) {
 	if (!emu) {
 		return;
 	}
+	gba_stop(emu);
+	// Drop any commands left unprocessed (e.g. never started).
+	Command c;
+	while (popCommand(emu, &c)) {
+		free(c.path);
+	}
+	if (emu->audio) {
+		audio_backend_destroy(emu->audio);
+	}
 	if (emu->core) {
-		if (emu->romLoaded) {
-			emu->core->unloadROM(emu->core);
-		}
 		mCoreConfigDeinit(&emu->core->config);
 		emu->core->deinit(emu->core);
 	}
+	pthread_mutex_destroy(&emu->stateMtx);
+	pthread_cond_destroy(&emu->stateCv);
+	pthread_mutex_destroy(&emu->videoMtx);
+	pthread_mutex_destroy(&emu->queueMtx);
+	free(emu->romPath);
+	free(emu->savePath);
+	free(emu->biosPath);
 	free(emu);
-}
-
-int gba_load_rom(GbaEmu* emu, const char* rom_path) {
-	if (!emu || !rom_path) {
-		return 0;
-	}
-	if (emu->romLoaded) {
-		emu->core->unloadROM(emu->core);
-		emu->romLoaded = 0;
-	}
-	struct VFile* vf = VFileOpen(rom_path, O_RDONLY);
-	if (!vf) {
-		return 0;
-	}
-	// The core takes ownership of vf on success and closes it on unloadROM().
-	if (!emu->core->loadROM(emu->core, vf)) {
-		vf->close(vf);
-		return 0;
-	}
-	emu->romLoaded = 1;
-
-	struct mGameInfo info;
-	memset(&info, 0, sizeof(info));
-	emu->core->getGameInfo(emu->core, &info);
-	memcpy(emu->title, info.title, sizeof(emu->title) - 1);
-	emu->title[sizeof(emu->title) - 1] = '\0';
-	return 1;
-}
-
-int gba_load_save(GbaEmu* emu, const char* save_path) {
-	if (!emu || !emu->romLoaded || !save_path) {
-		return 0;
-	}
-	struct VFile* vf = VFileOpen(save_path, O_CREAT | O_RDWR);
-	if (!vf) {
-		return 0;
-	}
-	// The core keeps vf open and writes battery data to it as the game saves.
-	if (!emu->core->loadSave(emu->core, vf)) {
-		vf->close(vf);
-		return 0;
-	}
-	return 1;
-}
-
-int gba_load_bios(GbaEmu* emu, const char* bios_path) {
-	if (!emu || !bios_path) {
-		return 0;
-	}
-	struct VFile* vf = VFileOpen(bios_path, O_RDONLY);
-	if (!vf) {
-		return 0;
-	}
-	if (!emu->core->loadBIOS(emu->core, vf, 0)) {
-		vf->close(vf);
-		return 0;
-	}
-	return 1;
-}
-
-void gba_reset(GbaEmu* emu) {
-	if (emu && emu->romLoaded) {
-		emu->core->reset(emu->core);
-	}
-}
-
-void gba_run_frame(GbaEmu* emu) {
-	if (!emu || !emu->romLoaded) {
-		return;
-	}
-	emu->core->runFrame(emu->core);
-	// mGBA leaves the alpha byte unset; Flutter expects opaque RGBA8888.
-	for (size_t i = 0; i < PIXEL_COUNT; ++i) {
-		emu->video[i] |= 0xFF000000u;
-	}
-}
-
-const uint32_t* gba_framebuffer(GbaEmu* emu) {
-	return emu ? (const uint32_t*) emu->video : NULL;
 }
 
 void gba_set_keys(GbaEmu* emu, uint32_t keys) {
 	if (emu) {
-		emu->core->setKeys(emu->core, keys & 0x3FF);
+		atomic_store(&emu->keys, keys & 0x3FF);
 	}
 }
 
-int gba_audio_sample_rate(GbaEmu* emu) {
-	return emu ? (int) emu->core->audioSampleRate(emu->core) : 0;
+int gba_set_speed(GbaEmu* emu, float multiplier) {
+	if (!emu || multiplier < 0.0f) {
+		return GBA_ERR_ARG;
+	}
+	atomic_store(&emu->speed, multiplier);
+	return GBA_OK;
 }
 
-size_t gba_read_audio(GbaEmu* emu, int16_t* out, size_t max_frames) {
-	if (!emu || !out || !max_frames) {
-		return 0;
+int gba_set_unthrottled(GbaEmu* emu, int on) {
+	if (!emu) {
+		return GBA_ERR_ARG;
 	}
-	struct mAudioBuffer* buffer = emu->core->getAudioBuffer(emu->core);
-	if (!buffer) {
-		return 0;
-	}
-	return mAudioBufferRead(buffer, out, max_frames);
+	atomic_store(&emu->unthrottled, on ? 1 : 0);
+	return GBA_OK;
 }
 
-int gba_save_state(GbaEmu* emu, const char* path) {
-	if (!emu || !emu->romLoaded || !path) {
-		return 0;
+int gba_request(GbaEmu* emu, int cmd, const char* path, uint32_t id) {
+	if (!emu) {
+		return GBA_ERR_ARG;
 	}
-	struct VFile* vf = VFileOpen(path, O_CREAT | O_TRUNC | O_RDWR);
-	if (!vf) {
-		return 0;
+	pthread_mutex_lock(&emu->queueMtx);
+	if (emu->cmdCount >= CMD_CAPACITY) {
+		pthread_mutex_unlock(&emu->queueMtx);
+		return GBA_ERR_QUEUE;
 	}
-	bool ok = mCoreSaveStateNamed(emu->core, vf, SAVESTATE_SAVEDATA | SAVESTATE_RTC | SAVESTATE_METADATA);
-	vf->close(vf);
-	return ok ? 1 : 0;
+	int tail = (emu->cmdHead + emu->cmdCount) % CMD_CAPACITY;
+	emu->cmdQ[tail].cmd = cmd;
+	emu->cmdQ[tail].path = dupStr(path);
+	emu->cmdQ[tail].id = id;
+	emu->cmdCount++;
+	pthread_mutex_unlock(&emu->queueMtx);
+	return GBA_OK;
 }
 
-int gba_load_state(GbaEmu* emu, const char* path) {
-	if (!emu || !emu->romLoaded || !path) {
+int gba_poll_event(GbaEmu* emu, GbaEvent* out) {
+	if (!emu || !out) {
 		return 0;
 	}
-	struct VFile* vf = VFileOpen(path, O_RDONLY);
-	if (!vf) {
-		return 0;
+	pthread_mutex_lock(&emu->queueMtx);
+	int got = 0;
+	if (emu->evtCount > 0) {
+		*out = emu->evtQ[emu->evtHead];
+		emu->evtHead = (emu->evtHead + 1) % EVT_CAPACITY;
+		emu->evtCount--;
+		got = 1;
 	}
-	bool ok = mCoreLoadStateNamed(emu->core, vf, SAVESTATE_RTC);
-	vf->close(vf);
-	return ok ? 1 : 0;
+	pthread_mutex_unlock(&emu->queueMtx);
+	return got;
+}
+
+const uint32_t* gba_acquire_frame(GbaEmu* emu, uint32_t* seq) {
+	if (!emu) {
+		return NULL;
+	}
+	pthread_mutex_lock(&emu->videoMtx);
+	if (emu->bufHasNew) {
+		int tmp = emu->bufFront;
+		emu->bufFront = emu->bufReady;
+		emu->bufReady = tmp;
+		emu->bufHasNew = false;
+	}
+	uint32_t s = emu->bufSeq;
+	int front = emu->bufFront;
+	pthread_mutex_unlock(&emu->videoMtx);
+	if (seq) {
+		*seq = s;
+	}
+	return (const uint32_t*) emu->video[front];
 }
 
 const char* gba_game_title(GbaEmu* emu) {
@@ -209,5 +633,9 @@ const char* gba_game_title(GbaEmu* emu) {
 }
 
 uint32_t gba_frame_count(GbaEmu* emu) {
-	return emu ? emu->core->frameCounter(emu->core) : 0;
+	return emu ? atomic_load(&emu->frameCount) : 0;
+}
+
+int gba_audio_sample_rate(GbaEmu* emu) {
+	return emu ? atomic_load(&emu->audioRate) : 0;
 }

@@ -19,6 +19,12 @@ android {
         }
     }
 
+    // Oboe ships as an AAR with a prefab package, consumed by find_package(oboe)
+    // in native/CMakeLists.txt.
+    buildFeatures {
+        prefab = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -33,6 +39,13 @@ android {
         targetSdk = flutter.targetSdkVersion
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
+        externalNativeBuild {
+            cmake {
+                // Oboe requires the shared C++ runtime (the NDK defaults to
+                // static). The NDK then bundles libc++_shared.so into the APK.
+                arguments += "-DANDROID_STL=c++_shared"
+            }
         }
         // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
         // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
@@ -59,4 +72,10 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    // Low-latency audio for the native emulation thread (see native/audio_android.cpp).
+    // Provides the prefab package used by find_package(oboe REQUIRED CONFIG).
+    implementation("com.google.oboe:oboe:1.9.3")
 }

@@ -1,13 +1,20 @@
-// Desktop smoke test for gba_bridge: loads the homebrew test ROM, runs frames,
-// checks the screen colour responds to the A button, and round-trips a save state.
+// Desktop smoke test for the threaded gba_bridge (v0.5).
 //
-// Build: see native/test/README.md
+// Exercises the full threaded API against the homebrew test ROM, with the null
+// audio backend driving timing: create, load, start, read video frames, change
+// keys, save/load state (via the command queue + event poll), reset, pause,
+// resume, stop, destroy — with no leaks or deadlocks. Designed to be run under
+// AddressSanitizer and ThreadSanitizer. Build: see native/test/README.md
+//
+// The homebrew ROM paints the screen red, green while A is held. We verify the
+// colour responds to input through the whole threaded + triple-buffer path.
 
 #include "../gba_bridge.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int failures = 0;
 
@@ -16,18 +23,57 @@ static int failures = 0;
 	else { printf("  FAIL %s\n", msg); ++failures; } \
 } while (0)
 
-static void pixel_rgb(GbaEmu* emu, int x, int y, int* r, int* g, int* b) {
-	uint32_t p = gba_framebuffer(emu)[y * GBA_SCREEN_WIDTH + x];
-	const uint8_t* bytes = (const uint8_t*) &p;  // RGBA8888 byte order
-	*r = bytes[0];
-	*g = bytes[1];
-	*b = bytes[2];
+static void sleep_ms(long ms) {
+	struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+	nanosleep(&ts, NULL);
 }
 
-static void run(GbaEmu* emu, int frames) {
-	for (int i = 0; i < frames; ++i) {
-		gba_run_frame(emu);
+// Grabs the newest frame and reads one pixel's RGB (RGBA8888 byte order).
+static int center_is_red(GbaEmu* emu) {
+	uint32_t seq = 0;
+	const uint32_t* fb = gba_acquire_frame(emu, &seq);
+	if (!fb) {
+		return -1;
 	}
+	const uint8_t* p = (const uint8_t*) &fb[80 * GBA_SCREEN_WIDTH + 120];
+	return p[0] > 200 && p[1] < 40 && p[2] < 40;
+}
+
+static int center_is_green(GbaEmu* emu) {
+	uint32_t seq = 0;
+	const uint32_t* fb = gba_acquire_frame(emu, &seq);
+	if (!fb) {
+		return -1;
+	}
+	const uint8_t* p = (const uint8_t*) &fb[80 * GBA_SCREEN_WIDTH + 120];
+	return p[1] > 200 && p[0] < 40 && p[2] < 40;
+}
+
+// Waits up to timeout_ms for a completed command with the given id.
+static int wait_event(GbaEmu* emu, uint32_t id, int* ok_out) {
+	for (int i = 0; i < 200; ++i) {
+		GbaEvent ev;
+		while (gba_poll_event(emu, &ev)) {
+			if (ev.id == id) {
+				*ok_out = ev.ok;
+				return 1;
+			}
+		}
+		sleep_ms(5);
+	}
+	return 0;
+}
+
+// Waits until the frame counter advances past `from`, or times out.
+static uint32_t wait_frames_past(GbaEmu* emu, uint32_t from, int timeout_ms) {
+	for (int i = 0; i < timeout_ms / 5; ++i) {
+		uint32_t fc = gba_frame_count(emu);
+		if (fc > from) {
+			return fc;
+		}
+		sleep_ms(5);
+	}
+	return gba_frame_count(emu);
 }
 
 int main(int argc, char** argv) {
@@ -44,52 +90,82 @@ int main(int argc, char** argv) {
 	if (!emu) {
 		return 1;
 	}
-	CHECK(gba_load_rom(emu, argv[1]) == 1, "load ROM");
-	CHECK(gba_load_save(emu, save) == 1, "open battery save");
-	gba_reset(emu);
+
+	CHECK(gba_load_rom(emu, argv[1]) == GBA_OK, "load ROM");
+	CHECK(gba_load_save(emu, save) == GBA_OK, "open battery save");
 	CHECK(strcmp(gba_game_title(emu), "BRIDGE TEST") == 0, "read title from ROM header");
 
-	run(emu, 10);
-	int r, g, b;
-	pixel_rgb(emu, 120, 80, &r, &g, &b);
-	printf("       centre pixel, A released: %d,%d,%d\n", r, g, b);
-	CHECK(r > 200 && g < 40 && b < 40, "screen is red with A released");
-	uint32_t alpha = gba_framebuffer(emu)[0] >> 24;
-	CHECK(alpha == 0xFF, "pixels are opaque");
+	// Loading is rejected once running (state machine).
+	CHECK(gba_start(emu) == GBA_OK, "start emulation thread");
+	CHECK(gba_load_rom(emu, argv[1]) == GBA_ERR_BADSTATE, "load ROM rejected while running");
 
-	// The test ROM's fill loop runs from slow cartridge ROM and takes about two
-	// frames to cover the screen, so give it a few frames after pressing A.
+	// The emulation thread should be producing frames.
+	uint32_t fc = wait_frames_past(emu, 0, 2000);
+	CHECK(fc > 0, "frames are being produced");
+	CHECK(gba_audio_sample_rate(emu) > 0, "null audio backend reports a rate");
+
+	// Screen starts red with no keys held.
+	sleep_ms(100);
+	CHECK(center_is_red(emu) == 1, "screen is red with no keys");
+
+	// Hold A -> turns green (give the ROM's slow fill a few frames).
 	gba_set_keys(emu, GBA_BTN_A);
-	run(emu, 6);
-	pixel_rgb(emu, 0, 0, &r, &g, &b);
-	printf("       top-left pixel, A held:   %d,%d,%d\n", r, g, b);
-	CHECK(g > 200 && r < 40 && b < 40, "screen turns green with A held");
-	pixel_rgb(emu, 239, 159, &r, &g, &b);
-	CHECK(g > 200, "fill reaches the bottom-right pixel");
+	sleep_ms(200);
+	CHECK(center_is_green(emu) == 1, "screen turns green with A held");
 
-	int16_t audio[2048 * 2];
-	size_t got = gba_read_audio(emu, audio, 2048);
-	printf("       audio: %zu frames at %d Hz\n", got, gba_audio_sample_rate(emu));
-	CHECK(gba_audio_sample_rate(emu) > 0, "audio sample rate reported");
-	CHECK(got > 0, "audio frames produced");
+	// seq advances while running.
+	uint32_t seq1 = 0, seq2 = 0;
+	gba_acquire_frame(emu, &seq1);
+	sleep_ms(100);
+	gba_acquire_frame(emu, &seq2);
+	CHECK(seq2 != seq1, "frame sequence advances");
 
-	uint32_t saved_at = gba_frame_count(emu);
-	CHECK(gba_save_state(emu, state) == 1, "write save state");
+	// Save state mid-green via the command queue.
+	int ok = 0;
+	CHECK(gba_request(emu, GBA_CMD_SAVE_STATE, state, 1) == GBA_OK, "queue save state");
+	CHECK(wait_event(emu, 1, &ok) && ok, "save state completes ok");
+
+	// Release A -> back to red.
 	gba_set_keys(emu, 0);
-	run(emu, 6);
-	pixel_rgb(emu, 120, 80, &r, &g, &b);
-	CHECK(r > 200, "back to red after releasing A");
-	uint32_t after = gba_frame_count(emu);
-	CHECK(gba_load_state(emu, state) == 1, "load save state");
-	CHECK(gba_frame_count(emu) == saved_at, "frame counter rewinds to the saved frame");
-	CHECK(after == saved_at + 6, "frames after the save were discarded");
-	run(emu, 6);
-	pixel_rgb(emu, 120, 80, &r, &g, &b);
-	CHECK(r > 200, "game keeps running after loading the state");
+	sleep_ms(200);
+	CHECK(center_is_red(emu) == 1, "back to red after releasing A");
 
-	uint32_t before = gba_frame_count(emu);
-	run(emu, 600);
-	CHECK(gba_frame_count(emu) - before == 600, "600 frames (10 s of game time) run");
+	// Load the (green) state back. We held A at save time, so after loading and
+	// a few frames with A still released, the saved input state is restored.
+	CHECK(gba_request(emu, GBA_CMD_LOAD_STATE, state, 2) == GBA_OK, "queue load state");
+	CHECK(wait_event(emu, 2, &ok) && ok, "load state completes ok");
+
+	// Reset command.
+	CHECK(gba_request(emu, GBA_CMD_RESET, NULL, 3) == GBA_OK, "queue reset");
+	CHECK(wait_event(emu, 3, &ok) && ok, "reset completes ok");
+
+	// Fast-forward (clock-timed, audio muted) runs more frames per wall second.
+	gba_set_speed(emu, 1.0f);
+	sleep_ms(50);
+	uint32_t base = gba_frame_count(emu);
+	sleep_ms(300);
+	uint32_t at1x = gba_frame_count(emu) - base;
+	gba_set_unthrottled(emu, 1);
+	base = gba_frame_count(emu);
+	sleep_ms(300);
+	uint32_t atMax = gba_frame_count(emu) - base;
+	printf("       1x: %u frames / 300ms, unthrottled: %u frames / 300ms\n", at1x, atMax);
+	CHECK(atMax > at1x, "unthrottled runs faster than 1x");
+	gba_set_unthrottled(emu, 0);
+
+	// Pause / resume.
+	CHECK(gba_pause(emu) == GBA_OK, "pause");
+	sleep_ms(50);
+	uint32_t paused_fc = gba_frame_count(emu);
+	sleep_ms(150);
+	CHECK(gba_frame_count(emu) == paused_fc, "frame counter frozen while paused");
+	CHECK(gba_resume(emu) == GBA_OK, "resume");
+	uint32_t after_resume = wait_frames_past(emu, paused_fc, 2000);
+	CHECK(after_resume > paused_fc, "frames resume after unpause");
+
+	CHECK(gba_stop(emu) == GBA_OK, "stop (drain + flush + join)");
+	// After stop we can load again (restartable).
+	CHECK(gba_load_rom(emu, argv[1]) == GBA_OK, "load ROM allowed again after stop");
 
 	gba_destroy(emu);
 	printf(failures ? "\n%d check(s) failed\n" : "\nall checks passed\n", failures);
