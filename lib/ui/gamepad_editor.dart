@@ -14,6 +14,7 @@ class GamepadEditor extends StatefulWidget {
     required this.opacity,
     required this.landscape,
     required this.onCommit,
+    required this.onReset,
   });
 
   final GamepadLayout layout;
@@ -23,12 +24,15 @@ class GamepadEditor extends StatefulWidget {
   /// Called on Done with the edited layout + opacity.
   final void Function(GamepadLayout layout, double opacity) onCommit;
 
+  /// Called on Reset: this orientation goes back to the adaptive auto layout.
+  final VoidCallback onReset;
+
   @override
   State<GamepadEditor> createState() => _GamepadEditorState();
 }
 
 class _GamepadEditorState extends State<GamepadEditor> {
-  late Map<ControlId, ControlSpec> _controls = {...widget.layout.controls};
+  late final Map<ControlId, ControlSpec> _controls = {...widget.layout.controls};
   late double _opacity = widget.opacity;
   ControlId? _selected;
   Size _size = Size.zero;
@@ -70,17 +74,7 @@ class _GamepadEditorState extends State<GamepadEditor> {
     setState(() => _controls[id] = _controls[id]!.copyWith(size: size));
   }
 
-  void _reset() {
-    setState(() {
-      _controls = {
-        ...(widget.landscape
-            ? GamepadLayout.landscapeDefault()
-            : GamepadLayout.portraitDefault())
-            .controls
-      };
-      _selected = null;
-    });
-  }
+  void _reset() => widget.onReset(); // parent reverts this orientation to auto
 
   @override
   Widget build(BuildContext context) {

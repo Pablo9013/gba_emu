@@ -36,6 +36,17 @@ persist as JSON. The multi-touch behaviour (independent fingers, sliding, 8-way
 D-pad, haptics) is kept, with a haptics on/off setting. On-screen fast-forward
 and menu buttons fire on the press edge.
 
+**M4 follow-up (done): adaptive layouts + full-screen.** The default gamepad
+layout is now *generated from the device* — available size, safe-area insets,
+orientation and physical size — so controls are a comfortable physical size,
+stay inside the safe area (cutouts and gesture zones included), never overlap,
+and scale up to tablets under a cap (all enforced by unit tests across six
+device profiles). An untouched layout is "auto" and regenerates on rotation /
+different screens; editing makes it "custom" (kept, but clamped to the current
+safe area). The emulator runs in immersive full-screen (`immersiveSticky`,
+`shortEdges` cutout), re-asserted after resume/rotation/dialogs, with a "Hide
+system bars" setting. Layout JSON is schema v2 with migration from v1.
+
 Milestones 5–6 (cheats, ROM patching) are next.
 
 ```

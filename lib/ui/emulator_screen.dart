@@ -5,11 +5,12 @@
 
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 
 import '../emulator/game_library.dart';
 import '../emulator/gba_core.dart';
@@ -92,8 +93,24 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _start();
     _initInput();
     _layoutRepo.load().then((l) {
-      if (mounted) setState(() => _layout = l);
+      if (!mounted) return;
+      setState(() => _layout = l);
+      _applySystemUi();
     });
+    _applySystemUi();
+  }
+
+  /// Immersive (bars hidden) while a game is open, if the setting allows.
+  void _applySystemUi() {
+    final hide = _layout?.hideSystemBars ?? true;
+    SystemChrome.setEnabledSystemUIMode(
+        hide ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge);
+  }
+
+  @override
+  void didChangeMetrics() {
+    // Android can restore the bars on rotation/fold — re-assert immersive.
+    _applySystemUi();
   }
 
   Future<void> _initInput() async {
@@ -196,6 +213,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     // Pause emulation + audio in the background and auto-save, in case the OS
     // kills us while backgrounded. Battery data is already safe.
     final active = state == AppLifecycleState.resumed;
+    if (active) _applySystemUi(); // Android restores bars across background
     if (active == !_paused) return;
     _paused = !active;
     if (_error != null) return;
@@ -253,6 +271,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   }
 
   Future<void> _leave() async {
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge); // restore bars
     if (_error == null) await _autoSave(awaitThumbnail: true);
     if (mounted) Navigator.of(context).pop();
   }
@@ -346,7 +365,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                 _enterEditMode();
               },
             ),
-            if (_layout != null)
+            if (_layout != null) ...[
               SwitchListTile(
                 secondary: const Icon(Icons.vibration),
                 title: const Text('Haptics'),
@@ -357,6 +376,18 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                   setSheet(() {});
                 },
               ),
+              SwitchListTile(
+                secondary: const Icon(Icons.fullscreen),
+                title: const Text('Hide system bars'),
+                value: _layout!.hideSystemBars,
+                onChanged: (v) {
+                  setState(() => _layout!.hideSystemBars = v);
+                  _layoutRepo.save(_layout!);
+                  _applySystemUi();
+                  setSheet(() {});
+                },
+              ),
+            ],
             ListTile(
               leading: const Icon(Icons.restart_alt),
               title: const Text('Reset game'),
@@ -365,11 +396,20 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                 _core.request(GbaCmd.reset, id: _nextRequestId++);
               },
             ),
+            ListTile(
+              leading: const Icon(Icons.close),
+              title: const Text('Exit game'),
+              onTap: () {
+                Navigator.pop(context);
+                _leave();
+              },
+            ),
           ]),
         ),
       ),
     );
     _menuOpen = false;
+    _applySystemUi(); // a sheet can reveal the bars; re-assert
     if (mounted && !_editing) _core.resume();
   }
 
@@ -378,22 +418,30 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     setState(() => _editing = true);
   }
 
-  void _commitLayout(bool landscape, GamepadLayout layout, double opacity) {
+  void _commitLayout(Orientation o, GamepadLayout layout, double opacity) {
     final settings = _layout;
     if (settings == null) return;
-    if (landscape) {
-      settings.landscape = layout;
-    } else {
-      settings.portrait = layout;
-    }
+    settings.setCustom(o, layout);
     settings.opacity = opacity;
     _layoutRepo.save(settings);
     setState(() => _editing = false);
+    _applySystemUi();
+    _core.resume();
+  }
+
+  void _resetLayout(Orientation o) {
+    final settings = _layout;
+    if (settings == null) return;
+    settings.resetToAuto(o); // back to the adaptive default
+    _layoutRepo.save(settings);
+    setState(() => _editing = false);
+    _applySystemUi();
     _core.resume();
   }
 
   @override
   void dispose() {
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     WidgetsBinding.instance.removeObserver(this);
     _inputSub?.cancel();
     _gamepad.dispose();
@@ -408,17 +456,35 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     if (_error != null) {
       return Scaffold(appBar: AppBar(), body: Center(child: Text(_error!)));
     }
-    final layout = _layout;
-    if (layout == null) {
+    final settings = _layout;
+    if (settings == null) {
       return const Scaffold(backgroundColor: Colors.black, body: SizedBox.expand());
     }
-    final isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
+    final mq = MediaQuery.of(context);
+    final available = mq.size;
+    final orientation = mq.orientation;
+    // Keep the game and every control clear of cutouts, system bars and the
+    // system gesture zones.
+    final vp = mq.viewPadding;
+    final gi = mq.systemGestureInsets;
+    final safe = EdgeInsets.fromLTRB(
+      math.max(vp.left, gi.left),
+      math.max(vp.top, gi.top),
+      math.max(vp.right, gi.right),
+      math.max(vp.bottom, gi.bottom),
+    );
+    final game = GamepadLayout.gameRect(
+        available, safe, orientation, GamepadLayout.gbaAspect);
+    final layout = settings.resolve(
+        orientation, available, safe, GamepadLayout.gbaAspect);
+
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         if (_editing) {
           setState(() => _editing = false);
+          _applySystemUi();
           _core.resume();
         } else {
           _leave();
@@ -426,9 +492,10 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       },
       child: Scaffold(
         backgroundColor: Colors.black,
-        body: SafeArea(
-          child: isLandscape ? _landscape(layout) : _portrait(layout),
-        ),
+        body: Stack(children: [
+          Positioned.fromRect(rect: game, child: _gameImage()),
+          Positioned.fill(child: _controls(orientation, layout, settings)),
+        ]),
       ),
     );
   }
@@ -438,119 +505,37 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       // Nearest-neighbour scaling keeps pixel art sharp.
       : RawImage(image: _image, fit: BoxFit.contain, filterQuality: FilterQuality.none);
 
-  Widget _portrait(LayoutSettings layout) {
-    return Column(children: [
-      if (!_editing) _topBar(),
-      AspectRatio(
-        aspectRatio: GbaCore.screenWidth / GbaCore.screenHeight,
-        child: _gameImage(),
-      ),
-      Expanded(child: _controls(false, layout)),
-    ]);
-  }
-
-  Widget _landscape(LayoutSettings layout) {
-    return Stack(children: [
-      Positioned.fill(
-        child: Center(
-          child: AspectRatio(
-            aspectRatio: GbaCore.screenWidth / GbaCore.screenHeight,
-            child: _gameImage(),
-          ),
-        ),
-      ),
-      Positioned.fill(child: _controls(true, layout)),
-      if (!_editing)
-        Positioned(
-          top: 4,
-          left: 4,
-          child: Row(children: [
-            _glassButton(Icons.arrow_back, 'Back', _leave),
-            _glassButton(Icons.more_vert, 'Menu', _openMenu),
-          ]),
-        ),
-    ]);
-  }
-
-  Widget _glassButton(IconData icon, String tooltip, VoidCallback onPressed) {
-    return IconButton(
-      tooltip: tooltip,
-      color: Colors.white70,
-      icon: Icon(icon),
-      onPressed: onPressed,
-    );
-  }
-
-  Widget _topBar() {
-    final colors = Theme.of(context).colorScheme;
-    return Row(children: [
-      IconButton(
-        color: Colors.white70,
-        icon: const Icon(Icons.arrow_back),
-        onPressed: _leave,
-      ),
-      const Spacer(),
-      PopupMenuButton<_FfSpeed>(
-        tooltip: 'Fast-forward speed',
-        initialValue: _ffSpeed,
-        onSelected: _chooseSpeed,
-        itemBuilder: (_) => [
-          for (final s in _FfSpeed.values)
-            PopupMenuItem(value: s, child: Text(s.label)),
-        ],
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          child: Text(_ffSpeed.label,
-              style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700)),
-        ),
-      ),
-      IconButton(
-        color: _ffToggle ? colors.primary : Colors.white70,
-        tooltip: 'Toggle fast-forward',
-        icon: const Icon(Icons.fast_forward),
-        onPressed: _toggleFastForward,
-      ),
-      IconButton(
-        color: Colors.white70,
-        tooltip: 'Save states',
-        icon: const Icon(Icons.bookmarks_outlined),
-        onPressed: _openStates,
-      ),
-      IconButton(
-        color: Colors.white70,
-        tooltip: 'Menu',
-        icon: const Icon(Icons.more_vert),
-        onPressed: _openMenu,
-      ),
-    ]);
-  }
-
-  Widget _controls(bool isLandscape, LayoutSettings layout) {
+  Widget _controls(Orientation orientation, GamepadLayout layout, LayoutSettings settings) {
     if (_editing) {
       return GamepadEditor(
-        layout: layout.forLandscape(isLandscape),
-        opacity: layout.opacity,
-        landscape: isLandscape,
-        onCommit: (l, o) => _commitLayout(isLandscape, l, o),
+        layout: layout,
+        opacity: settings.opacity,
+        landscape: orientation == Orientation.landscape,
+        onCommit: (l, o) => _commitLayout(orientation, l, o),
+        onReset: () => _resetLayout(orientation),
       );
     }
     if (_controllerActive) {
       // While a physical controller is in use the on-screen pad hides;
-      // touching the area brings it back.
+      // touching the screen brings it back.
       return Listener(
         behavior: HitTestBehavior.opaque,
         onPointerDown: (_) => setState(() => _controllerActive = false),
-        child: const Center(
-          child: Text('Controller connected — tap to show buttons',
-              style: TextStyle(color: Colors.white38)),
+        child: const Align(
+          alignment: Alignment.bottomCenter,
+          child: Padding(
+            padding: EdgeInsets.all(16),
+            child: Text('Controller connected — tap to show buttons',
+                style: TextStyle(color: Colors.white38)),
+          ),
         ),
       );
     }
     // Inherits the app's orange-on-black theme (pressed = orange).
     return GbaGamepad(
-      layout: layout.forLandscape(isLandscape),
-      opacity: layout.opacity,
-      haptics: layout.haptics,
+      layout: layout,
+      opacity: settings.opacity,
+      haptics: settings.haptics,
       onKeysChanged: _onTouchKeys,
       onFastForward: _toggleFastForward,
       onMenu: _openMenu,

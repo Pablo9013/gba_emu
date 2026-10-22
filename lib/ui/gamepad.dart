@@ -61,7 +61,9 @@ class _GbaGamepadState extends State<GbaGamepad> {
             mask |= dirs;
             pressed.add(id);
           }
-        } else if (rect.inflate(rect.shortestSide * 0.2).contains(point)) {
+        } else if (rect.contains(point)) {
+          // Touch area == the drawn control: the default layout guarantees
+          // these never overlap, so a finger hits at most one button.
           pressed.add(id);
           final bit = id.gbaBit;
           if (bit != null) mask |= bit;
