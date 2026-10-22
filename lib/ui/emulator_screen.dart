@@ -51,11 +51,12 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   bool _paused = false;
   String? _error;
 
-  // Fast-forward: a selected speed, plus toggle and hold states (either engages).
+  // Fast-forward: a selected speed plus a toggle. (Hold-to-fast-forward moves to
+  // physical-controller mapping in Milestone 3, where holding a button while
+  // playing actually works — on touch both thumbs are already on the gamepad.)
   _FfSpeed _ffSpeed = _FfSpeed.x3;
   bool _ffToggle = false;
-  bool _ffHold = false;
-  bool get _ffOn => _ffToggle || _ffHold;
+  bool get _ffOn => _ffToggle;
 
   // Pending state commands, by request id: (success message, failure message).
   int _nextRequestId = 1;
@@ -224,12 +225,6 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _applyFastForward();
   }
 
-  void _setHoldFastForward(bool held) {
-    if (_ffHold == held) return;
-    _ffHold = held;
-    _applyFastForward();
-  }
-
   void _chooseSpeed(_FfSpeed speed) {
     _ffSpeed = speed;
     if (_ffOn) {
@@ -316,17 +311,6 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                   child: Text(_ffSpeed.label,
                       style: TextStyle(
                           color: colors.primary, fontWeight: FontWeight.w700)),
-                ),
-              ),
-              // Hold-to-fast-forward.
-              GestureDetector(
-                onTapDown: (_) => _setHoldFastForward(true),
-                onTapUp: (_) => _setHoldFastForward(false),
-                onTapCancel: () => _setHoldFastForward(false),
-                child: Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Icon(Icons.keyboard_double_arrow_right,
-                      color: _ffHold ? colors.primary : Colors.white70),
                 ),
               ),
               // Toggle fast-forward.

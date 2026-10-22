@@ -14,8 +14,10 @@ timing at 1.0x.
 slot plus four manual), each with a PNG thumbnail (rendered from the framebuffer
 in Dart) and a timestamp, shown in a grid. The auto slot is written when you
 background or leave a game, and the library offers **Resume**. Fast-forward has
-2×/3×/4×/max speeds, a toggle and a hold button, audio muted while fast, and its
-speed no longer depends on the display refresh rate.
+2×/3×/4×/max speeds with a toggle, audio muted while fast, and its speed no
+longer depends on the display refresh rate. (Hold-to-fast-forward is deferred to
+Milestone 3 as a mappable controller action — on touch it needs a thumb that is
+already busy on the gamepad, so an on-screen hold button isn't useful.)
 
 Milestones 3–6 (controllers, layout editor, cheats, ROM patching) are next.
 
