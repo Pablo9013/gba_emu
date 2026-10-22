@@ -2,6 +2,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import 'emulator/game_library.dart';
+import 'input/controller_mappings.dart';
+import 'ui/controller_mapping_screen.dart';
 import 'ui/emulator_screen.dart';
 
 void main() {
@@ -88,6 +90,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
     if (mounted) _play(game);
   }
 
+  Future<void> _openControls() async {
+    final mappings = ControllerMappings(FileMappingStore());
+    await mappings.load();
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ControllerMappingScreen(mappings: mappings),
+      ),
+    );
+  }
+
   Future<void> _play(GameFiles game, {bool resume = false}) async {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -100,7 +113,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Games')),
+      appBar: AppBar(title: const Text('Games'), actions: [
+        IconButton(
+          tooltip: 'Controls',
+          icon: const Icon(Icons.sports_esports_outlined),
+          onPressed: _openControls,
+        ),
+      ]),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _library == null ? null : _import,
         icon: const Icon(Icons.add),

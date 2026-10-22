@@ -19,7 +19,25 @@ longer depends on the display refresh rate. (Hold-to-fast-forward is deferred to
 Milestone 3 as a mappable controller action — on touch it needs a thumb that is
 already busy on the gamepad, so an on-screen hold button isn't useful.)
 
-Milestones 3–6 (controllers, layout editor, cheats, ROM patching) are next.
+**Milestone 3 (done): physical controllers + keyboard.** Bluetooth/USB gamepads
+and keyboards work through a small Android input channel (`MainActivity.kt` ->
+`lib/input/`): it forwards key events *and* analog-stick / hat-D-pad motion with
+the device name, which Flutter's own key handling can't do. Mappings are pure
+Dart and unit-tested; there's a "press a button for X" mapping screen with a
+default profile plus one profile per controller (fast-forward and menu are
+mappable, and fast-forward is hold-to-go-fast on a controller). The on-screen
+pad hides automatically while a controller is in use and returns on touch.
+
+Milestones 4–6 (layout editor, cheats, ROM patching) are next.
+
+```
+lib/input/
+  controller_profile.dart    GbaAction, InputTrigger (key/axis), per-device profile
+  controller_mappings.dart   load/save profiles (JSON), resolve device -> profile
+  input_router.dart          pressed triggers -> GBA key mask + FF/menu edges
+  gamepad_channel.dart        Android EventChannel -> normalised input events
+ui/controller_mapping_screen.dart   "press a button for X" mapping UI
+```
 
 ```
 lib/
@@ -151,10 +169,14 @@ LD_LIBRARY_PATH=build/tsan ./build/tsan/bridge_smoke_test build/test.gba build
 
 ## Known limits of v0.5 so far
 
-- Physical controllers, the on-screen layout editor, cheats and ROM patching are
-  Milestones 3–6.
+- The on-screen layout editor, cheats and ROM patching are Milestones 4–6.
 - Save-state thumbnails are rendered from the last displayed frame, so they
   match the save within a frame or two.
+- Controller input is **unverified on real hardware** here (built and
+  unit-tested, but no controller was available). The default profile uses
+  standard Android gamepad key codes; rebind in **Controls** for your pad or
+  keyboard. Verify: pair a gamepad, map the buttons, play; unplug it and the
+  touch pad returns.
 
 ## License notes
 

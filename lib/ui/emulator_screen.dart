@@ -3,6 +3,7 @@
 // the newest finished frame once per vsync, renders it, and polls the bridge
 // for state-save/load results. Input and commands go straight to the thread.
 
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -13,6 +14,9 @@ import 'package:flutter/scheduler.dart';
 import '../emulator/game_library.dart';
 import '../emulator/gba_core.dart';
 import '../emulator/save_states.dart';
+import '../input/controller_mappings.dart';
+import '../input/gamepad_channel.dart';
+import '../input/input_router.dart';
 import 'gamepad.dart';
 import 'state_slots_sheet.dart';
 
@@ -51,12 +55,22 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   bool _paused = false;
   String? _error;
 
-  // Fast-forward: a selected speed plus a toggle. (Hold-to-fast-forward moves to
-  // physical-controller mapping in Milestone 3, where holding a button while
-  // playing actually works — on touch both thumbs are already on the gamepad.)
+  // Fast-forward: a selected speed, a top-bar toggle, and a controller hold
+  // (hold-to-fast-forward lives on physical controllers — on touch both thumbs
+  // are already on the gamepad).
   _FfSpeed _ffSpeed = _FfSpeed.x3;
   bool _ffToggle = false;
-  bool get _ffOn => _ffToggle;
+  bool _ffControllerHold = false;
+  bool get _ffOn => _ffToggle || _ffControllerHold;
+
+  // Physical controllers / keyboard. Touch and controller key masks are OR'd.
+  final GamepadChannel _gamepad = GamepadChannel();
+  InputRouter? _router;
+  StreamSubscription<RawInputEvent>? _inputSub;
+  int _touchKeys = 0;
+  int _controllerKeys = 0;
+  bool _controllerActive = false; // hides the on-screen pad while true
+  bool _menuOpen = false;
 
   // Pending state commands, by request id: (success message, failure message).
   int _nextRequestId = 1;
@@ -69,6 +83,43 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _core = GbaCore();
     _ticker = createTicker(_onTick);
     _start();
+    _initInput();
+  }
+
+  Future<void> _initInput() async {
+    final mappings = ControllerMappings(FileMappingStore());
+    await mappings.load();
+    if (!mounted) return;
+    _router = InputRouter(
+      mappings,
+      onKeys: (mask) {
+        _controllerKeys = mask;
+        _pushKeys();
+      },
+      onFastForward: (held) {
+        _ffControllerHold = held;
+        _applyFastForward();
+      },
+      onMenu: () {
+        if (!_menuOpen) _openMenu();
+      },
+    );
+    _inputSub = _gamepad.events.listen((event) {
+      if (_router?.handle(event) != null && !_controllerActive) {
+        setState(() => _controllerActive = true); // a controller is in use
+      }
+    });
+    _gamepad.start();
+  }
+
+  void _pushKeys() {
+    if (_error != null) return;
+    _core.setKeys(_touchKeys | _controllerKeys);
+  }
+
+  void _onTouchKeys(int mask) {
+    _touchKeys = mask;
+    _pushKeys();
   }
 
   void _start() {
@@ -247,6 +298,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   }
 
   Future<void> _openMenu() async {
+    _menuOpen = true;
     _core.pause();
     await showModalBottomSheet<void>(
       context: context,
@@ -263,12 +315,15 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         ]),
       ),
     );
+    _menuOpen = false;
     if (mounted) _core.resume();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _inputSub?.cancel();
+    _gamepad.dispose();
     _ticker.dispose();
     _core.dispose(); // stops the thread, drains the queue, flushes the save
     _image?.dispose();
@@ -341,8 +396,19 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                   : RawImage(image: _image, fit: BoxFit.contain, filterQuality: FilterQuality.none),
             ),
             Expanded(
-              // Inherits the app's orange-on-black theme so pressed buttons glow orange.
-              child: GbaGamepad(onKeysChanged: _core.setKeys),
+              // While a physical controller is in use the on-screen pad hides;
+              // touching the area brings it back.
+              child: _controllerActive
+                  ? Listener(
+                      behavior: HitTestBehavior.opaque,
+                      onPointerDown: (_) => setState(() => _controllerActive = false),
+                      child: const Center(
+                        child: Text('Controller connected — tap to show buttons',
+                            style: TextStyle(color: Colors.white38)),
+                      ),
+                    )
+                  // Inherits the app's orange-on-black theme (pressed = orange).
+                  : GbaGamepad(onKeysChanged: _onTouchKeys),
             ),
           ]),
         ),
