@@ -1,110 +1,114 @@
 // On-screen GBA gamepad with real multi-touch: each finger is tracked
-// separately, so you can hold the D-pad and press A/B at the same time,
-// and slide a finger across buttons (or around the D-pad) without lifting it.
-
-import 'dart:math' as math;
+// separately, so you can hold the D-pad and press A/B at the same time, and
+// slide a finger across buttons (or around the D-pad) without lifting it.
+//
+// Controls, their positions and sizes come from a GamepadLayout (see
+// gamepad_layout.dart), so the layout editor can move/resize everything. On top
+// of the GBA buttons it also hosts on-screen fast-forward and menu buttons,
+// which fire once on the press edge.
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../emulator/gba_core.dart';
+import 'gamepad_layout.dart';
 
 class GbaGamepad extends StatefulWidget {
-  const GbaGamepad({super.key, required this.onKeysChanged});
+  const GbaGamepad({
+    super.key,
+    required this.layout,
+    required this.onKeysChanged,
+    this.onFastForward,
+    this.onMenu,
+    this.opacity = 0.5,
+    this.haptics = true,
+  });
+
+  final GamepadLayout layout;
 
   /// Called with the OR of all held GbaButton bits whenever it changes.
   final ValueChanged<int> onKeysChanged;
+
+  /// Press-edge callbacks for the on-screen app-action buttons.
+  final VoidCallback? onFastForward;
+  final VoidCallback? onMenu;
+
+  final double opacity;
+  final bool haptics;
 
   @override
   State<GbaGamepad> createState() => _GbaGamepadState();
 }
 
-class _Button {
-  _Button(this.mask, this.label, this.shape);
-  final int mask;
-  final String label;
-  final Rect shape; // drawn as an oval/pill inside this rect
-}
-
-class _Layout {
-  _Layout(Size size) {
-    final unit = math.min(size.width / 2, size.height) / 3.2;
-    final midY = size.height * 0.48;
-
-    dpadCenter = Offset(size.width * 0.24, midY);
-    dpadRadius = unit * 1.05;
-
-    final abX = size.width * 0.77;
-    final r = unit * 0.5;
-    buttons = [
-      _Button(GbaButton.a, 'A',
-          Rect.fromCircle(center: Offset(abX + unit * 0.55, midY - unit * 0.35), radius: r)),
-      _Button(GbaButton.b, 'B',
-          Rect.fromCircle(center: Offset(abX - unit * 0.55, midY + unit * 0.35), radius: r)),
-      _Button(GbaButton.l, 'L',
-          Rect.fromLTWH(12, 8, unit * 1.9, unit * 0.62)),
-      _Button(GbaButton.r, 'R',
-          Rect.fromLTWH(size.width - 12 - unit * 1.9, 8, unit * 1.9, unit * 0.62)),
-      _Button(GbaButton.select, 'SELECT',
-          Rect.fromCenter(center: Offset(size.width / 2 - unit * 0.8, size.height - unit * 0.55),
-              width: unit * 1.3, height: unit * 0.42)),
-      _Button(GbaButton.start, 'START',
-          Rect.fromCenter(center: Offset(size.width / 2 + unit * 0.8, size.height - unit * 0.55),
-              width: unit * 1.3, height: unit * 0.42)),
-    ];
-  }
-
-  late final Offset dpadCenter;
-  late final double dpadRadius;
-  late final List<_Button> buttons;
-
-  /// Buttons under one finger. Hit areas are a little larger than the drawing
-  /// so near-misses still register, like on a real phone emulator.
-  int hit(Offset point) {
-    var mask = 0;
-    final d = point - dpadCenter;
-    if (d.distance <= dpadRadius * 1.35 && d.distance >= dpadRadius * 0.2) {
-      // 8-way D-pad: a direction is on when the finger is within ~67° of it.
-      final len = d.distance;
-      if (d.dx > 0.38 * len) mask |= GbaButton.right;
-      if (d.dx < -0.38 * len) mask |= GbaButton.left;
-      if (d.dy > 0.38 * len) mask |= GbaButton.down;
-      if (d.dy < -0.38 * len) mask |= GbaButton.up;
-      return mask;
-    }
-    for (final b in buttons) {
-      if (b.shape.inflate(b.shape.shortestSide * 0.25).contains(point)) {
-        mask |= b.mask;
-      }
-    }
-    return mask;
-  }
-}
-
 class _GbaGamepadState extends State<GbaGamepad> {
   final Map<int, Offset> _fingers = {};
   int _keys = 0;
-  _Layout? _layout;
+  Set<ControlId> _pressed = {};
+  Size _size = Size.zero;
+
+  /// Computes the GBA mask and the set of pressed controls for all fingers.
+  (int, Set<ControlId>) _evaluate() {
+    var mask = 0;
+    final pressed = <ControlId>{};
+    for (final point in _fingers.values) {
+      for (final id in ControlId.values) {
+        final spec = widget.layout.controls[id];
+        if (spec == null) continue;
+        final rect = spec.rectIn(_size, id.shape);
+        if (id == ControlId.dpad) {
+          final dirs = _dpadDirections(point, rect);
+          if (dirs != 0) {
+            mask |= dirs;
+            pressed.add(id);
+          }
+        } else if (rect.inflate(rect.shortestSide * 0.2).contains(point)) {
+          pressed.add(id);
+          final bit = id.gbaBit;
+          if (bit != null) mask |= bit;
+        }
+      }
+    }
+    return (mask, pressed);
+  }
+
+  /// 8-way D-pad: a direction is on when the finger is within ~67° of it.
+  int _dpadDirections(Offset point, Rect rect) {
+    final center = rect.center;
+    final radius = rect.width / 2;
+    final d = point - center;
+    final len = d.distance;
+    if (len > radius * 1.35 || len < radius * 0.2) return 0;
+    var mask = 0;
+    if (d.dx > 0.38 * len) mask |= GbaButton.right;
+    if (d.dx < -0.38 * len) mask |= GbaButton.left;
+    if (d.dy > 0.38 * len) mask |= GbaButton.down;
+    if (d.dy < -0.38 * len) mask |= GbaButton.up;
+    return mask;
+  }
 
   void _update() {
-    final layout = _layout;
-    if (layout == null) return;
-    var keys = 0;
-    for (final point in _fingers.values) {
-      keys |= layout.hit(point);
+    final (mask, pressed) = _evaluate();
+
+    // Press-edge app actions + haptics for any newly pressed control.
+    final newlyPressed = pressed.difference(_pressed);
+    if (newlyPressed.isNotEmpty && widget.haptics) {
+      HapticFeedback.selectionClick();
     }
-    if (keys == _keys) return;
-    if (keys & ~_keys != 0) {
-      HapticFeedback.selectionClick(); // a new button went down
-    }
-    setState(() => _keys = keys);
-    widget.onKeysChanged(keys);
+    if (newlyPressed.contains(ControlId.fastForward)) widget.onFastForward?.call();
+    if (newlyPressed.contains(ControlId.menu)) widget.onMenu?.call();
+
+    final keysChanged = mask != _keys;
+    setState(() {
+      _keys = mask;
+      _pressed = pressed;
+    });
+    if (keysChanged) widget.onKeysChanged(mask);
   }
 
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(builder: (context, constraints) {
-      _layout = _Layout(constraints.biggest);
+      _size = constraints.biggest;
       return Listener(
         behavior: HitTestBehavior.opaque,
         onPointerDown: (e) {
@@ -125,56 +129,107 @@ class _GbaGamepadState extends State<GbaGamepad> {
         },
         child: CustomPaint(
           size: constraints.biggest,
-          painter: _GamepadPainter(_layout!, _keys, Theme.of(context).colorScheme),
+          painter: GamepadPainter(
+            layout: widget.layout,
+            keys: _keys,
+            pressed: _pressed,
+            opacity: widget.opacity,
+            colors: Theme.of(context).colorScheme,
+          ),
         ),
       );
     });
   }
 }
 
-class _GamepadPainter extends CustomPainter {
-  _GamepadPainter(this.layout, this.keys, this.colors);
+/// Paints the controls of a [GamepadLayout]. Shared by play and the editor.
+class GamepadPainter extends CustomPainter {
+  GamepadPainter({
+    required this.layout,
+    required this.colors,
+    this.keys = 0,
+    this.pressed = const {},
+    this.opacity = 0.5,
+    this.selected,
+  });
 
-  final _Layout layout;
-  final int keys;
+  final GamepadLayout layout;
   final ColorScheme colors;
+  final int keys;
+  final Set<ControlId> pressed;
+  final double opacity;
+  final ControlId? selected; // highlighted in the editor
 
   @override
   void paint(Canvas canvas, Size size) {
-    final idle = Paint()..color = colors.onSurface.withValues(alpha: 0.14);
-    final pressed = Paint()..color = colors.primary.withValues(alpha: 0.55);
-    Paint fill(int mask) => keys & mask != 0 ? pressed : idle;
+    final idleAlpha = (opacity * 0.4).clamp(0.05, 1.0);
+    final pressedAlpha = (opacity + 0.35).clamp(0.2, 1.0);
+    final labelAlpha = (opacity + 0.35).clamp(0.3, 1.0);
+    final idle = Paint()..color = colors.onSurface.withValues(alpha: idleAlpha);
+    final hot = Paint()..color = colors.primary.withValues(alpha: pressedAlpha);
 
-    // D-pad: a plus shape, each arm lit by its own direction.
-    final c = layout.dpadCenter;
-    final arm = layout.dpadRadius;
+    for (final id in ControlId.values) {
+      final spec = layout.controls[id];
+      if (spec == null) continue;
+      final rect = spec.rectIn(size, id.shape);
+      if (id == ControlId.dpad) {
+        _paintDpad(canvas, rect, idle, idleAlpha);
+      } else {
+        final paint = pressed.contains(id) ? hot : idle;
+        final rr = RRect.fromRectAndRadius(rect, Radius.circular(rect.shortestSide / 2));
+        canvas.drawRRect(rr, paint);
+        _paintLabel(canvas, id.label, rect, labelAlpha);
+      }
+      if (id == selected) _paintSelection(canvas, rect);
+    }
+  }
+
+  void _paintDpad(Canvas canvas, Rect rect, Paint idle, double idleAlpha) {
+    final c = rect.center;
+    final arm = rect.width / 2;
     final w = arm * 0.62;
     final radius = Radius.circular(w * 0.2);
-    canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromCenter(center: c, width: w, height: w), radius), idle);
-    void armRect(int mask, Rect r) => canvas.drawRRect(RRect.fromRectAndRadius(r, radius), fill(mask));
+    final hot = Paint()..color = colors.primary.withValues(alpha: (opacity + 0.35).clamp(0.2, 1.0));
+    Paint fill(int bit) => keys & bit != 0 ? hot : idle;
+    canvas.drawRRect(
+        RRect.fromRectAndRadius(Rect.fromCenter(center: c, width: w, height: w), radius), idle);
+    void armRect(int bit, Rect r) =>
+        canvas.drawRRect(RRect.fromRectAndRadius(r, radius), fill(bit));
     armRect(GbaButton.up, Rect.fromLTRB(c.dx - w / 2, c.dy - arm, c.dx + w / 2, c.dy - w / 2));
     armRect(GbaButton.down, Rect.fromLTRB(c.dx - w / 2, c.dy + w / 2, c.dx + w / 2, c.dy + arm));
     armRect(GbaButton.left, Rect.fromLTRB(c.dx - arm, c.dy - w / 2, c.dx - w / 2, c.dy + w / 2));
     armRect(GbaButton.right, Rect.fromLTRB(c.dx + w / 2, c.dy - w / 2, c.dx + arm, c.dy + w / 2));
+  }
 
-    for (final b in layout.buttons) {
-      final rr = RRect.fromRectAndRadius(b.shape, Radius.circular(b.shape.shortestSide / 2));
-      canvas.drawRRect(rr, fill(b.mask));
-      final text = TextPainter(
-        text: TextSpan(
-          text: b.label,
-          style: TextStyle(
-            color: colors.onSurface.withValues(alpha: 0.8),
-            fontSize: b.shape.shortestSide * (b.label.length > 1 ? 0.36 : 0.45),
-            fontWeight: FontWeight.w600,
-          ),
+  void _paintLabel(Canvas canvas, String label, Rect rect, double alpha) {
+    if (label.isEmpty) return;
+    final tp = TextPainter(
+      text: TextSpan(
+        text: label,
+        style: TextStyle(
+          color: colors.onSurface.withValues(alpha: alpha),
+          fontSize: rect.shortestSide * (label.length > 1 ? 0.36 : 0.5),
+          fontWeight: FontWeight.w600,
         ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      text.paint(canvas, b.shape.center - Offset(text.width / 2, text.height / 2));
-    }
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(canvas, rect.center - Offset(tp.width / 2, tp.height / 2));
+  }
+
+  void _paintSelection(Canvas canvas, Rect rect) {
+    final border = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2
+      ..color = colors.primary;
+    canvas.drawRect(rect.inflate(6), border);
   }
 
   @override
-  bool shouldRepaint(_GamepadPainter old) => old.keys != keys || old.layout != layout;
+  bool shouldRepaint(GamepadPainter old) =>
+      old.keys != keys ||
+      old.pressed != pressed ||
+      old.opacity != opacity ||
+      old.selected != selected ||
+      !identical(old.layout, layout);
 }

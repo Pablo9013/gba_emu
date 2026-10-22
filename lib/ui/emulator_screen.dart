@@ -18,6 +18,8 @@ import '../input/controller_mappings.dart';
 import '../input/gamepad_channel.dart';
 import '../input/input_router.dart';
 import 'gamepad.dart';
+import 'gamepad_editor.dart';
+import 'gamepad_layout.dart';
 import 'state_slots_sheet.dart';
 
 class EmulatorScreen extends StatefulWidget {
@@ -72,6 +74,11 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   bool _controllerActive = false; // hides the on-screen pad while true
   bool _menuOpen = false;
 
+  // On-screen gamepad layout (portrait + landscape), opacity, haptics.
+  final LayoutRepository _layoutRepo = LayoutRepository(FileLayoutStore());
+  LayoutSettings? _layout;
+  bool _editing = false;
+
   // Pending state commands, by request id: (success message, failure message).
   int _nextRequestId = 1;
   final Map<int, (String, String)> _pending = {};
@@ -84,6 +91,9 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _ticker = createTicker(_onTick);
     _start();
     _initInput();
+    _layoutRepo.load().then((l) {
+      if (mounted) setState(() => _layout = l);
+    });
   }
 
   Future<void> _initInput() async {
@@ -302,21 +312,84 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _core.pause();
     await showModalBottomSheet<void>(
       context: context,
-      builder: (context) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ListTile(
-            leading: const Icon(Icons.restart_alt),
-            title: const Text('Reset game'),
-            onTap: () {
-              Navigator.pop(context);
-              _core.request(GbaCmd.reset, id: _nextRequestId++);
-            },
-          ),
-        ]),
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheet) => SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            ListTile(
+              leading: const Icon(Icons.bookmarks_outlined),
+              title: const Text('Save states'),
+              onTap: () {
+                Navigator.pop(context);
+                _openStates();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.fast_forward),
+              title: const Text('Fast-forward speed'),
+              trailing: Wrap(spacing: 4, children: [
+                for (final s in _FfSpeed.values)
+                  ChoiceChip(
+                    label: Text(s.label),
+                    selected: _ffSpeed == s,
+                    onSelected: (_) {
+                      _chooseSpeed(s);
+                      setSheet(() {});
+                    },
+                  ),
+              ]),
+            ),
+            ListTile(
+              leading: const Icon(Icons.edit_outlined),
+              title: const Text('Edit button layout'),
+              onTap: () {
+                Navigator.pop(context);
+                _enterEditMode();
+              },
+            ),
+            if (_layout != null)
+              SwitchListTile(
+                secondary: const Icon(Icons.vibration),
+                title: const Text('Haptics'),
+                value: _layout!.haptics,
+                onChanged: (v) {
+                  setState(() => _layout!.haptics = v);
+                  _layoutRepo.save(_layout!);
+                  setSheet(() {});
+                },
+              ),
+            ListTile(
+              leading: const Icon(Icons.restart_alt),
+              title: const Text('Reset game'),
+              onTap: () {
+                Navigator.pop(context);
+                _core.request(GbaCmd.reset, id: _nextRequestId++);
+              },
+            ),
+          ]),
+        ),
       ),
     );
     _menuOpen = false;
-    if (mounted) _core.resume();
+    if (mounted && !_editing) _core.resume();
+  }
+
+  void _enterEditMode() {
+    _core.pause();
+    setState(() => _editing = true);
+  }
+
+  void _commitLayout(bool landscape, GamepadLayout layout, double opacity) {
+    final settings = _layout;
+    if (settings == null) return;
+    if (landscape) {
+      settings.landscape = layout;
+    } else {
+      settings.portrait = layout;
+    }
+    settings.opacity = opacity;
+    _layoutRepo.save(settings);
+    setState(() => _editing = false);
+    _core.resume();
   }
 
   @override
@@ -335,84 +408,152 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     if (_error != null) {
       return Scaffold(appBar: AppBar(), body: Center(child: Text(_error!)));
     }
-    final colors = Theme.of(context).colorScheme;
+    final layout = _layout;
+    if (layout == null) {
+      return const Scaffold(backgroundColor: Colors.black, body: SizedBox.expand());
+    }
+    final isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) _leave();
+        if (didPop) return;
+        if (_editing) {
+          setState(() => _editing = false);
+          _core.resume();
+        } else {
+          _leave();
+        }
       },
       child: Scaffold(
         backgroundColor: Colors.black,
         body: SafeArea(
-          child: Column(children: [
-            Row(children: [
-              IconButton(
-                color: Colors.white70,
-                icon: const Icon(Icons.arrow_back),
-                onPressed: _leave,
-              ),
-              const Spacer(),
-              // Fast-forward speed chooser.
-              PopupMenuButton<_FfSpeed>(
-                tooltip: 'Fast-forward speed',
-                initialValue: _ffSpeed,
-                onSelected: _chooseSpeed,
-                itemBuilder: (_) => [
-                  for (final s in _FfSpeed.values)
-                    PopupMenuItem(value: s, child: Text(s.label)),
-                ],
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  child: Text(_ffSpeed.label,
-                      style: TextStyle(
-                          color: colors.primary, fontWeight: FontWeight.w700)),
-                ),
-              ),
-              // Toggle fast-forward.
-              IconButton(
-                color: _ffToggle ? colors.primary : Colors.white70,
-                tooltip: 'Toggle fast-forward',
-                icon: const Icon(Icons.fast_forward),
-                onPressed: _toggleFastForward,
-              ),
-              IconButton(
-                color: Colors.white70,
-                tooltip: 'Save states',
-                icon: const Icon(Icons.bookmarks_outlined),
-                onPressed: _openStates,
-              ),
-              IconButton(
-                color: Colors.white70,
-                tooltip: 'Menu',
-                icon: const Icon(Icons.more_vert),
-                onPressed: _openMenu,
-              ),
-            ]),
-            AspectRatio(
-              aspectRatio: GbaCore.screenWidth / GbaCore.screenHeight,
-              child: _image == null
-                  ? const ColoredBox(color: Colors.black)
-                  // Nearest-neighbour scaling keeps pixel art sharp.
-                  : RawImage(image: _image, fit: BoxFit.contain, filterQuality: FilterQuality.none),
-            ),
-            Expanded(
-              // While a physical controller is in use the on-screen pad hides;
-              // touching the area brings it back.
-              child: _controllerActive
-                  ? Listener(
-                      behavior: HitTestBehavior.opaque,
-                      onPointerDown: (_) => setState(() => _controllerActive = false),
-                      child: const Center(
-                        child: Text('Controller connected — tap to show buttons',
-                            style: TextStyle(color: Colors.white38)),
-                      ),
-                    )
-                  // Inherits the app's orange-on-black theme (pressed = orange).
-                  : GbaGamepad(onKeysChanged: _onTouchKeys),
-            ),
-          ]),
+          child: isLandscape ? _landscape(layout) : _portrait(layout),
         ),
       ),
+    );
+  }
+
+  Widget _gameImage() => _image == null
+      ? const ColoredBox(color: Colors.black)
+      // Nearest-neighbour scaling keeps pixel art sharp.
+      : RawImage(image: _image, fit: BoxFit.contain, filterQuality: FilterQuality.none);
+
+  Widget _portrait(LayoutSettings layout) {
+    return Column(children: [
+      if (!_editing) _topBar(),
+      AspectRatio(
+        aspectRatio: GbaCore.screenWidth / GbaCore.screenHeight,
+        child: _gameImage(),
+      ),
+      Expanded(child: _controls(false, layout)),
+    ]);
+  }
+
+  Widget _landscape(LayoutSettings layout) {
+    return Stack(children: [
+      Positioned.fill(
+        child: Center(
+          child: AspectRatio(
+            aspectRatio: GbaCore.screenWidth / GbaCore.screenHeight,
+            child: _gameImage(),
+          ),
+        ),
+      ),
+      Positioned.fill(child: _controls(true, layout)),
+      if (!_editing)
+        Positioned(
+          top: 4,
+          left: 4,
+          child: Row(children: [
+            _glassButton(Icons.arrow_back, 'Back', _leave),
+            _glassButton(Icons.more_vert, 'Menu', _openMenu),
+          ]),
+        ),
+    ]);
+  }
+
+  Widget _glassButton(IconData icon, String tooltip, VoidCallback onPressed) {
+    return IconButton(
+      tooltip: tooltip,
+      color: Colors.white70,
+      icon: Icon(icon),
+      onPressed: onPressed,
+    );
+  }
+
+  Widget _topBar() {
+    final colors = Theme.of(context).colorScheme;
+    return Row(children: [
+      IconButton(
+        color: Colors.white70,
+        icon: const Icon(Icons.arrow_back),
+        onPressed: _leave,
+      ),
+      const Spacer(),
+      PopupMenuButton<_FfSpeed>(
+        tooltip: 'Fast-forward speed',
+        initialValue: _ffSpeed,
+        onSelected: _chooseSpeed,
+        itemBuilder: (_) => [
+          for (final s in _FfSpeed.values)
+            PopupMenuItem(value: s, child: Text(s.label)),
+        ],
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Text(_ffSpeed.label,
+              style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700)),
+        ),
+      ),
+      IconButton(
+        color: _ffToggle ? colors.primary : Colors.white70,
+        tooltip: 'Toggle fast-forward',
+        icon: const Icon(Icons.fast_forward),
+        onPressed: _toggleFastForward,
+      ),
+      IconButton(
+        color: Colors.white70,
+        tooltip: 'Save states',
+        icon: const Icon(Icons.bookmarks_outlined),
+        onPressed: _openStates,
+      ),
+      IconButton(
+        color: Colors.white70,
+        tooltip: 'Menu',
+        icon: const Icon(Icons.more_vert),
+        onPressed: _openMenu,
+      ),
+    ]);
+  }
+
+  Widget _controls(bool isLandscape, LayoutSettings layout) {
+    if (_editing) {
+      return GamepadEditor(
+        layout: layout.forLandscape(isLandscape),
+        opacity: layout.opacity,
+        landscape: isLandscape,
+        onCommit: (l, o) => _commitLayout(isLandscape, l, o),
+      );
+    }
+    if (_controllerActive) {
+      // While a physical controller is in use the on-screen pad hides;
+      // touching the area brings it back.
+      return Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: (_) => setState(() => _controllerActive = false),
+        child: const Center(
+          child: Text('Controller connected — tap to show buttons',
+              style: TextStyle(color: Colors.white38)),
+        ),
+      );
+    }
+    // Inherits the app's orange-on-black theme (pressed = orange).
+    return GbaGamepad(
+      layout: layout.forLandscape(isLandscape),
+      opacity: layout.opacity,
+      haptics: layout.haptics,
+      onKeysChanged: _onTouchKeys,
+      onFastForward: _toggleFastForward,
+      onMenu: _openMenu,
     );
   }
 }

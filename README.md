@@ -28,7 +28,15 @@ default profile plus one profile per controller (fast-forward and menu are
 mappable, and fast-forward is hold-to-go-fast on a controller). The on-screen
 pad hides automatically while a controller is in use and returns on touch.
 
-Milestones 4–6 (layout editor, cheats, ROM patching) are next.
+**Milestone 4 (done): on-screen layout editor.** Separate portrait and
+landscape layouts (landscape centres the screen with controls on both sides).
+An edit mode lets you drag and resize every control (D-pad, A, B, L, R, Start,
+Select, fast-forward, menu), set global opacity, and reset to defaults; layouts
+persist as JSON. The multi-touch behaviour (independent fingers, sliding, 8-way
+D-pad, haptics) is kept, with a haptics on/off setting. On-screen fast-forward
+and menu buttons fire on the press edge.
+
+Milestones 5–6 (cheats, ROM patching) are next.
 
 ```
 lib/input/
@@ -169,7 +177,7 @@ LD_LIBRARY_PATH=build/tsan ./build/tsan/bridge_smoke_test build/test.gba build
 
 ## Known limits of v0.5 so far
 
-- The on-screen layout editor, cheats and ROM patching are Milestones 4–6.
+- Cheats and ROM patching are Milestones 5–6.
 - Save-state thumbnails are rendered from the last displayed frame, so they
   match the save within a frame or two.
 - Controller input is **unverified on real hardware** here (built and
