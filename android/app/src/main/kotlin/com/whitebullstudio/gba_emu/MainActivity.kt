@@ -15,11 +15,15 @@ class MainActivity : FlutterActivity() {
     private val channelName = "gba_emu/input"
     private var sink: EventChannel.EventSink? = null
 
-    // Axes we care about: left stick, right stick (Z/RZ) and the hat D-pad.
+    // Axes we care about: left stick, right stick (Z/RZ), the hat D-pad, and the
+    // L2/R2 triggers (controllers vary: LTRIGGER/RTRIGGER on some, GAS/BRAKE on
+    // others — forward all; each rests at 0 and is captured as a normal press).
     private val axes = intArrayOf(
         MotionEvent.AXIS_X, MotionEvent.AXIS_Y,
         MotionEvent.AXIS_Z, MotionEvent.AXIS_RZ,
         MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y,
+        MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_RTRIGGER,
+        MotionEvent.AXIS_GAS, MotionEvent.AXIS_BRAKE,
     )
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
