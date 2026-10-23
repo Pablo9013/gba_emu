@@ -8,6 +8,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gba_emu/ui/gamepad.dart';
 import 'package:gba_emu/ui/gamepad_layout.dart';
@@ -39,6 +40,13 @@ void main() {
   final scheme = ColorScheme.fromSeed(
       seedColor: const Color(0xFFFF991C), brightness: Brightness.dark);
 
+  setUpAll(() async {
+    // Real text in the renders instead of the Ahem test font's blocks.
+    final bytes = File('test/fonts/Roboto-Regular.ttf').readAsBytesSync();
+    await (FontLoader('Roboto')..addFont(Future.value(ByteData.view(bytes.buffer))))
+        .load();
+  });
+
   testWidgets('render default layout previews', (tester) async {
     final dir = Directory('build/previews')..createSync(recursive: true);
 
@@ -66,7 +74,8 @@ void main() {
                     color: const Color(0xFF14202A),
                     alignment: Alignment.center,
                     child: const Text('GAME',
-                        style: TextStyle(color: Colors.white24, fontSize: 18)),
+                        style: TextStyle(
+                            color: Colors.white24, fontSize: 18, fontFamily: 'Roboto')),
                   ),
                 ),
                 Positioned.fill(
@@ -75,6 +84,7 @@ void main() {
                       layout: layout,
                       colors: scheme,
                       opacity: 0.85,
+                      fontFamily: 'Roboto',
                     ),
                   ),
                 ),

@@ -275,39 +275,59 @@ class GamepadLayout {
 
     if (o == Orientation.portrait) {
       final ca = Rect.fromLTRB(u.left, game.bottom, u.right, u.bottom);
-      final topY = ca.top + em + _hit(ControlId.l, short).$2 / 2;
       final mainHalf = math.max(_hit(ControlId.dpad, short).$2 / 2, _clusterExtent(short));
       final ssHalfH = _hit(ControlId.start, short).$2 / 2;
-      // Main line sits low in the thumb zone, but never so low that Start/Select
-      // fall off the bottom on short control areas (near-square foldables).
+      final dpadHalf = _hit(ControlId.dpad, short).$2 / 2;
+      final clusterHalf = _clusterExtent(short);
+      final lHalf = _hit(ControlId.l, short).$2 / 2;
+      final ffHalf = _hit(ControlId.fastForward, short).$2 / 2;
+      final ffW = _hit(ControlId.fastForward, short).$1;
+      const above = 7.0 * _lpPerMm; // L/R sit ~7mm above their cluster
+
+      // Fast-forward / menu stay in the top row, just under the game.
+      final sysY = ca.top + em + ffHalf;
       final maxMainY = ca.bottom - em - 2 * ssHalfH - em - mainHalf;
-      final mainY = math.min(ca.top + ca.height * 0.58, maxMainY);
+      // Room to drop the shoulders to just above their cluster?
+      final minMainY = sysY + ffHalf + gap + 2 * lHalf + above + dpadHalf;
+      final roomy = minMainY <= maxMainY;
+
+      final mainY = roomy
+          ? (ca.top + ca.height * 0.46).clamp(minMainY, maxMainY)
+          : math.min(ca.top + ca.height * 0.58, maxMainY);
 
       place(ControlId.dpad, Offset(u.left + edgeDist, mainY));
       final (aC, bC) = _cluster(Offset(u.right - edgeDist, mainY), short);
       place(ControlId.a, aC);
       place(ControlId.b, bC);
 
-      // Slim shoulders in the top corners, aligned to the edge margin.
-      place(ControlId.l, Offset(u.left + em + _drawn(ControlId.l, short).$1 / 2, topY));
-      place(ControlId.r, Offset(u.right - em - _drawn(ControlId.r, short).$1 / 2, topY));
-
-      // Fast-forward / menu: a small pair in the top centre, away from thumbs.
-      // Side by side if there's room between the shoulders, else stacked.
-      final ffW = _hit(ControlId.fastForward, short).$1;
-      final ffHh = _hit(ControlId.fastForward, short).$2 / 2;
-      final lHitRight = u.left + em + _drawn(ControlId.l, short).$1 / 2 + _hit(ControlId.l, short).$1 / 2;
-      final rHitLeft = u.right - em - _drawn(ControlId.r, short).$1 / 2 - _hit(ControlId.r, short).$1 / 2;
-      if (rHitLeft - lHitRight >= 2 * ffW + 3 * gap) {
-        place(ControlId.fastForward, Offset(u.center.dx - ffW / 2 - gap / 2, topY));
-        place(ControlId.menu, Offset(u.center.dx + ffW / 2 + gap / 2, topY));
+      if (roomy) {
+        // Slim shoulders just above their cluster, aligned to the edge margin.
+        place(ControlId.l,
+            Offset(u.left + em + _drawn(ControlId.l, short).$1 / 2, mainY - dpadHalf - above - lHalf));
+        place(ControlId.r,
+            Offset(u.right - em - _drawn(ControlId.r, short).$1 / 2, mainY - clusterHalf - above - lHalf));
+        // Fast-forward / menu: a small pair centred in the top row.
+        place(ControlId.fastForward, Offset(u.center.dx - ffW / 2 - gap / 2, sysY));
+        place(ControlId.menu, Offset(u.center.dx + ffW / 2 + gap / 2, sysY));
       } else {
-        place(ControlId.fastForward, Offset(u.center.dx, topY));
-        place(ControlId.menu, Offset(u.center.dx, topY + ffHh + gap + _hit(ControlId.menu, short).$2 / 2));
+        // Compact (short control areas): shoulders in the top corners, with
+        // fast-forward/menu between them (stacked if the gap is tight).
+        final topY = ca.top + em + lHalf;
+        place(ControlId.l, Offset(u.left + em + _drawn(ControlId.l, short).$1 / 2, topY));
+        place(ControlId.r, Offset(u.right - em - _drawn(ControlId.r, short).$1 / 2, topY));
+        final lHitRight = u.left + em + _drawn(ControlId.l, short).$1 / 2 + _hit(ControlId.l, short).$1 / 2;
+        final rHitLeft = u.right - em - _drawn(ControlId.r, short).$1 / 2 - _hit(ControlId.r, short).$1 / 2;
+        if (rHitLeft - lHitRight >= 2 * ffW + 3 * gap) {
+          place(ControlId.fastForward, Offset(u.center.dx - ffW / 2 - gap / 2, topY));
+          place(ControlId.menu, Offset(u.center.dx + ffW / 2 + gap / 2, topY));
+        } else {
+          place(ControlId.fastForward, Offset(u.center.dx, topY));
+          place(ControlId.menu, Offset(u.center.dx, topY + ffHalf + gap + ffHalf));
+        }
       }
 
       // Start/Select small pair, centred below the main line.
-      final ssY = mainY + mainHalf + em + _hit(ControlId.start, short).$2 / 2;
+      final ssY = mainY + mainHalf + em + ssHalfH;
       final selHalf = _hit(ControlId.select, short).$1 / 2;
       final stHalf = _hit(ControlId.start, short).$1 / 2;
       place(ControlId.select, Offset(u.center.dx - selHalf - gap / 2, ssY));

@@ -110,7 +110,9 @@ void _assertCommonInvariants(GamepadLayout layout, Size size, EdgeInsets safe, S
 }
 
 // Grouping / alignment design rules.
-void _assertDesign(GamepadLayout layout, Size size, EdgeInsets safe, String name) {
+void _assertDesign(GamepadLayout layout, Size size, EdgeInsets safe, Orientation o,
+    String name,
+    {bool shouldersAboveCluster = false}) {
   final u = _usable(size, safe);
   final a = _center(layout, size, ControlId.a);
   final b = _center(layout, size, ControlId.b);
@@ -153,6 +155,19 @@ void _assertDesign(GamepadLayout layout, Size size, EdgeInsets safe, String name
           reason: '$name $sys too close to $btn');
     }
   }
+
+  // Portrait (roomy devices): the shoulders sit just above their cluster
+  // (~6-8mm), closer to the thumbs than the top of the control area.
+  if (o == Orientation.portrait && shouldersAboveCluster) {
+    final lHit = layout.controls[ControlId.l]!.hitRectIn(size, ControlShape.pill);
+    final rHit = layout.controls[ControlId.r]!.hitRectIn(size, ControlShape.pill);
+    final dpadHit = layout.controls[ControlId.dpad]!.hitRectIn(size, ControlShape.dpad);
+    final aTop = a.dy - _roundRadius(layout, size, ControlId.a);
+    final gapL = dpadHit.top - lHit.bottom; // L above the D-pad
+    final gapR = aTop - rHit.bottom; // R above the A/B cluster
+    expect(gapL, inInclusiveRange(5 * _lpPerMm, 9 * _lpPerMm), reason: '$name L gap $gapL');
+    expect(gapR, inInclusiveRange(5 * _lpPerMm, 9 * _lpPerMm), reason: '$name R gap $gapR');
+  }
 }
 
 void main() {
@@ -162,7 +177,10 @@ void main() {
         final layout =
             GamepadLayout.defaultFor(d.size, d.safe, Orientation.portrait, aspectValue);
         _assertCommonInvariants(layout, d.size, d.safe, 'portrait ${d.name}');
-        _assertDesign(layout, d.size, d.safe, 'portrait ${d.name}');
+        // Small/near-square control areas use the compact top-corner shoulders.
+        final roomy = !d.name.contains('small') && !d.name.contains('foldable');
+        _assertDesign(layout, d.size, d.safe, Orientation.portrait, 'portrait ${d.name}',
+            shouldersAboveCluster: roomy);
       });
     }
   });
@@ -173,7 +191,7 @@ void main() {
         final layout =
             GamepadLayout.defaultFor(d.size, d.safe, Orientation.landscape, aspectValue);
         _assertCommonInvariants(layout, d.size, d.safe, 'landscape ${d.name}');
-        _assertDesign(layout, d.size, d.safe, 'landscape ${d.name}');
+        _assertDesign(layout, d.size, d.safe, Orientation.landscape, 'landscape ${d.name}');
       });
 
       test('${d.name} keeps controls off the game when columns are wide enough', () {

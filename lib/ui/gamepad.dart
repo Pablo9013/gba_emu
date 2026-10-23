@@ -153,6 +153,7 @@ class GamepadPainter extends CustomPainter {
     this.pressed = const {},
     this.opacity = 0.5,
     this.selected,
+    this.fontFamily,
   });
 
   final GamepadLayout layout;
@@ -161,6 +162,7 @@ class GamepadPainter extends CustomPainter {
   final Set<ControlId> pressed;
   final double opacity;
   final ControlId? selected; // highlighted in the editor
+  final String? fontFamily; // used by the golden renderer; null = app default
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -206,17 +208,48 @@ class GamepadPainter extends CustomPainter {
     armRect(GbaButton.right, Rect.fromLTRB(c.dx + w / 2, c.dy - w / 2, c.dx + arm, c.dy + w / 2));
   }
 
-  // Fast-forward / menu: a thin outlined circle with the glyph, dimmer than the
-  // game buttons so it reads as a secondary system control.
+  // Fast-forward / menu: a thin outlined circle with a vector icon (double
+  // chevron / hamburger), dimmer than the game buttons so it reads as a
+  // secondary system control. Icons are drawn (not glyphs) so they never depend
+  // on font coverage.
   void _paintAction(Canvas canvas, ControlId id, Rect rect, bool isPressed,
       double idleAlpha, double labelAlpha) {
-    final a = (idleAlpha * 0.9).clamp(0.05, 1.0);
+    final tint = (isPressed ? colors.primary : colors.onSurface);
     final ring = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = (rect.shortestSide * 0.06).clamp(1.0, 2.5)
-      ..color = (isPressed ? colors.primary : colors.onSurface).withValues(alpha: a + 0.1);
+      ..color = tint.withValues(alpha: (idleAlpha + 0.1).clamp(0.1, 1.0));
     canvas.drawCircle(rect.center, rect.shortestSide / 2, ring);
-    _paintLabel(canvas, id.label, rect, (labelAlpha * 0.85).clamp(0.3, 1.0));
+
+    final iconAlpha = (labelAlpha * 0.9).clamp(0.3, 1.0);
+    final fill = Paint()..color = tint.withValues(alpha: iconAlpha);
+    final c = rect.center;
+    final s = rect.shortestSide;
+
+    if (id == ControlId.fastForward) {
+      // Two right-pointing triangles (»).
+      Path chevron(double ox) => Path()
+        ..moveTo(c.dx + ox - s * 0.11, c.dy - s * 0.16)
+        ..lineTo(c.dx + ox + s * 0.13, c.dy)
+        ..lineTo(c.dx + ox - s * 0.11, c.dy + s * 0.16)
+        ..close();
+      canvas.drawPath(chevron(-s * 0.13), fill);
+      canvas.drawPath(chevron(s * 0.11), fill);
+    } else {
+      // Three horizontal bars (hamburger).
+      final w = s * 0.46;
+      final bar = s * 0.075;
+      final step = s * 0.16;
+      for (final dy in [-step, 0.0, step]) {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromCenter(center: Offset(c.dx, c.dy + dy), width: w, height: bar),
+            Radius.circular(bar / 2),
+          ),
+          fill,
+        );
+      }
+    }
   }
 
   void _paintLabel(Canvas canvas, String label, Rect rect, double alpha) {
@@ -228,6 +261,7 @@ class GamepadPainter extends CustomPainter {
           color: colors.onSurface.withValues(alpha: alpha),
           fontSize: rect.shortestSide * (label.length > 1 ? 0.36 : 0.5),
           fontWeight: FontWeight.w600,
+          fontFamily: fontFamily,
         ),
       ),
       textDirection: TextDirection.ltr,
