@@ -494,7 +494,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         backgroundColor: Colors.black,
         body: Stack(children: [
           Positioned.fromRect(rect: game, child: _gameImage()),
-          Positioned.fill(child: _controls(orientation, layout, settings)),
+          Positioned.fill(child: _controls(orientation, layout, settings, game)),
         ]),
       ),
     );
@@ -505,7 +505,8 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       // Nearest-neighbour scaling keeps pixel art sharp.
       : RawImage(image: _image, fit: BoxFit.contain, filterQuality: FilterQuality.none);
 
-  Widget _controls(Orientation orientation, GamepadLayout layout, LayoutSettings settings) {
+  Widget _controls(
+      Orientation orientation, GamepadLayout layout, LayoutSettings settings, Rect game) {
     if (_editing) {
       return GamepadEditor(
         layout: layout,
@@ -536,6 +537,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       layout: layout,
       opacity: settings.opacity,
       haptics: settings.haptics,
+      gameRect: game,
       onKeysChanged: _onTouchKeys,
       onFastForward: _toggleFastForward,
       onMenu: _openMenu,

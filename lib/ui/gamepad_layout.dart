@@ -176,22 +176,30 @@ class GamepadLayout {
   static double _edge(double short) => 4.0 * _lpPerMm; // ~4mm edge margin
   static double _gap(double short) => 2.5 * _lpPerMm; // ~2.5mm A/B & pair gap
 
-  /// Drawn primary dimension (logical px): scales with the screen, clamped to a
-  /// comfortable physical range (same caps on tablets).
-  static double _primaryPx(ControlId id, double short) {
+  /// How far controls may shrink below their comfortable size when the side
+  /// columns are tight (landscape). 0.8 of the min takes the D-pad from 20->16mm
+  /// and A/B from 10->8mm; hit areas stay >=48dp via [_hit].
+  static const double _minScaleOfMin = 0.8;
+
+  /// Drawn primary dimension (logical px) at [scale] (1.0 = comfortable size):
+  /// scales with the screen, clamped to a physical range, then shrunk by
+  /// [scale] but never below [_minScaleOfMin] of the control's minimum.
+  static double _primaryPx(ControlId id, double short, [double scale = 1.0]) {
     final (frac, minMm, maxMm) = _sizing(id);
-    return (frac * short).clamp(minMm * _lpPerMm, maxMm * _lpPerMm);
+    final full = (frac * short).clamp(minMm * _lpPerMm, maxMm * _lpPerMm);
+    final floor = _minScaleOfMin * minMm * _lpPerMm;
+    return math.max(floor, full * scale);
   }
 
-  /// Drawn (width, height) in logical px.
-  static (double, double) _drawn(ControlId id, double short) {
-    final px = _primaryPx(id, short);
+  /// Drawn (width, height) in logical px at [scale].
+  static (double, double) _drawn(ControlId id, double short, [double scale = 1.0]) {
+    final px = _primaryPx(id, short, scale);
     return id.shape == ControlShape.pill ? (px, px * _pillRatio) : (px, px);
   }
 
   /// Hit (width, height): drawn grown to at least the 48dp target.
-  static (double, double) _hit(ControlId id, double short) {
-    final (w, h) = _drawn(id, short);
+  static (double, double) _hit(ControlId id, double short, [double scale = 1.0]) {
+    final (w, h) = _drawn(id, short, scale);
     return (math.max(w, _kMinTouch), math.max(h, _kMinTouch));
   }
 
@@ -200,33 +208,87 @@ class GamepadLayout {
 
   // Half the width/height the A/B cluster occupies (using hit sizes), so it can
   // be mirrored against the D-pad and kept inside the safe area.
-  static double _clusterExtent(double short) {
-    final aH = _hit(ControlId.a, short).$1;
-    final bH = _hit(ControlId.b, short).$1;
+  static double _clusterExtent(double short, [double scale = 1.0]) {
+    final aH = _hit(ControlId.a, short, scale).$1;
+    final bH = _hit(ControlId.b, short, scale).$1;
     final dist = aH / 2 + bH / 2 + _gap(short);
     final off = dist / 2 / math.sqrt2; // 45-degree diagonal half-offset
     return off + math.max(aH, bH) / 2;
   }
 
   // The two button centres of the A/B cluster around [cc]: B lower-left of A.
-  static (Offset, Offset) _cluster(Offset cc, double short) {
-    final aH = _hit(ControlId.a, short).$1;
-    final bH = _hit(ControlId.b, short).$1;
+  static (Offset, Offset) _cluster(Offset cc, double short, [double scale = 1.0]) {
+    final aH = _hit(ControlId.a, short, scale).$1;
+    final bH = _hit(ControlId.b, short, scale).$1;
     final dist = aH / 2 + bH / 2 + _gap(short);
     final off = dist / 2 / math.sqrt2;
     return (cc + Offset(off, -off), cc + Offset(-off, off));
   }
 
-  /// Width a side column needs for the main control (landscape), used to decide
-  /// whether to shrink the game.
-  static double _columnNeed(double short) {
-    final main = math.max(_hit(ControlId.dpad, short).$1, _clusterExtent(short) * 2);
+  /// Width a side column needs for the main control at [scale] (landscape),
+  /// including the ~4mm edge margin on each side (so the game-side gap holds).
+  static double _columnNeed(double short, [double scale = 1.0]) {
+    final main =
+        math.max(_hit(ControlId.dpad, short, scale).$1, _clusterExtent(short, scale) * 2);
     return _edge(short) * 2 + main;
   }
 
+  /// Largest control [scale] in 0..1 whose columns fit within [availCol]. Scale
+  /// 0 means fully floored (the smallest controls); if even that overflows the
+  /// column, the caller lets the controls overlap the game. Monotonic in scale,
+  /// so a short binary search suffices.
+  static double _fitScale(double short, double availCol) {
+    if (_columnNeed(short, 0.0) > availCol) return 0.0; // overlap: nothing fits
+    if (_columnNeed(short, 1.0) <= availCol) return 1.0; // full size fits
+    var lo = 0.0, hi = 1.0;
+    for (var i = 0; i < 24; i++) {
+      final m = (lo + hi) / 2;
+      if (_columnNeed(short, m) <= availCol) {
+        lo = m;
+      } else {
+        hi = m;
+      }
+    }
+    return lo;
+  }
+
+  /// Landscape game rect + the control [scale] it implies, computed together so
+  /// the screen and the layout agree. Order when the columns are tight: (1)
+  /// shrink the game to a floor of 80% of the available height, (2) scale the
+  /// controls down toward their minimum, (3) only then let controls overlap.
+  static (Rect, double) _landscapeFit(
+      Size available, EdgeInsets safe, double aspect) {
+    final u = _usable(available, safe);
+    final short = available.shortestSide;
+    // The cutout sits on a side, not the top, so centre vertically in the full
+    // height clearing whichever vertical inset is larger (equal black bands).
+    final vMargin = math.max(safe.top, safe.bottom);
+    final vAvail = available.height - 2 * vMargin;
+    final ghMax = math.min(vAvail, u.width / aspect);
+    final floorGh = 0.8 * vAvail;
+
+    // Largest game that still leaves full-size columns with the gap.
+    final needFull = _columnNeed(short, 1.0);
+    final ghGapFull = math.min(ghMax, (u.width - 2 * needFull) / aspect);
+
+    double gh, scale;
+    if (ghGapFull >= floorGh) {
+      gh = ghGapFull; // game kept as large as possible; full controls + gap
+      scale = 1.0;
+    } else {
+      gh = math.min(floorGh, ghMax); // step 1: 80% floor
+      final availCol = (u.width - gh * aspect) / 2;
+      scale = _fitScale(short, availCol); // step 2 (and step 3 via scale 0)
+    }
+    final gw = gh * aspect;
+    final game = Rect.fromLTWH(
+        u.left + (u.width - gw) / 2, (available.height - gh) / 2, gw, gh);
+    return (game, scale);
+  }
+
   /// Where the game image goes: top full-width in portrait; centred in
-  /// landscape, shrunk as needed so the side columns can hold the controls with
-  /// a clear gap. Shared by the layout and the screen so they stay aligned.
+  /// landscape, shrunk (to a floor) so the side columns can hold the controls.
+  /// Shared by the layout and the screen so they stay aligned.
   static Rect gameRect(Size available, EdgeInsets safe, Orientation o, double aspect) {
     final u = _usable(available, safe);
     if (o == Orientation.portrait) {
@@ -234,30 +296,7 @@ class GamepadLayout {
       final gh = math.min(gw / aspect, u.height);
       return Rect.fromLTWH(u.left, u.top, gh * aspect, gh);
     }
-    final short = available.shortestSide;
-    // Vertical: the cutout in landscape sits on a side, not the top, so we don't
-    // let an asymmetric top inset shove the game down. Centre it in the full
-    // height, keeping it clear of whichever vertical inset is larger, so the
-    // black bands are equal top and bottom.
-    final vMargin = math.max(safe.top, safe.bottom);
-    final vAvail = available.height - 2 * vMargin;
-    var gh = vAvail;
-    var gw = gh * aspect;
-    if (gw > u.width) {
-      gw = u.width;
-      gh = gw / aspect;
-    }
-    // Keep each side column wide enough to hold its controls with a gap to the
-    // game (the ~4mm edge margin on the game side of _columnNeed). We always
-    // honour this, even if it means a smaller game, so no control touches it.
-    final need = _columnNeed(short);
-    if ((u.width - gw) / 2 < need) {
-      gw = u.width - 2 * need;
-      gh = math.min(gw / aspect, vAvail);
-      gw = gh * aspect;
-    }
-    return Rect.fromLTWH(
-        u.left + (u.width - gw) / 2, (available.height - gh) / 2, gw, gh);
+    return _landscapeFit(available, safe, aspect).$1;
   }
 
   /// Generates a default layout adapted to the device, grouped to look designed:
@@ -268,16 +307,20 @@ class GamepadLayout {
       Size available, EdgeInsets safe, Orientation o, double aspect) {
     final short = available.shortestSide;
     final u = _usable(available, safe);
-    final game = gameRect(available, safe, o, aspect);
+    // Landscape may shrink controls to fit the side columns; portrait never does.
+    final (game, scale) = o == Orientation.landscape
+        ? _landscapeFit(available, safe, aspect)
+        : (gameRect(available, safe, o, aspect), 1.0);
     final em = _edge(short);
     final gap = _gap(short);
     final controls = <ControlId, ControlSpec>{};
 
-    void place(ControlId id, Offset c) => controls[id] = ControlSpec(
-        c.dx / available.width, c.dy / available.height, _drawn(id, short).$1 / short);
+    void place(ControlId id, Offset c, [double s = 1.0]) => controls[id] = ControlSpec(
+        c.dx / available.width, c.dy / available.height, _drawn(id, short, s).$1 / short);
 
     // Mirror distance from each screen edge for the main controls.
-    final edgeDist = em + math.max(_hit(ControlId.dpad, short).$1 / 2, _clusterExtent(short));
+    final edgeDist =
+        em + math.max(_hit(ControlId.dpad, short, scale).$1 / 2, _clusterExtent(short, scale));
 
     if (o == Orientation.portrait) {
       final ca = Rect.fromLTRB(u.left, game.bottom, u.right, u.bottom);
@@ -351,10 +394,10 @@ class GamepadLayout {
       final lx = u.left + edgeDist;
       final rx = u.right - edgeDist;
       final rowGap = gap;
-      final shoulderH = _hit(ControlId.l, short).$2;
-      final mainH = math.max(_hit(ControlId.dpad, short).$2, _clusterExtent(short) * 2);
-      final secH = _hit(ControlId.start, short).$2;
-      final sysH = _hit(ControlId.fastForward, short).$2;
+      final shoulderH = _hit(ControlId.l, short, scale).$2;
+      final mainH = math.max(_hit(ControlId.dpad, short, scale).$2, _clusterExtent(short, scale) * 2);
+      final secH = _hit(ControlId.start, short, scale).$2;
+      final sysH = _hit(ControlId.fastForward, short, scale).$2;
       final total = shoulderH + mainH + secH + sysH + rowGap * 3;
       var y = u.top + math.max(em, (u.height - total) / 2);
       double rowCenter(double h) {
@@ -364,19 +407,19 @@ class GamepadLayout {
       }
 
       final shoulderY = rowCenter(shoulderH);
-      place(ControlId.l, Offset(lx, shoulderY));
-      place(ControlId.r, Offset(rx, shoulderY));
+      place(ControlId.l, Offset(lx, shoulderY), scale);
+      place(ControlId.r, Offset(rx, shoulderY), scale);
       final mainY = rowCenter(mainH);
-      place(ControlId.dpad, Offset(lx, mainY));
-      final (aC, bC) = _cluster(Offset(rx, mainY), short);
-      place(ControlId.a, aC);
-      place(ControlId.b, bC);
+      place(ControlId.dpad, Offset(lx, mainY), scale);
+      final (aC, bC) = _cluster(Offset(rx, mainY), short, scale);
+      place(ControlId.a, aC, scale);
+      place(ControlId.b, bC, scale);
       final secY = rowCenter(secH);
-      place(ControlId.select, Offset(lx, secY));
-      place(ControlId.start, Offset(rx, secY));
+      place(ControlId.select, Offset(lx, secY), scale);
+      place(ControlId.start, Offset(rx, secY), scale);
       final sysY = rowCenter(sysH);
-      place(ControlId.fastForward, Offset(lx, sysY));
-      place(ControlId.menu, Offset(rx, sysY));
+      place(ControlId.fastForward, Offset(lx, sysY), scale);
+      place(ControlId.menu, Offset(rx, sysY), scale);
     }
     return GamepadLayout(controls);
   }

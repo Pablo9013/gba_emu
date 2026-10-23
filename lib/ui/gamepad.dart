@@ -22,9 +22,13 @@ class GbaGamepad extends StatefulWidget {
     this.onMenu,
     this.opacity = 0.5,
     this.haptics = true,
+    this.gameRect,
   });
 
   final GamepadLayout layout;
+
+  /// The game image's rect, so controls forced over it can be drawn dimmer.
+  final Rect? gameRect;
 
   /// Called with the OR of all held GbaButton bits whenever it changes.
   final ValueChanged<int> onKeysChanged;
@@ -136,6 +140,7 @@ class _GbaGamepadState extends State<GbaGamepad> {
             keys: _keys,
             pressed: _pressed,
             opacity: widget.opacity,
+            gameRect: widget.gameRect,
             colors: Theme.of(context).colorScheme,
           ),
         ),
@@ -152,6 +157,7 @@ class GamepadPainter extends CustomPainter {
     this.keys = 0,
     this.pressed = const {},
     this.opacity = 0.5,
+    this.gameRect,
     this.selected,
     this.fontFamily,
   });
@@ -161,23 +167,31 @@ class GamepadPainter extends CustomPainter {
   final int keys;
   final Set<ControlId> pressed;
   final double opacity;
+  final Rect? gameRect; // if set, controls over it are drawn dimmer
   final ControlId? selected; // highlighted in the editor
   final String? fontFamily; // used by the golden renderer; null = app default
 
+  /// How much to fade a control that sits over the game image (last-resort
+  /// overlap on tight landscape screens) so the game still reads through it.
+  static const double _overlapDim = 0.5;
+
   @override
   void paint(Canvas canvas, Size size) {
-    final idleAlpha = (opacity * 0.4).clamp(0.05, 1.0);
-    final pressedAlpha = (opacity + 0.35).clamp(0.2, 1.0);
-    final labelAlpha = (opacity + 0.35).clamp(0.3, 1.0);
-    final idle = Paint()..color = colors.onSurface.withValues(alpha: idleAlpha);
-    final hot = Paint()..color = colors.primary.withValues(alpha: pressedAlpha);
-
     for (final id in ControlId.values) {
       final spec = layout.controls[id];
       if (spec == null) continue;
       final rect = spec.rectIn(size, id.shape);
+      final o = (gameRect != null && rect.overlaps(gameRect!))
+          ? opacity * _overlapDim
+          : opacity;
+      final idleAlpha = (o * 0.4).clamp(0.05, 1.0);
+      final pressedAlpha = (o + 0.35).clamp(0.2, 1.0);
+      final labelAlpha = (o + 0.35).clamp(0.3, 1.0);
+      final idle = Paint()..color = colors.onSurface.withValues(alpha: idleAlpha);
+      final hot = Paint()..color = colors.primary.withValues(alpha: pressedAlpha);
+
       if (id == ControlId.dpad) {
-        _paintDpad(canvas, rect, idle, idleAlpha);
+        _paintDpad(canvas, rect, idle, o);
       } else if (id == ControlId.fastForward || id == ControlId.menu) {
         // System actions: outlined, icon-only, lower opacity — never read as A/B.
         _paintAction(canvas, id, rect, pressed.contains(id), idleAlpha, labelAlpha);
@@ -191,12 +205,12 @@ class GamepadPainter extends CustomPainter {
     }
   }
 
-  void _paintDpad(Canvas canvas, Rect rect, Paint idle, double idleAlpha) {
+  void _paintDpad(Canvas canvas, Rect rect, Paint idle, double o) {
     final c = rect.center;
     final arm = rect.width / 2;
     final w = arm * 0.62;
     final radius = Radius.circular(w * 0.2);
-    final hot = Paint()..color = colors.primary.withValues(alpha: (opacity + 0.35).clamp(0.2, 1.0));
+    final hot = Paint()..color = colors.primary.withValues(alpha: (o + 0.35).clamp(0.2, 1.0));
     Paint fill(int bit) => keys & bit != 0 ? hot : idle;
     canvas.drawRRect(
         RRect.fromRectAndRadius(Rect.fromCenter(center: c, width: w, height: w), radius), idle);
@@ -282,6 +296,7 @@ class GamepadPainter extends CustomPainter {
       old.keys != keys ||
       old.pressed != pressed ||
       old.opacity != opacity ||
+      old.gameRect != gameRect ||
       old.selected != selected ||
       !identical(old.layout, layout);
 }

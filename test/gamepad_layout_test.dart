@@ -211,18 +211,60 @@ void main() {
         _assertDesign(layout, d.size, d.safe, Orientation.landscape, 'landscape ${d.name}');
       });
 
-      test('${d.name} keeps every control a clear gap off the game', () {
+      test('${d.name} never shrinks the game below 80% of the height', () {
+        final game =
+            GamepadLayout.gameRect(d.size, d.safe, Orientation.landscape, aspectValue);
+        final vMargin = math.max(d.safe.top, d.safe.bottom);
+        final vAvail = d.size.height - 2 * vMargin;
+        // The floor is 80% of the vertical space, unless the game is already
+        // capped by the usable width (can't grow taller without over-wide).
+        final floor = math.min(0.8 * vAvail, (d.size.width - d.safe.horizontal) / aspectValue);
+        expect(game.height, greaterThanOrEqualTo(floor - 0.6),
+            reason: 'landscape ${d.name}: game ${game.height}px below the 80% floor');
+      });
+
+      test('${d.name} clears the game by >=3mm, or overlaps only at min size', () {
         final layout =
             GamepadLayout.defaultFor(d.size, d.safe, Orientation.landscape, aspectValue);
         final rects = _rects(layout, d.size);
         final game = GamepadLayout.gameRect(d.size, d.safe, Orientation.landscape, aspectValue);
-        const minGap = 3 * _lpPerMm; // >= 3mm between any drawn shape and the game
-        rects.forEach((id, r) {
-          expect(_rectGap(r, game), greaterThanOrEqualTo(minGap - 0.6),
-              reason: 'landscape ${d.name}: $id is only ${_rectGap(r, game)}px from the game');
-        });
+        const minGap = 3 * _lpPerMm;
+        if (rects.values.any((r) => r.overlaps(game))) {
+          // Overlap (step 3) is only allowed once the controls reached their
+          // minimum (step 2): D-pad ~16mm, A/B ~8mm.
+          expect(rects[ControlId.dpad]!.width, closeTo(16 * _lpPerMm, 0.6),
+              reason: 'landscape ${d.name}: overlaps but D-pad not at min');
+          expect(rects[ControlId.a]!.width, closeTo(8 * _lpPerMm, 0.6),
+              reason: 'landscape ${d.name}: overlaps but A not at min');
+        } else {
+          rects.forEach((id, r) {
+            expect(_rectGap(r, game), greaterThanOrEqualTo(minGap - 0.6),
+                reason: 'landscape ${d.name}: $id only ${_rectGap(r, game)}px from the game');
+          });
+        }
       });
     }
+
+    test('typical phone & tablet keep the gap; small phone overlaps at min', () {
+      bool overlapsGame(Size s, EdgeInsets i) {
+        final game = GamepadLayout.gameRect(s, i, Orientation.landscape, aspectValue);
+        final rects = _rects(
+            GamepadLayout.defaultFor(s, i, Orientation.landscape, aspectValue), s);
+        return rects.values.any((r) => r.overlaps(game));
+      }
+
+      // Big enough for full/scaled controls plus a gap:
+      expect(overlapsGame(const Size(915, 412),
+          const EdgeInsets.only(left: 24, right: 24, bottom: 16)), isFalse,
+          reason: 'typical phone should keep the gap');
+      expect(overlapsGame(const Size(1280, 800),
+          const EdgeInsets.only(left: 24, right: 24, bottom: 16)), isFalse,
+          reason: 'tablet should keep the gap (after scaling controls down)');
+      // Too small to fit even minimum controls with a gap -> overlap:
+      expect(overlapsGame(const Size(640, 360),
+          const EdgeInsets.only(left: 16, right: 16, bottom: 16)), isTrue,
+          reason: 'small phone must overlap once controls hit their minimum');
+    });
 
     test('game is vertically centred even with a side cutout inset', () {
       // A left/right display cutout can surface as an asymmetric top inset in
