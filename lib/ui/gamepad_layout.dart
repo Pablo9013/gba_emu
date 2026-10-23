@@ -225,9 +225,8 @@ class GamepadLayout {
   }
 
   /// Where the game image goes: top full-width in portrait; centred in
-  /// landscape, shrunk (down to ~85% height) if needed so the side columns can
-  /// hold the controls. Shared by the layout and the screen so they stay
-  /// aligned.
+  /// landscape, shrunk as needed so the side columns can hold the controls with
+  /// a clear gap. Shared by the layout and the screen so they stay aligned.
   static Rect gameRect(Size available, EdgeInsets safe, Orientation o, double aspect) {
     final u = _usable(available, safe);
     if (o == Orientation.portrait) {
@@ -236,22 +235,29 @@ class GamepadLayout {
       return Rect.fromLTWH(u.left, u.top, gh * aspect, gh);
     }
     final short = available.shortestSide;
-    var gh = u.height;
+    // Vertical: the cutout in landscape sits on a side, not the top, so we don't
+    // let an asymmetric top inset shove the game down. Centre it in the full
+    // height, keeping it clear of whichever vertical inset is larger, so the
+    // black bands are equal top and bottom.
+    final vMargin = math.max(safe.top, safe.bottom);
+    final vAvail = available.height - 2 * vMargin;
+    var gh = vAvail;
     var gw = gh * aspect;
     if (gw > u.width) {
       gw = u.width;
       gh = gw / aspect;
     }
+    // Keep each side column wide enough to hold its controls with a gap to the
+    // game (the ~4mm edge margin on the game side of _columnNeed). We always
+    // honour this, even if it means a smaller game, so no control touches it.
     final need = _columnNeed(short);
     if ((u.width - gw) / 2 < need) {
-      final wantGw = u.width - 2 * need;
-      var wantGh = wantGw / aspect;
-      final minGh = 0.85 * u.height;
-      if (wantGh < minGh) wantGh = minGh; // don't shrink the game too far
-      gh = math.min(wantGh, u.height);
+      gw = u.width - 2 * need;
+      gh = math.min(gw / aspect, vAvail);
       gw = gh * aspect;
     }
-    return Rect.fromLTWH(u.left + (u.width - gw) / 2, u.top + (u.height - gh) / 2, gw, gh);
+    return Rect.fromLTWH(
+        u.left + (u.width - gw) / 2, (available.height - gh) / 2, gw, gh);
   }
 
   /// Generates a default layout adapted to the device, grouped to look designed:
@@ -286,13 +292,19 @@ class GamepadLayout {
 
       // Fast-forward / menu stay in the top row, just under the game.
       final sysY = ca.top + em + ffHalf;
-      final maxMainY = ca.bottom - em - 2 * ssHalfH - em - mainHalf;
+      // Anchor the thumb controls to the bottom: Start/Select ~7mm above the
+      // bottom safe edge, with the main line (D-pad / A-B) and the shoulders
+      // stacked upward from there using the usual spacing. This keeps the group
+      // in reach instead of floating high with dead space underneath.
+      const ssAbove = 7.0 * _lpPerMm; // Start/Select ~7mm above the bottom edge
+      final ssY = ca.bottom - ssAbove - ssHalfH;
+      final maxMainY = ssY - ssHalfH - em - mainHalf;
       // Room to drop the shoulders to just above their cluster?
       final minMainY = sysY + ffHalf + gap + 2 * lHalf + above + dpadHalf;
       final roomy = minMainY <= maxMainY;
 
       final mainY = roomy
-          ? (ca.top + ca.height * 0.46).clamp(minMainY, maxMainY)
+          ? maxMainY
           : math.min(ca.top + ca.height * 0.58, maxMainY);
 
       place(ControlId.dpad, Offset(u.left + edgeDist, mainY));
@@ -326,8 +338,8 @@ class GamepadLayout {
         }
       }
 
-      // Start/Select small pair, centred below the main line.
-      final ssY = mainY + mainHalf + em + ssHalfH;
+      // Start/Select small pair, centred below the main line (ssY anchored to
+      // the bottom edge above).
       final selHalf = _hit(ControlId.select, short).$1 / 2;
       final stHalf = _hit(ControlId.start, short).$1 / 2;
       place(ControlId.select, Offset(u.center.dx - selHalf - gap / 2, ssY));

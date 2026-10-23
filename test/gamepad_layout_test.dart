@@ -59,6 +59,13 @@ const double _lpPerMm = 160.0 / 25.4;
 double _roundRadius(GamepadLayout l, Size s, ControlId id) =>
     math.max(l.controls[id]!.rectIn(s, id.shape).width, 48) / 2;
 
+// Shortest distance between two axis-aligned rects (0 if they overlap).
+double _rectGap(Rect a, Rect b) {
+  final dx = math.max(0.0, math.max(a.left - b.right, b.left - a.right));
+  final dy = math.max(0.0, math.max(a.top - b.bottom, b.top - a.bottom));
+  return math.sqrt(dx * dx + dy * dy);
+}
+
 // Shape-aware hit-area overlap: circles for round controls, rects otherwise.
 bool _hitOverlap(GamepadLayout l, Size s, ControlId a, ControlId b) {
   const eps = 0.5;
@@ -181,6 +188,16 @@ void main() {
         final roomy = !d.name.contains('small') && !d.name.contains('foldable');
         _assertDesign(layout, d.size, d.safe, Orientation.portrait, 'portrait ${d.name}',
             shouldersAboveCluster: roomy);
+
+        // The thumb group is anchored to the bottom: Start/Select sit ~6-8mm
+        // above the bottom safe edge (not floating high with dead space below).
+        final u = _usable(d.size, d.safe);
+        for (final id in [ControlId.start, ControlId.select]) {
+          final hit = layout.controls[id]!.hitRectIn(d.size, id.shape);
+          final bottomGap = u.bottom - hit.bottom;
+          expect(bottomGap, inInclusiveRange(6 * _lpPerMm, 8 * _lpPerMm),
+              reason: 'portrait ${d.name}: $id bottom gap $bottomGap');
+        }
       });
     }
   });
@@ -194,26 +211,34 @@ void main() {
         _assertDesign(layout, d.size, d.safe, Orientation.landscape, 'landscape ${d.name}');
       });
 
-      test('${d.name} keeps controls off the game when columns are wide enough', () {
+      test('${d.name} keeps every control a clear gap off the game', () {
         final layout =
             GamepadLayout.defaultFor(d.size, d.safe, Orientation.landscape, aspectValue);
         final rects = _rects(layout, d.size);
-        final u = _usable(d.size, d.safe);
         final game = GamepadLayout.gameRect(d.size, d.safe, Orientation.landscape, aspectValue);
-        final leftColW = game.left - u.left;
-        final rightColW = u.right - game.right;
-        double maxW(List<ControlId> ids) =>
-            ids.map((i) => rects[i]!.width).reduce((a, b) => a > b ? a : b);
-        final leftReq = maxW([ControlId.l, ControlId.dpad, ControlId.select, ControlId.fastForward]);
-        final rightReq = maxW([ControlId.r, ControlId.a, ControlId.b, ControlId.start, ControlId.menu]);
-        if (leftColW >= leftReq && rightColW >= rightReq) {
-          rects.forEach((id, r) {
-            expect(r.overlaps(game), isFalse,
-                reason: 'landscape ${d.name}: $id overlaps the game');
-          });
-        }
+        const minGap = 3 * _lpPerMm; // >= 3mm between any drawn shape and the game
+        rects.forEach((id, r) {
+          expect(_rectGap(r, game), greaterThanOrEqualTo(minGap - 0.6),
+              reason: 'landscape ${d.name}: $id is only ${_rectGap(r, game)}px from the game');
+        });
       });
     }
+
+    test('game is vertically centred even with a side cutout inset', () {
+      // A left/right display cutout can surface as an asymmetric top inset in
+      // landscape; the game must stay centred (equal black bands), not shoved
+      // down, while still clearing the real insets.
+      const size = Size(915, 412);
+      const safe = EdgeInsets.only(left: 40, top: 40, right: 24, bottom: 16);
+      final game =
+          GamepadLayout.gameRect(size, safe, Orientation.landscape, aspectValue);
+      final topBand = game.top;
+      final bottomBand = size.height - game.bottom;
+      expect((topBand - bottomBand).abs(), lessThan(1),
+          reason: 'bands not equal: top=$topBand bottom=$bottomBand');
+      expect(topBand, greaterThanOrEqualTo(40 - 0.6), reason: 'game under top inset');
+      expect(bottomBand, greaterThanOrEqualTo(16 - 0.6), reason: 'game under bottom inset');
+    });
   });
 
   test('sizes grow from phone to tablet but stay under the physical cap', () {

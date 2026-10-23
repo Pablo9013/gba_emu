@@ -28,6 +28,8 @@ final _cases = <_Case>[
       Orientation.portrait),
   const _Case('phone_landscape', Size(915, 412),
       EdgeInsets.only(left: 28, right: 28, bottom: 16), Orientation.landscape),
+  const _Case('phone_landscape_cutout', Size(915, 412),
+      EdgeInsets.only(left: 40, top: 40, right: 24, bottom: 16), Orientation.landscape),
   const _Case('small_portrait', Size(360, 640), EdgeInsets.only(bottom: 48),
       Orientation.portrait),
   const _Case('tablet_portrait', Size(800, 1280), EdgeInsets.only(top: 24, bottom: 24),
