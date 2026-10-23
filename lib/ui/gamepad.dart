@@ -54,16 +54,16 @@ class _GbaGamepadState extends State<GbaGamepad> {
       for (final id in ControlId.values) {
         final spec = widget.layout.controls[id];
         if (spec == null) continue;
-        final rect = spec.rectIn(_size, id.shape);
         if (id == ControlId.dpad) {
-          final dirs = _dpadDirections(point, rect);
+          final dirs = _dpadDirections(point, spec.rectIn(_size, id.shape));
           if (dirs != 0) {
             mask |= dirs;
             pressed.add(id);
           }
-        } else if (rect.contains(point)) {
-          // Touch area == the drawn control: the default layout guarantees
-          // these never overlap, so a finger hits at most one button.
+        } else if (spec.hitContains(point, _size, id.shape)) {
+          // Hit area is the drawn shape grown to >=48dp (a circle for round
+          // controls); the default layout keeps hit areas from overlapping, so
+          // a finger hits one button.
           pressed.add(id);
           final bit = id.gbaBit;
           if (bit != null) mask |= bit;
@@ -176,6 +176,9 @@ class GamepadPainter extends CustomPainter {
       final rect = spec.rectIn(size, id.shape);
       if (id == ControlId.dpad) {
         _paintDpad(canvas, rect, idle, idleAlpha);
+      } else if (id == ControlId.fastForward || id == ControlId.menu) {
+        // System actions: outlined, icon-only, lower opacity — never read as A/B.
+        _paintAction(canvas, id, rect, pressed.contains(id), idleAlpha, labelAlpha);
       } else {
         final paint = pressed.contains(id) ? hot : idle;
         final rr = RRect.fromRectAndRadius(rect, Radius.circular(rect.shortestSide / 2));
@@ -201,6 +204,19 @@ class GamepadPainter extends CustomPainter {
     armRect(GbaButton.down, Rect.fromLTRB(c.dx - w / 2, c.dy + w / 2, c.dx + w / 2, c.dy + arm));
     armRect(GbaButton.left, Rect.fromLTRB(c.dx - arm, c.dy - w / 2, c.dx - w / 2, c.dy + w / 2));
     armRect(GbaButton.right, Rect.fromLTRB(c.dx + w / 2, c.dy - w / 2, c.dx + arm, c.dy + w / 2));
+  }
+
+  // Fast-forward / menu: a thin outlined circle with the glyph, dimmer than the
+  // game buttons so it reads as a secondary system control.
+  void _paintAction(Canvas canvas, ControlId id, Rect rect, bool isPressed,
+      double idleAlpha, double labelAlpha) {
+    final a = (idleAlpha * 0.9).clamp(0.05, 1.0);
+    final ring = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = (rect.shortestSide * 0.06).clamp(1.0, 2.5)
+      ..color = (isPressed ? colors.primary : colors.onSurface).withValues(alpha: a + 0.1);
+    canvas.drawCircle(rect.center, rect.shortestSide / 2, ring);
+    _paintLabel(canvas, id.label, rect, (labelAlpha * 0.85).clamp(0.3, 1.0));
   }
 
   void _paintLabel(Canvas canvas, String label, Rect rect, double alpha) {

@@ -47,6 +47,13 @@ safe area). The emulator runs in immersive full-screen (`immersiveSticky`,
 `shortEdges` cutout), re-asserted after resume/rotation/dialogs, with a "Hide
 system bars" setting. Layout JSON is schema v2 with migration from v1.
 
+The default is also designed, not just valid: drawn size is separate from the
+touch target (hit = drawn grown to ≥48dp, a circle for round buttons), so only
+the D-pad and a tight 45° A/B cluster are large; L/R, Start/Select and the
+outlined »/≡ are small and secondary. The D-pad and A/B mirror each other on one
+line. `test/layout_preview_test.dart` renders the default for each device to
+`build/previews/*.png` (samples in `docs/layout_previews/`).
+
 Milestones 5–6 (cheats, ROM patching) are next.
 
 ```

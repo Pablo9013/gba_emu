@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -47,51 +48,132 @@ Rect _usable(Size s, EdgeInsets i) =>
 Map<ControlId, Rect> _rects(GamepadLayout l, Size s) =>
     {for (final id in ControlId.values) id: l.controls[id]!.rectIn(s, id.shape)};
 
+Map<ControlId, Rect> _hits(GamepadLayout l, Size s) =>
+    {for (final id in ControlId.values) id: l.controls[id]!.hitRectIn(s, id.shape)};
+
+Offset _center(GamepadLayout l, Size s, ControlId id) =>
+    l.controls[id]!.rectIn(s, id.shape).center;
+
+const double _lpPerMm = 160.0 / 25.4;
+
+double _roundRadius(GamepadLayout l, Size s, ControlId id) =>
+    math.max(l.controls[id]!.rectIn(s, id.shape).width, 48) / 2;
+
+// Shape-aware hit-area overlap: circles for round controls, rects otherwise.
+bool _hitOverlap(GamepadLayout l, Size s, ControlId a, ControlId b) {
+  const eps = 0.5;
+  final roundA = a.shape == ControlShape.round;
+  final roundB = b.shape == ControlShape.round;
+  final ca = _center(l, s, a), cb = _center(l, s, b);
+  if (roundA && roundB) {
+    return (ca - cb).distance < _roundRadius(l, s, a) + _roundRadius(l, s, b) - eps;
+  }
+  if (roundA != roundB) {
+    final circle = roundA ? a : b;
+    final rectId = roundA ? b : a;
+    final c = _center(l, s, circle);
+    final rect = l.controls[rectId]!.hitRectIn(s, rectId.shape);
+    final closest = Offset(
+        c.dx.clamp(rect.left, rect.right), c.dy.clamp(rect.top, rect.bottom));
+    return (c - closest).distance < _roundRadius(l, s, circle) - eps;
+  }
+  return l.controls[a]!.hitRectIn(s, a.shape).overlaps(l.controls[b]!.hitRectIn(s, b.shape));
+}
+
 void _assertCommonInvariants(GamepadLayout layout, Size size, EdgeInsets safe, String name) {
   final u = _usable(size, safe);
-  final rects = _rects(layout, size);
+  final drawn = _rects(layout, size);
+  final hits = _hits(layout, size);
   const eps = 0.6;
 
-  // 1. inside the safe area
-  rects.forEach((id, r) {
+  // 1. drawn shapes inside the safe area
+  drawn.forEach((id, r) {
     expect(r.left, greaterThanOrEqualTo(u.left - eps), reason: '$name $id off left');
     expect(r.top, greaterThanOrEqualTo(u.top - eps), reason: '$name $id off top');
     expect(r.right, lessThanOrEqualTo(u.right + eps), reason: '$name $id off right');
     expect(r.bottom, lessThanOrEqualTo(u.bottom + eps), reason: '$name $id off bottom');
   });
 
-  // 2. no two controls overlap
+  // 2. no two *hit* areas overlap (circles for round controls)
   const ids = ControlId.values;
   for (var i = 0; i < ids.length; i++) {
     for (var j = i + 1; j < ids.length; j++) {
-      expect(rects[ids[i]]!.overlaps(rects[ids[j]]!), isFalse,
-          reason: '$name ${ids[i]} overlaps ${ids[j]}');
+      expect(_hitOverlap(layout, size, ids[i], ids[j]), isFalse,
+          reason: '$name hit ${ids[i]} overlaps ${ids[j]}');
     }
   }
 
-  // 3. every control >= 48 dp in its smallest dimension
-  rects.forEach((id, r) {
-    expect(r.shortestSide, greaterThanOrEqualTo(48 - eps), reason: '$name $id too small');
+  // 3. every *hit* area is >= 48 dp in its smallest dimension
+  hits.forEach((id, r) {
+    expect(r.shortestSide, greaterThanOrEqualTo(48 - eps), reason: '$name $id hit too small');
   });
+}
+
+// Grouping / alignment design rules.
+void _assertDesign(GamepadLayout layout, Size size, EdgeInsets safe, String name) {
+  final u = _usable(size, safe);
+  final a = _center(layout, size, ControlId.a);
+  final b = _center(layout, size, ControlId.b);
+  final aR = layout.controls[ControlId.a]!.rectIn(size, ControlShape.round);
+  final aDia = aR.shortestSide;
+
+  // A/B: B below-left of A, ~45 degrees, small gap.
+  expect(b.dx, lessThan(a.dx), reason: '$name B not left of A');
+  expect(b.dy, greaterThan(a.dy), reason: '$name B not below A');
+  final angle = math.atan2((b.dy - a.dy).abs(), (a.dx - b.dx).abs()) * 180 / math.pi;
+  expect(angle, inInclusiveRange(30, 60), reason: '$name A/B angle $angle');
+  final gap = (a - b).distance - aDia; // both diameters equal
+  expect(gap, inInclusiveRange(1 * _lpPerMm, 5 * _lpPerMm), reason: '$name A/B gap $gap');
+
+  // D-pad centre and A/B cluster centre on one line, mirrored across the screen.
+  final dpad = _center(layout, size, ControlId.dpad);
+  final cluster = Offset((a.dx + b.dx) / 2, (a.dy + b.dy) / 2);
+  expect((dpad.dy - cluster.dy).abs(), lessThan(2), reason: '$name dpad/cluster not aligned');
+  expect(((dpad.dx - u.left) - (u.right - cluster.dx)).abs(), lessThan(2),
+      reason: '$name dpad/cluster not mirrored');
+
+  // Secondary controls are drawn smaller than A/B.
+  for (final id in [
+    ControlId.l,
+    ControlId.r,
+    ControlId.start,
+    ControlId.select,
+    ControlId.fastForward,
+    ControlId.menu,
+  ]) {
+    final r = layout.controls[id]!.rectIn(size, id.shape);
+    expect(r.shortestSide, lessThan(aDia), reason: '$name $id not smaller than A/B');
+  }
+
+  // Fast-forward / menu are not adjacent to A or B.
+  for (final sys in [ControlId.fastForward, ControlId.menu]) {
+    final s = _center(layout, size, sys);
+    for (final btn in [ControlId.a, ControlId.b]) {
+      expect((s - _center(layout, size, btn)).distance, greaterThan(1.5 * aDia),
+          reason: '$name $sys too close to $btn');
+    }
+  }
 }
 
 void main() {
   group('defaultFor portrait', () {
     for (final d in portraitDevices) {
-      test('${d.name} satisfies placement invariants', () {
+      test('${d.name} satisfies placement + design rules', () {
         final layout =
             GamepadLayout.defaultFor(d.size, d.safe, Orientation.portrait, aspectValue);
         _assertCommonInvariants(layout, d.size, d.safe, 'portrait ${d.name}');
+        _assertDesign(layout, d.size, d.safe, 'portrait ${d.name}');
       });
     }
   });
 
   group('defaultFor landscape', () {
     for (final d in landscapeDevices) {
-      test('${d.name} satisfies placement invariants', () {
+      test('${d.name} satisfies placement + design rules', () {
         final layout =
             GamepadLayout.defaultFor(d.size, d.safe, Orientation.landscape, aspectValue);
         _assertCommonInvariants(layout, d.size, d.safe, 'landscape ${d.name}');
+        _assertDesign(layout, d.size, d.safe, 'landscape ${d.name}');
       });
 
       test('${d.name} keeps controls off the game when columns are wide enough', () {
@@ -125,7 +207,7 @@ void main() {
 
     final phone = dpadW(const Size(412, 915), const EdgeInsets.only(bottom: 24));
     final tablet = dpadW(const Size(800, 1280), const EdgeInsets.only(bottom: 24));
-    const capPx = 28 * 160 / 25.4; // 28 mm
+    const capPx = 24 * 160 / 25.4; // 24 mm
     expect(tablet, greaterThan(phone)); // scales up on larger screens
     expect(tablet, lessThanOrEqualTo(capPx + 0.5)); // but capped
   });

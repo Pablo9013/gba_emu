@@ -23,8 +23,11 @@ import '../emulator/gba_core.dart';
 
 enum ControlShape { dpad, round, pill }
 
-/// Pill height as a fraction of its width.
-const double _pillRatio = 0.5;
+/// Pill height as a fraction of its width (slim shoulder/system pills).
+const double _pillRatio = 0.44;
+
+/// Android minimum touch target (dp). Applies to hit areas, not drawn shapes.
+const double _kMinTouch = 48.0;
 
 /// Every placeable control. The D-pad is one control (8-way); the rest are
 /// single buttons. Fast-forward and menu are app actions, not GBA buttons.
@@ -88,7 +91,7 @@ class ControlSpec {
       ControlSpec((j['cx'] as num).toDouble(), (j['cy'] as num).toDouble(),
           (j['size'] as num).toDouble());
 
-  /// The on-screen rectangle for this control within [area].
+  /// The *drawn* rectangle for this control within [area].
   Rect rectIn(Size area, ControlShape shape) {
     final base = size * area.shortestSide;
     final center = Offset(cx * area.width, cy * area.height);
@@ -98,6 +101,31 @@ class ControlSpec {
       ControlShape.pill => (base, base * _pillRatio),
     };
     return Rect.fromCenter(center: center, width: w, height: h);
+  }
+
+  /// The *touch* rectangle: the drawn rect grown to at least the 48dp minimum
+  /// target in each dimension. Hit areas may sit in empty space but the default
+  /// layout keeps them from overlapping each other. (For round controls the
+  /// real hit shape is the inscribed circle — see [hitContains] — so a tight
+  /// diagonal A/B pair whose bounding boxes touch still never both fire.)
+  Rect hitRectIn(Size area, ControlShape shape) {
+    final r = rectIn(area, shape);
+    return Rect.fromCenter(
+      center: r.center,
+      width: math.max(r.width, _kMinTouch),
+      height: math.max(r.height, _kMinTouch),
+    );
+  }
+
+  /// Whether [point] is inside this control's touch area: a circle for round
+  /// controls, the hit rectangle otherwise.
+  bool hitContains(Offset point, Size area, ControlShape shape) {
+    if (shape == ControlShape.round) {
+      final r = rectIn(area, shape);
+      final radius = math.max(r.width, _kMinTouch) / 2;
+      return (point - r.center).distance <= radius;
+    }
+    return hitRectIn(area, shape).contains(point);
   }
 }
 
@@ -131,173 +159,194 @@ class GamepadLayout {
   // --- geometry & generation ------------------------------------------------
 
   static const double _lpPerMm = 160.0 / 25.4; // logical px per millimetre
-  static const double _minTouch = 48.0; // Android minimum touch target (dp)
   static const double gbaAspect = GbaCore.screenWidth / GbaCore.screenHeight;
 
-  // (fraction of shortest side, min mm, max mm) for each control's primary dim.
+  // (fraction of shortest side, min mm, max mm) for each control's primary dim
+  // (diameter for round/dpad, width for pills). These are *drawn* sizes; the
+  // 48dp touch floor is applied only to the hit area. Only the D-pad and A/B
+  // are large; everything else is deliberately small and secondary.
   static (double, double, double) _sizing(ControlId id) => switch (id) {
-        ControlId.dpad => (0.34, 19, 28),
-        ControlId.a || ControlId.b => (0.17, 10, 14),
-        ControlId.l || ControlId.r => (0.30, 16, 24),
-        ControlId.start || ControlId.select => (0.20, 15, 20),
-        ControlId.fastForward || ControlId.menu => (0.13, 9, 12),
+        ControlId.dpad => (0.28, 20, 24),
+        ControlId.a || ControlId.b => (0.145, 10, 11),
+        ControlId.l || ControlId.r => (0.21, 16, 18),
+        ControlId.start || ControlId.select => (0.155, 11, 12),
+        ControlId.fastForward || ControlId.menu => (0.10, 7, 8),
       };
 
-  /// Primary dimension (logical px) of a control on a screen whose shorter side
-  /// is [short]: scales with the screen but is clamped to a comfortable
-  /// physical range, and never smaller than the 48dp touch target.
+  static double _edge(double short) => 4.0 * _lpPerMm; // ~4mm edge margin
+  static double _gap(double short) => 2.5 * _lpPerMm; // ~2.5mm A/B & pair gap
+
+  /// Drawn primary dimension (logical px): scales with the screen, clamped to a
+  /// comfortable physical range (same caps on tablets).
   static double _primaryPx(ControlId id, double short) {
     final (frac, minMm, maxMm) = _sizing(id);
-    var px = (frac * short).clamp(minMm * _lpPerMm, maxMm * _lpPerMm);
-    if (id.shape == ControlShape.pill) {
-      if (px * _pillRatio < _minTouch) px = _minTouch / _pillRatio;
-    } else if (px < _minTouch) {
-      px = _minTouch;
-    }
-    return px;
+    return (frac * short).clamp(minMm * _lpPerMm, maxMm * _lpPerMm);
   }
 
-  /// (width, height) in logical px.
-  static (double, double) _wh(ControlId id, double short) {
+  /// Drawn (width, height) in logical px.
+  static (double, double) _drawn(ControlId id, double short) {
     final px = _primaryPx(id, short);
     return id.shape == ControlShape.pill ? (px, px * _pillRatio) : (px, px);
+  }
+
+  /// Hit (width, height): drawn grown to at least the 48dp target.
+  static (double, double) _hit(ControlId id, double short) {
+    final (w, h) = _drawn(id, short);
+    return (math.max(w, _kMinTouch), math.max(h, _kMinTouch));
   }
 
   static Rect _usable(Size available, EdgeInsets safe) => Rect.fromLTRB(
       safe.left, safe.top, available.width - safe.right, available.height - safe.bottom);
 
-  /// Where the game image goes: top full-width in portrait, centred and
-  /// height-filling in landscape. Shared by the layout and the screen so they
-  /// stay aligned.
+  // Half the width/height the A/B cluster occupies (using hit sizes), so it can
+  // be mirrored against the D-pad and kept inside the safe area.
+  static double _clusterExtent(double short) {
+    final aH = _hit(ControlId.a, short).$1;
+    final bH = _hit(ControlId.b, short).$1;
+    final dist = aH / 2 + bH / 2 + _gap(short);
+    final off = dist / 2 / math.sqrt2; // 45-degree diagonal half-offset
+    return off + math.max(aH, bH) / 2;
+  }
+
+  // The two button centres of the A/B cluster around [cc]: B lower-left of A.
+  static (Offset, Offset) _cluster(Offset cc, double short) {
+    final aH = _hit(ControlId.a, short).$1;
+    final bH = _hit(ControlId.b, short).$1;
+    final dist = aH / 2 + bH / 2 + _gap(short);
+    final off = dist / 2 / math.sqrt2;
+    return (cc + Offset(off, -off), cc + Offset(-off, off));
+  }
+
+  /// Width a side column needs for the main control (landscape), used to decide
+  /// whether to shrink the game.
+  static double _columnNeed(double short) {
+    final main = math.max(_hit(ControlId.dpad, short).$1, _clusterExtent(short) * 2);
+    return _edge(short) * 2 + main;
+  }
+
+  /// Where the game image goes: top full-width in portrait; centred in
+  /// landscape, shrunk (down to ~85% height) if needed so the side columns can
+  /// hold the controls. Shared by the layout and the screen so they stay
+  /// aligned.
   static Rect gameRect(Size available, EdgeInsets safe, Orientation o, double aspect) {
     final u = _usable(available, safe);
     if (o == Orientation.portrait) {
       final gw = u.width;
       final gh = math.min(gw / aspect, u.height);
-      return Rect.fromLTWH(u.left, u.top, gh * aspect == gw ? gw : gh * aspect, gh);
+      return Rect.fromLTWH(u.left, u.top, gh * aspect, gh);
     }
+    final short = available.shortestSide;
     var gh = u.height;
     var gw = gh * aspect;
     if (gw > u.width) {
       gw = u.width;
       gh = gw / aspect;
     }
+    final need = _columnNeed(short);
+    if ((u.width - gw) / 2 < need) {
+      final wantGw = u.width - 2 * need;
+      var wantGh = wantGw / aspect;
+      final minGh = 0.85 * u.height;
+      if (wantGh < minGh) wantGh = minGh; // don't shrink the game too far
+      gh = math.min(wantGh, u.height);
+      gw = gh * aspect;
+    }
     return Rect.fromLTWH(u.left + (u.width - gw) / 2, u.top + (u.height - gh) / 2, gw, gh);
   }
 
-  /// Generates a default layout adapted to the device. Guarantees (checked by
-  /// tests): every control is inside the safe area, no two overlap, every
-  /// control is >= 48dp, and in landscape nothing overlaps the game when the
-  /// side columns are wide enough.
+  /// Generates a default layout adapted to the device, grouped to look designed:
+  /// a large D-pad and a tight A/B cluster mirrored across the screen on one
+  /// line, slim shoulders in the top corners, small Start/Select below centre,
+  /// and tiny fast-forward/menu out of the thumbs' way.
   static GamepadLayout defaultFor(
       Size available, EdgeInsets safe, Orientation o, double aspect) {
     final short = available.shortestSide;
     final u = _usable(available, safe);
     final game = gameRect(available, safe, o, aspect);
+    final em = _edge(short);
+    final gap = _gap(short);
     final controls = <ControlId, ControlSpec>{};
-    const m = 8.0;
 
-    Offset clampCenter(Offset c, double w, double h, Rect b) => Offset(
-          w >= b.width ? b.center.dx : c.dx.clamp(b.left + w / 2, b.right - w / 2),
-          h >= b.height ? b.center.dy : c.dy.clamp(b.top + h / 2, b.bottom - h / 2),
-        );
+    void place(ControlId id, Offset c) => controls[id] = ControlSpec(
+        c.dx / available.width, c.dy / available.height, _drawn(id, short).$1 / short);
 
-    void placeSized(ControlId id, Offset center, Rect bounds, double primary) {
-      final w = primary;
-      final h = id.shape == ControlShape.pill ? primary * _pillRatio : primary;
-      final c = clampCenter(center, w, h, bounds);
-      controls[id] =
-          ControlSpec(c.dx / available.width, c.dy / available.height, primary / short);
-    }
-
-    void put(ControlId id, Offset center, Rect bounds) =>
-        placeSized(id, center, bounds, _primaryPx(id, short));
+    // Mirror distance from each screen edge for the main controls.
+    final edgeDist = em + math.max(_hit(ControlId.dpad, short).$1 / 2, _clusterExtent(short));
 
     if (o == Orientation.portrait) {
-      final ca = Rect.fromLTRB(u.left + m, game.bottom + m, u.right - m, u.bottom - m);
-      final topH = math.max(_wh(ControlId.l, short).$2, _wh(ControlId.r, short).$2);
-      final ssH = math.max(_wh(ControlId.start, short).$2, _wh(ControlId.select, short).$2);
-      final topBand = Rect.fromLTRB(ca.left, ca.top, ca.right, ca.top + topH);
-      final botBand = Rect.fromLTRB(ca.left, ca.bottom - ssH, ca.right, ca.bottom);
-      final mid = Rect.fromLTRB(ca.left, topBand.bottom + m, ca.right, botBand.top - m);
+      final ca = Rect.fromLTRB(u.left, game.bottom, u.right, u.bottom);
+      final topY = ca.top + em + _hit(ControlId.l, short).$2 / 2;
+      final mainHalf = math.max(_hit(ControlId.dpad, short).$2 / 2, _clusterExtent(short));
+      final ssHalfH = _hit(ControlId.start, short).$2 / 2;
+      // Main line sits low in the thumb zone, but never so low that Start/Select
+      // fall off the bottom on short control areas (near-square foldables).
+      final maxMainY = ca.bottom - em - 2 * ssHalfH - em - mainHalf;
+      final mainY = math.min(ca.top + ca.height * 0.58, maxMainY);
 
-      // Shoulders in the top corners.
-      final lHalf = Rect.fromLTRB(topBand.left, topBand.top, topBand.center.dx, topBand.bottom);
-      final rHalf = Rect.fromLTRB(topBand.center.dx, topBand.top, topBand.right, topBand.bottom);
-      put(ControlId.l, Offset(lHalf.left + _wh(ControlId.l, short).$1 / 2, lHalf.center.dy), lHalf);
-      put(ControlId.r, Offset(rHalf.right - _wh(ControlId.r, short).$1 / 2, rHalf.center.dy), rHalf);
+      place(ControlId.dpad, Offset(u.left + edgeDist, mainY));
+      final (aC, bC) = _cluster(Offset(u.right - edgeDist, mainY), short);
+      place(ControlId.a, aC);
+      place(ControlId.b, bC);
 
-      // Middle: D-pad | fast-forward/menu | A/B, in disjoint columns.
-      final colL = Rect.fromLTRB(mid.left, mid.top, mid.left + mid.width * 0.40, mid.bottom);
-      final colC = Rect.fromLTRB(colL.right, mid.top, colL.right + mid.width * 0.20, mid.bottom);
-      final colR = Rect.fromLTRB(colC.right, mid.top, mid.right, mid.bottom);
-      put(ControlId.dpad, colL.center, colL);
-      final cTop = Rect.fromLTRB(colC.left, colC.top, colC.right, colC.center.dy);
-      final cBot = Rect.fromLTRB(colC.left, colC.center.dy, colC.right, colC.bottom);
-      put(ControlId.fastForward, cTop.center, cTop);
-      put(ControlId.menu, cBot.center, cBot);
-      final rTop = Rect.fromLTRB(colR.left, colR.top, colR.right, colR.center.dy);
-      final rBot = Rect.fromLTRB(colR.left, colR.center.dy, colR.right, colR.bottom);
-      put(ControlId.a, Offset(rTop.right, rTop.center.dy), rTop); // upper-right
-      put(ControlId.b, Offset(rBot.left, rBot.center.dy), rBot); // lower-left, gap below A
+      // Slim shoulders in the top corners, aligned to the edge margin.
+      place(ControlId.l, Offset(u.left + em + _drawn(ControlId.l, short).$1 / 2, topY));
+      place(ControlId.r, Offset(u.right - em - _drawn(ControlId.r, short).$1 / 2, topY));
 
-      // Start/Select centred at the bottom.
-      final sw = _wh(ControlId.select, short).$1;
-      final stw = _wh(ControlId.start, short).$1;
-      put(ControlId.select, Offset(botBand.center.dx - sw / 2 - m, botBand.center.dy),
-          Rect.fromLTRB(botBand.left, botBand.top, botBand.center.dx, botBand.bottom));
-      put(ControlId.start, Offset(botBand.center.dx + stw / 2 + m, botBand.center.dy),
-          Rect.fromLTRB(botBand.center.dx, botBand.top, botBand.right, botBand.bottom));
+      // Fast-forward / menu: a small pair in the top centre, away from thumbs.
+      // Side by side if there's room between the shoulders, else stacked.
+      final ffW = _hit(ControlId.fastForward, short).$1;
+      final ffHh = _hit(ControlId.fastForward, short).$2 / 2;
+      final lHitRight = u.left + em + _drawn(ControlId.l, short).$1 / 2 + _hit(ControlId.l, short).$1 / 2;
+      final rHitLeft = u.right - em - _drawn(ControlId.r, short).$1 / 2 - _hit(ControlId.r, short).$1 / 2;
+      if (rHitLeft - lHitRight >= 2 * ffW + 3 * gap) {
+        place(ControlId.fastForward, Offset(u.center.dx - ffW / 2 - gap / 2, topY));
+        place(ControlId.menu, Offset(u.center.dx + ffW / 2 + gap / 2, topY));
+      } else {
+        place(ControlId.fastForward, Offset(u.center.dx, topY));
+        place(ControlId.menu, Offset(u.center.dx, topY + ffHh + gap + _hit(ControlId.menu, short).$2 / 2));
+      }
+
+      // Start/Select small pair, centred below the main line.
+      final ssY = mainY + mainHalf + em + _hit(ControlId.start, short).$2 / 2;
+      final selHalf = _hit(ControlId.select, short).$1 / 2;
+      final stHalf = _hit(ControlId.start, short).$1 / 2;
+      place(ControlId.select, Offset(u.center.dx - selHalf - gap / 2, ssY));
+      place(ControlId.start, Offset(u.center.dx + stHalf + gap / 2, ssY));
     } else {
-      // Side columns beside the centred game.
-      final leftCol = Rect.fromLTRB(u.left, u.top, game.left, u.bottom);
-      final rightCol = Rect.fromLTRB(game.right, u.top, u.right, u.bottom);
-      _stackColumn(leftCol, u, short, m,
-          [ControlId.l, ControlId.dpad, ControlId.select, ControlId.fastForward], placeSized);
-      _stackColumn(rightCol, u, short, m,
-          [ControlId.r, ControlId.a, ControlId.b, ControlId.start, ControlId.menu], placeSized);
+      // Mirrored rows down each side column: shoulder, main (D-pad / A-B),
+      // Start/Select, then fast-forward/menu. Both columns use identical row
+      // heights so the D-pad and the A/B cluster land on the same line.
+      final lx = u.left + edgeDist;
+      final rx = u.right - edgeDist;
+      final rowGap = gap;
+      final shoulderH = _hit(ControlId.l, short).$2;
+      final mainH = math.max(_hit(ControlId.dpad, short).$2, _clusterExtent(short) * 2);
+      final secH = _hit(ControlId.start, short).$2;
+      final sysH = _hit(ControlId.fastForward, short).$2;
+      final total = shoulderH + mainH + secH + sysH + rowGap * 3;
+      var y = u.top + math.max(em, (u.height - total) / 2);
+      double rowCenter(double h) {
+        final c = y + h / 2;
+        y += h + rowGap;
+        return c;
+      }
+
+      final shoulderY = rowCenter(shoulderH);
+      place(ControlId.l, Offset(lx, shoulderY));
+      place(ControlId.r, Offset(rx, shoulderY));
+      final mainY = rowCenter(mainH);
+      place(ControlId.dpad, Offset(lx, mainY));
+      final (aC, bC) = _cluster(Offset(rx, mainY), short);
+      place(ControlId.a, aC);
+      place(ControlId.b, bC);
+      final secY = rowCenter(secH);
+      place(ControlId.select, Offset(lx, secY));
+      place(ControlId.start, Offset(rx, secY));
+      final sysY = rowCenter(sysH);
+      place(ControlId.fastForward, Offset(lx, sysY));
+      place(ControlId.menu, Offset(rx, sysY));
     }
     return GamepadLayout(controls);
-  }
-
-  // Stacks controls vertically, centred, within a column. Each control owns a
-  // disjoint vertical cell so stacking never overlaps; if the natural stack is
-  // taller than the column it is scaled down (never below the 48dp target).
-  static void _stackColumn(Rect col, Rect usable, double short, double m,
-      List<ControlId> ids, void Function(ControlId, Offset, Rect, double) place) {
-    var natural = 0.0;
-    for (final id in ids) {
-      natural += _wh(id, short).$2;
-    }
-    final content = natural + m * (ids.length - 1);
-    final avail = col.height - 2 * m;
-    final scale = (content > avail && avail > 0) ? avail / content : 1.0;
-
-    double scaledPrimary(ControlId id) {
-      var primary = _primaryPx(id, short) * scale;
-      if (id.shape == ControlShape.pill) {
-        if (primary * _pillRatio < _minTouch) primary = _minTouch / _pillRatio;
-      } else if (primary < _minTouch) {
-        primary = _minTouch;
-      }
-      return primary;
-    }
-
-    var total = 0.0;
-    for (final id in ids) {
-      final p = scaledPrimary(id);
-      total += (id.shape == ControlShape.pill ? p * _pillRatio : p);
-    }
-    total += m * (ids.length - 1);
-
-    var y = col.top + math.max(m, (col.height - total) / 2);
-    for (final id in ids) {
-      final primary = scaledPrimary(id);
-      final h = id.shape == ControlShape.pill ? primary * _pillRatio : primary;
-      final cell = Rect.fromLTRB(usable.left, y, usable.right, y + h);
-      place(id, Offset(col.center.dx, y + h / 2), cell, primary);
-      y += h + m;
-    }
   }
 
   /// Nudges every control fully inside the current safe area (used for custom
