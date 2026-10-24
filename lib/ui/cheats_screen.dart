@@ -3,6 +3,8 @@
 // every change through [onChanged]; EmulatorScreen persists it and pushes the
 // active codes to the running core. Reached from the in-game pause menu.
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../emulator/cheats.dart';
@@ -40,6 +42,16 @@ class _CheatsScreenState extends State<CheatsScreen> {
   // A mutable working copy so edits don't leak until committed through onChanged.
   late final List<Cheat> _cheats = [...widget.list.cheats];
 
+  // Auto-dismiss timer for the "deleted" snackbar. A SnackBar with an action
+  // doesn't time out on its own, so we close it explicitly via its controller.
+  Timer? _undoTimer;
+
+  @override
+  void dispose() {
+    _undoTimer?.cancel();
+    super.dispose();
+  }
+
   void _commit() {
     widget.onChanged(CheatList([..._cheats]));
     setState(() {});
@@ -62,18 +74,21 @@ class _CheatsScreenState extends State<CheatsScreen> {
   void _delete(int index) {
     final removed = _cheats.removeAt(index);
     _commit();
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(
-        content: Text('Deleted "${removed.name}"'),
-        action: SnackBarAction(
-          label: 'Undo',
-          onPressed: () {
-            _cheats.insert(index.clamp(0, _cheats.length), removed);
-            _commit();
-          },
-        ),
-      ));
+    final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
+    _undoTimer?.cancel();
+    final controller = messenger.showSnackBar(SnackBar(
+      content: Text('Deleted "${removed.name}"'),
+      action: SnackBarAction(
+        label: 'Undo',
+        onPressed: () {
+          _undoTimer?.cancel();
+          _cheats.insert(index.clamp(0, _cheats.length), removed);
+          _commit();
+        },
+      ),
+    ));
+    // A SnackBarAction stops the built-in timeout, so close it ourselves.
+    _undoTimer = Timer(const Duration(seconds: 4), controller.close);
   }
 
   @override

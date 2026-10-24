@@ -69,4 +69,19 @@ void main() {
     await tester.pumpAndSettle();
     expect(changes.last.cheats.single.name, 'HP');
   });
+
+  testWidgets('the delete snackbar auto-dismisses (does not linger)',
+      (tester) async {
+    await pump(tester,
+        CheatList([Cheat(name: 'HP', codes: ['1111'], enabled: true)]));
+
+    await tester.tap(find.byTooltip('Delete'));
+    await tester.pump(); // show
+    await tester.pump(const Duration(milliseconds: 300)); // entrance
+    expect(find.text('Deleted "HP"'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 4)); // our close timer fires
+    await tester.pumpAndSettle(); // exit animation
+    expect(find.text('Deleted "HP"'), findsNothing);
+  });
 }
