@@ -172,6 +172,9 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       _error = 'Could not open the save file for ${game.name}.';
       return;
     }
+    // Use the user-provided official BIOS if one is installed; otherwise mGBA's
+    // built-in HLE BIOS is used.
+    if (game.bios.existsSync()) _core.loadBios(game.bios.path);
     if (!_core.start()) {
       _error = 'Could not start ${game.name}.';
       return;

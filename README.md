@@ -77,7 +77,16 @@ one-line heads-up to use the right base ROM. The desktop smoke test crafts IPS,
 UPS and BPS patches, applies them, checks the output byte-for-byte, and confirms a
 wrong same-size ROM is rejected (clean under ASan/UBSan).
 
-v0.5 is feature-complete; polish and a few niceties remain before release.
+**v0.5 release polish (done).** Library management: **rename** a game (moves its
+ROM and all attached saves/states/cheats together) and **delete** it (with
+confirmation, removing everything). **Save safety**: manual **export/import** of a
+game's battery `.sav` via the system file picker, plus Android Auto Backup rules
+that back up progress (saves, states, thumbnails, cheats, settings) while
+excluding the ROMs folder. **Optional official BIOS**: import a `gba_bios.bin` in
+Settings (verified by size + CRC32, never bundled); it's used in place of mGBA's
+built-in HLE BIOS when present. **About** page (library menu) shows the app
+version and mGBA's MPL-2.0 licence in full, with a link to its source — satisfying
+MPL-2.0. v0.5 is feature-complete and the release APK builds.
 
 ```
 lib/input/
@@ -94,9 +103,11 @@ lib/
   emulator/gba_core.dart     dart:ffi bindings to the threaded native bridge
   emulator/game_library.dart where ROMs, .sav files and states are stored
   emulator/cheats.dart       per-game cheat model + JSON persistence + payload
-  emulator/game_library.dart ROM/save/state storage + IPS/UPS patch -> new game
+  emulator/game_library.dart ROM/save/state storage, patch->new game, rename/delete, BIOS
+  emulator/crc32.dart        zlib CRC32 (verifies an imported BIOS)
   ui/emulator_screen.dart    display-only Ticker (grabs newest frame), menu
   ui/cheats_screen.dart      per-game cheats manager (add/edit/delete/toggle)
+  ui/settings_screen.dart    app settings (optional official BIOS import)
   ui/gamepad.dart            multi-touch on-screen gamepad
 native/
   gba_bridge.h / .c          threaded C API over mGBA (same code for Android/iOS)

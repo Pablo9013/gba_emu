@@ -1,13 +1,27 @@
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 
 import 'emulator/game_library.dart';
 import 'emulator/gba_core.dart';
 import 'input/controller_mappings.dart';
 import 'ui/controller_mapping_screen.dart';
 import 'ui/emulator_screen.dart';
+import 'ui/settings_screen.dart';
+
+/// Shown on the About / licenses page. Keep in sync with pubspec `version`.
+const String appVersion = 'v0.5.0';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  // mGBA is MPL-2.0: surface its full licence text on the About page.
+  LicenseRegistry.addLicense(() async* {
+    final text = await rootBundle.loadString('native/third_party/mgba/LICENSE');
+    yield LicenseEntryWithLineBreaks(const ['mGBA'], text);
+  });
   runApp(const GbaApp());
 }
 
@@ -138,6 +152,141 @@ class _LibraryScreenState extends State<LibraryScreen> {
     return ok ?? false;
   }
 
+  Future<void> _renameGame(GameFiles game) async {
+    final controller = TextEditingController(text: game.name);
+    final input = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Rename game'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          textCapitalization: TextCapitalization.words,
+          decoration: const InputDecoration(labelText: 'Name'),
+          onSubmitted: (v) => Navigator.pop(context, v),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, controller.text),
+              child: const Text('Rename')),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (input == null) return;
+    final renamed = await _library!.rename(game, input);
+    await _refresh();
+    if (!mounted) return;
+    _snack(renamed == null
+        ? 'Couldn’t rename — the name is empty or already in use'
+        : 'Renamed to “${renamed.name}”');
+  }
+
+  Future<void> _deleteGame(GameFiles game) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Delete “${game.name}”?'),
+        content: const Text(
+          'This removes the ROM and its battery save, save states and cheats. '
+          'This can’t be undone.',
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(context).colorScheme.error),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await _library!.delete(game);
+    await _refresh();
+    if (mounted) _snack('Deleted “${game.name}”');
+  }
+
+  Future<void> _exportSave(GameFiles game) async {
+    if (!await game.save.exists()) {
+      if (mounted) _snack('No battery save yet for ${game.name}');
+      return;
+    }
+    final bytes = await game.save.readAsBytes();
+    final saved = await FilePicker.platform.saveFile(
+      dialogTitle: 'Export save',
+      fileName: '${game.name}.sav',
+      bytes: bytes,
+    );
+    if (mounted) _snack(saved == null ? 'Export cancelled' : 'Save exported');
+  }
+
+  Future<void> _importSave(GameFiles game) async {
+    final result = await FilePicker.platform.pickFiles(type: FileType.any);
+    final path = result?.files.single.path;
+    if (path == null) return;
+    if (await game.save.exists()) {
+      final ok = await _confirm(
+        'Replace save for “${game.name}”?',
+        'This overwrites the current battery save. Save states aren’t affected.',
+        'Replace',
+      );
+      if (!ok) return;
+    }
+    try {
+      final bytes = await File(path).readAsBytes();
+      await game.save.parent.create(recursive: true);
+      await game.save.writeAsBytes(bytes, flush: true);
+      if (mounted) _snack('Save imported for “${game.name}”');
+    } catch (_) {
+      if (mounted) _snack('Could not import that save file');
+    }
+  }
+
+  Future<bool> _confirm(String title, String body, String confirmLabel) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(confirmLabel)),
+        ],
+      ),
+    );
+    return ok ?? false;
+  }
+
+  Future<void> _openSettings() async {
+    if (_library == null) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => SettingsScreen(library: _library!),
+    ));
+    await _refresh();
+  }
+
+  void _showAbout() {
+    showLicensePage(
+      context: context,
+      applicationName: 'GBA Emu',
+      applicationVersion: appVersion,
+      applicationLegalese: 'Built on the mGBA emulator core, used under the '
+          'Mozilla Public License 2.0.\n'
+          'mGBA source: https://github.com/mgba-emu/mgba\n\n'
+          'See the licences below for full terms.',
+    );
+  }
+
   void _snack(String message) {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
@@ -172,6 +321,21 @@ class _LibraryScreenState extends State<LibraryScreen> {
           tooltip: 'Controls',
           icon: const Icon(Icons.sports_esports_outlined),
           onPressed: _openControls,
+        ),
+        PopupMenuButton<String>(
+          tooltip: 'More',
+          onSelected: (v) {
+            switch (v) {
+              case 'settings':
+                _openSettings();
+              case 'about':
+                _showAbout();
+            }
+          },
+          itemBuilder: (_) => const [
+            PopupMenuItem(value: 'settings', child: Text('Settings')),
+            PopupMenuItem(value: 'about', child: Text('About')),
+          ],
         ),
       ]),
       floatingActionButton: FloatingActionButton.extended(
@@ -209,9 +373,47 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       PopupMenuButton<String>(
                         tooltip: 'More',
                         onSelected: (v) {
-                          if (v == 'patch') _applyPatch(game);
+                          switch (v) {
+                            case 'rename':
+                              _renameGame(game);
+                            case 'export':
+                              _exportSave(game);
+                            case 'import':
+                              _importSave(game);
+                            case 'patch':
+                              _applyPatch(game);
+                            case 'delete':
+                              _deleteGame(game);
+                          }
                         },
                         itemBuilder: (_) => const [
+                          PopupMenuItem(
+                            value: 'rename',
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(Icons.drive_file_rename_outline),
+                              title: Text('Rename'),
+                            ),
+                          ),
+                          PopupMenuItem(
+                            value: 'export',
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(Icons.upload_file_outlined),
+                              title: Text('Export save'),
+                            ),
+                          ),
+                          PopupMenuItem(
+                            value: 'import',
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(Icons.download_outlined),
+                              title: Text('Import save'),
+                            ),
+                          ),
                           PopupMenuItem(
                             value: 'patch',
                             child: ListTile(
@@ -219,6 +421,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
                               contentPadding: EdgeInsets.zero,
                               leading: Icon(Icons.auto_fix_high_outlined),
                               title: Text('Apply patch (IPS/UPS/BPS)…'),
+                            ),
+                          ),
+                          PopupMenuDivider(),
+                          PopupMenuItem(
+                            value: 'delete',
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(Icons.delete_outline),
+                              title: Text('Delete'),
                             ),
                           ),
                         ],

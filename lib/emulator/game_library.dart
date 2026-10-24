@@ -8,8 +8,12 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'crc32.dart';
 import 'gba_core.dart';
 import 'save_states.dart';
+
+/// Outcome of [GameLibrary.importBios].
+enum BiosResult { ok, wrongSize, wrongChecksum, ioError }
 
 /// Applies an IPS/UPS/BPS patch at [patch] to the ROM at [rom], writing [out].
 /// Injectable so [GameLibrary.applyPatch] is testable without the native bridge.
@@ -27,6 +31,10 @@ class GameFiles {
   /// Save-state slots (auto + 4 manual) for this game.
   SaveStateManager get states =>
       SaveStateManager(stateDir: stateDir, gameName: name);
+
+  /// The optional official BIOS, shared by all games (gba/gba_bios.bin). When
+  /// present it's loaded instead of mGBA's built-in HLE BIOS.
+  File get bios => File(p.join(p.dirname(stateDir.path), 'gba_bios.bin'));
 }
 
 class GameLibrary {
@@ -128,6 +136,63 @@ class GameLibrary {
     }
   }
 
+  // All files that belong to the game named [name]: the ROM, its battery save,
+  // every save-state slot + thumbnail, and its cheats. (The on-screen layout is
+  // global, not per-game, so it isn't included.)
+  List<File> _filesOf(GameFiles game) {
+    final name = game.name;
+    return [
+      game.rom,
+      game.save,
+      for (final slot in SaveStateManager.slotOrder) ...[
+        game.states.stateFile(slot),
+        game.states.thumbnailFile(slot),
+      ],
+      File(p.join(_root.path, 'cheats', '$name.json')),
+    ];
+  }
+
+  /// Deletes [game] and everything attached to it (ROM, save, states,
+  /// thumbnails, cheats). Other games are untouched.
+  Future<void> delete(GameFiles game) async {
+    for (final f in _filesOf(game)) {
+      if (await f.exists()) await f.delete();
+    }
+  }
+
+  /// Renames [game] to [rawName], moving the ROM and all its associated files so
+  /// saves/states/cheats stay attached. Returns the renamed game, or null if the
+  /// name is empty or already taken by a different game.
+  Future<GameFiles?> rename(GameFiles game, String rawName) async {
+    final newName = sanitizeGameName(rawName);
+    if (newName.isEmpty) return null;
+    if (newName == game.name) return game; // no-op
+    final newRom = File(p.join(_roms.path, '$newName.gba'));
+    if (await newRom.exists()) return null; // name taken by another ROM
+
+    final renamed = filesFor(newRom);
+    final sources = _filesOf(game);
+    final dests = _filesOf(renamed);
+    for (var i = 0; i < sources.length; i++) {
+      if (await sources[i].exists()) {
+        await dests[i].parent.create(recursive: true);
+        await sources[i].rename(dests[i].path);
+      }
+    }
+    return renamed;
+  }
+
+  /// Makes [raw] a safe single-segment file name: trims, drops any path
+  /// separators and characters illegal on common filesystems, and removes a
+  /// trailing ".gba".
+  static String sanitizeGameName(String raw) {
+    var name = raw.trim();
+    if (name.toLowerCase().endsWith('.gba')) {
+      name = name.substring(0, name.length - 4);
+    }
+    return name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '').trim();
+  }
+
   GameFiles filesFor(File rom) {
     final name = p.basenameWithoutExtension(rom.path);
     return GameFiles(
@@ -135,5 +200,34 @@ class GameLibrary {
       save: File(p.join(_root.path, 'saves', '$name.sav')),
       stateDir: Directory(p.join(_root.path, 'states')),
     );
+  }
+
+  // --- official BIOS (optional) --------------------------------------------
+
+  /// The official GBA BIOS is 16 KiB with this CRC32. We verify both before
+  /// accepting an import; without one, mGBA's built-in HLE BIOS is used.
+  static const int biosSize = 16 * 1024;
+  static const int biosCrc32 = 0x81977335;
+
+  File get biosFile => File(p.join(_root.path, 'gba_bios.bin'));
+  bool hasBios() => biosFile.existsSync();
+
+  /// Verifies the file at [path] is the official GBA BIOS (size + CRC32) and
+  /// copies it into the library. We never bundle a BIOS; the user supplies it.
+  Future<BiosResult> importBios(String path) async {
+    try {
+      final bytes = await File(path).readAsBytes();
+      if (bytes.length != biosSize) return BiosResult.wrongSize;
+      if (crc32(bytes) != biosCrc32) return BiosResult.wrongChecksum;
+      await biosFile.parent.create(recursive: true);
+      await biosFile.writeAsBytes(bytes, flush: true);
+      return BiosResult.ok;
+    } catch (_) {
+      return BiosResult.ioError;
+    }
+  }
+
+  Future<void> removeBios() async {
+    if (await biosFile.exists()) await biosFile.delete();
   }
 }

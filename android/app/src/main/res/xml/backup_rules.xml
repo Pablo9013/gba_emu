@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Auto Backup rules for Android 11 and older (full_backup_content). Mirrors
+  data_extraction_rules.xml: back up progress under app_flutter/gba, but never
+  the ROMs folder.
+-->
+<full-backup-content>
+    <include domain="root" path="app_flutter/gba" />
+    <exclude domain="root" path="app_flutter/gba/roms" />
+</full-backup-content>

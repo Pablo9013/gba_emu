@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 12+ (API 31+) backup/transfer rules. Flutter's path_provider stores
+  the app's documents under <dataDir>/app_flutter, so our data lives at
+  app_flutter/gba (domain "root"). We back up progress (battery saves, save
+  states, thumbnails, cheats and settings) but never the ROMs, which are the
+  user's own copyrighted files and can be large.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="root" path="app_flutter/gba" />
+        <exclude domain="root" path="app_flutter/gba/roms" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="root" path="app_flutter/gba" />
+        <exclude domain="root" path="app_flutter/gba/roms" />
+    </device-transfer>
+</data-extraction-rules>
