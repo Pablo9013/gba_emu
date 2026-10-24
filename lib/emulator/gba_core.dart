@@ -80,6 +80,8 @@ typedef _AcquireC = Pointer<Uint32> Function(Pointer<_GbaEmu>, Pointer<Uint32>);
 typedef _Acquire = Pointer<Uint32> Function(Pointer<_GbaEmu>, Pointer<Uint32>);
 typedef _TitleC = Pointer<Utf8> Function(Pointer<_GbaEmu>);
 typedef _FrameCountC = Uint32 Function(Pointer<_GbaEmu>);
+typedef _ApplyPatchC = Int32 Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _ApplyPatch = int Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
 
 DynamicLibrary _openBridge() {
   if (Platform.isAndroid || Platform.isLinux) {
@@ -111,7 +113,8 @@ class _Bindings {
         acquireFrame = lib.lookupFunction<_AcquireC, _Acquire>('gba_acquire_frame'),
         gameTitle = lib.lookupFunction<_TitleC, _TitleC>('gba_game_title'),
         frameCount = lib.lookupFunction<_FrameCountC, _IntEmu>('gba_frame_count'),
-        audioSampleRate = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_audio_sample_rate');
+        audioSampleRate = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_audio_sample_rate'),
+        applyPatch = lib.lookupFunction<_ApplyPatchC, _ApplyPatch>('gba_apply_patch');
 
   final _CreateC create;
   final _VoidEmu destroy;
@@ -131,6 +134,7 @@ class _Bindings {
   final _TitleC gameTitle;
   final _IntEmu frameCount;
   final _IntEmu audioSampleRate;
+  final _ApplyPatch applyPatch;
 }
 
 final _Bindings _bindings = _Bindings(_openBridge());
@@ -152,6 +156,22 @@ class GbaCore {
 
   /// GBA refresh rate: 16.78 MHz / 280,896 cycles per frame.
   static const framesPerSecond = 59.7275;
+
+  /// Applies an IPS/UPS [patch] to [rom], writing the patched ROM to [out].
+  /// Standalone (no running core); true on success. Used to turn a romhack /
+  /// translation patch into a playable ROM.
+  static bool applyPatch(String rom, String patch, String out) {
+    final r = rom.toNativeUtf8();
+    final p = patch.toNativeUtf8();
+    final o = out.toNativeUtf8();
+    try {
+      return _bindings.applyPatch(r, p, o) == 0; // GBA_OK == 0
+    } finally {
+      malloc.free(r);
+      malloc.free(p);
+      malloc.free(o);
+    }
+  }
 
   final Pointer<_GbaEmu> _emu;
   late final Pointer<Uint32> _seqOut;

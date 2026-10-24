@@ -111,6 +111,52 @@ static uint32_t wait_frames_past(GbaEmu* emu, uint32_t from, int timeout_ms) {
 	return gba_frame_count(emu);
 }
 
+// Writes a minimal IPS patch that overwrites `len` bytes at `offset`.
+static int write_ips(const char* path, uint32_t offset, const uint8_t* data, uint16_t len) {
+	FILE* f = fopen(path, "wb");
+	if (!f) {
+		return 0;
+	}
+	fwrite("PATCH", 1, 5, f);
+	uint8_t rec[5] = {
+		(offset >> 16) & 0xFF, (offset >> 8) & 0xFF, offset & 0xFF,
+		(len >> 8) & 0xFF, len & 0xFF,
+	};
+	fwrite(rec, 1, 5, f);
+	fwrite(data, 1, len, f);
+	fwrite("EOF", 1, 3, f);
+	fclose(f);
+	return 1;
+}
+
+// One byte at `offset` from a file, or -1 on error.
+static int file_byte(const char* path, long offset) {
+	FILE* f = fopen(path, "rb");
+	if (!f) {
+		return -1;
+	}
+	int c = -1;
+	if (fseek(f, offset, SEEK_SET) == 0) {
+		int v = fgetc(f);
+		if (v != EOF) {
+			c = v;
+		}
+	}
+	fclose(f);
+	return c;
+}
+
+static long file_size(const char* path) {
+	FILE* f = fopen(path, "rb");
+	if (!f) {
+		return -1;
+	}
+	fseek(f, 0, SEEK_END);
+	long n = ftell(f);
+	fclose(f);
+	return n;
+}
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		fprintf(stderr, "usage: %s test.gba workdir\n", argv[0]);
@@ -221,6 +267,29 @@ int main(int argc, char** argv) {
 	CHECK(gba_stop(emu) == GBA_OK, "stop (drain + flush + join)");
 	// After stop we can load again (restartable).
 	CHECK(gba_load_rom(emu, argv[1]) == GBA_OK, "load ROM allowed again after stop");
+
+	// --- ROM patching (standalone; no running core) -------------------------
+	char patch[1024], patched[1024];
+	snprintf(patch, sizeof(patch), "%s/test.ips", argv[2]);
+	snprintf(patched, sizeof(patched), "%s/patched.gba", argv[2]);
+	const uint8_t newBytes[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+	const uint32_t patchOffset = 0x200; // past the header + code, in padding
+	CHECK(write_ips(patch, patchOffset, newBytes, 4), "write a test IPS patch");
+
+	long origSize = file_size(argv[1]);
+	int origByte = file_byte(argv[1], patchOffset);
+	CHECK(gba_apply_patch(argv[1], patch, patched) == GBA_OK, "apply IPS patch");
+	CHECK(file_size(patched) == origSize, "patched ROM keeps the original size");
+	CHECK(origByte != 0xDE, "sanity: original byte differs from the patch");
+	CHECK(file_byte(patched, patchOffset) == 0xDE, "patched byte changed");
+	CHECK(file_byte(patched, patchOffset + 3) == 0xEF, "patch bytes written in full");
+	CHECK(file_byte(patched, 0) == file_byte(argv[1], 0), "unpatched bytes preserved");
+	// The original ROM is untouched (non-destructive).
+	CHECK(file_byte(argv[1], patchOffset) == origByte, "source ROM left unchanged");
+	// Argument / IO errors are reported, not crashed.
+	CHECK(gba_apply_patch(NULL, patch, patched) == GBA_ERR_ARG, "null args rejected");
+	CHECK(gba_apply_patch(argv[1], "/no/such/file.ips", patched) == GBA_ERR_IO,
+			"missing patch file rejected");
 
 	gba_destroy(emu);
 	printf(failures ? "\n%d check(s) failed\n" : "\nall checks passed\n", failures);

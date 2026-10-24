@@ -53,3 +53,13 @@ EWRAM the ROM never touches. Because it is hook-less it re-applies every frame,
 so the test can prove, via `PEEK`/`POKE`, that enabling it changes memory, that
 it keeps restoring the value after an overwrite, and that disabling it (empty
 payload) stops the writes.
+
+## ROM patch check
+
+The patch section writes a tiny IPS patch, applies it with `gba_apply_patch`,
+and checks the output byte-for-byte: the target byte changed, surrounding bytes
+and the size are preserved, and the source ROM is left untouched.
+
+Note: under UBSan you may see a "misaligned address" warning from
+`third_party/mgba/.../cart/unlicensed.c` during ROM load — that's in vendored
+mGBA cart-detection code, unrelated to the bridge.

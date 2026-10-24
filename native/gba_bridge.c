@@ -34,6 +34,7 @@
 #include <mgba/internal/gba/cheats.h> // GBA_CHEAT_AUTODETECT
 #include <mgba-util/audio-buffer.h>
 #include <mgba-util/audio-resampler.h>
+#include <mgba-util/patch.h>
 #include <mgba-util/vfs.h>
 
 #define PIXEL_COUNT (GBA_SCREEN_WIDTH * GBA_SCREEN_HEIGHT)
@@ -646,6 +647,101 @@ void gba_destroy(GbaEmu* emu) {
 	free(emu->savePath);
 	free(emu->biosPath);
 	free(emu);
+}
+
+// The real output size of an IPS patch: the ROM size, grown to the end of the
+// furthest-reaching record. (mGBA's _IPSOutputSize only returns the 16MiB cap,
+// since IPS doesn't encode the size, so we compute it to write a tight file.)
+static size_t ipsOutputSize(struct VFile* vf, size_t inSize) {
+	size_t out = inSize;
+	if (vf->seek(vf, 5, SEEK_SET) != 5) { // skip "PATCH"
+		return out;
+	}
+	for (;;) {
+		uint8_t ob[3];
+		if (vf->read(vf, ob, 3) != 3) {
+			break;
+		}
+		if (ob[0] == 'E' && ob[1] == 'O' && ob[2] == 'F') {
+			break;
+		}
+		uint32_t offset = ((uint32_t) ob[0] << 16) | ((uint32_t) ob[1] << 8) | ob[2];
+		uint8_t sb[2];
+		if (vf->read(vf, sb, 2) != 2) {
+			break;
+		}
+		uint32_t size = ((uint32_t) sb[0] << 8) | sb[1];
+		uint32_t end;
+		if (size == 0) { // RLE: 2-byte run length + 1 value byte
+			uint8_t rb[2];
+			if (vf->read(vf, rb, 2) != 2 || vf->seek(vf, 1, SEEK_CUR) < 0) {
+				break;
+			}
+			end = offset + (((uint32_t) rb[0] << 8) | rb[1]);
+		} else {
+			if (vf->seek(vf, size, SEEK_CUR) < 0) {
+				break;
+			}
+			end = offset + size;
+		}
+		if (end > out) {
+			out = end;
+		}
+	}
+	return out;
+}
+
+int gba_apply_patch(const char* rom_path, const char* patch_path, const char* out_path) {
+	if (!rom_path || !patch_path || !out_path) {
+		return GBA_ERR_ARG;
+	}
+	struct VFile* romVf = VFileOpen(rom_path, O_RDONLY);
+	if (!romVf) {
+		return GBA_ERR_IO;
+	}
+	struct VFile* patchVf = VFileOpen(patch_path, O_RDONLY);
+	if (!patchVf) {
+		romVf->close(romVf);
+		return GBA_ERR_IO;
+	}
+
+	// Detect the format from the magic so we can size the output correctly.
+	char magic[5] = { 0 };
+	bool isIps = patchVf->read(patchVf, magic, 5) == 5 && memcmp(magic, "PATCH", 5) == 0;
+
+	int result = GBA_ERR_IO;
+	void* in = NULL;
+	void* out = NULL;
+	struct Patch patch;
+	// loadPatch keeps reading from patchVf during applyPatch, so patchVf must
+	// stay open until after we've applied it.
+	if (loadPatch(patchVf, &patch)) {
+		ssize_t inSize = romVf->size(romVf);
+		// UPS encodes its true output size; IPS does not (we compute it).
+		size_t outSize = inSize <= 0 ? 0
+				: isIps ? ipsOutputSize(patchVf, (size_t) inSize)
+						: patch.outputSize(&patch, (size_t) inSize);
+		if (outSize > 0) {
+			in = malloc((size_t) inSize);
+			out = calloc(1, outSize); // zero any grown region the patch leaves as a gap
+			if (in && out &&
+					romVf->read(romVf, in, (size_t) inSize) == inSize &&
+					patch.applyPatch(&patch, in, (size_t) inSize, out, outSize)) {
+				struct VFile* outVf = VFileOpen(out_path, O_CREAT | O_TRUNC | O_RDWR);
+				if (outVf) {
+					if (outVf->write(outVf, out, outSize) == (ssize_t) outSize) {
+						result = GBA_OK;
+					}
+					outVf->close(outVf);
+				}
+			}
+		}
+	}
+	free(in);
+	free(out);
+	patchVf->close(patchVf);
+	romVf->close(romVf);
+	return result;
 }
 
 void gba_set_keys(GbaEmu* emu, uint32_t keys) {

@@ -97,6 +97,14 @@ GBA_API GbaEmu* gba_create(void);
 // Stops the emulation thread first if it is still running.
 GBA_API void gba_destroy(GbaEmu* emu);
 
+// ROM patching (standalone — no emu/thread). Applies an IPS or UPS patch
+// (auto-detected) at [patch_path] to the ROM at [rom_path] and writes the
+// patched ROM to [out_path]. Non-destructive: the input ROM is untouched, so
+// the result can be imported as its own game. Returns GBA_OK, or GBA_ERR_IO if
+// a file can't be read/written or the patch is not a valid IPS/UPS for this ROM.
+GBA_API int gba_apply_patch(const char* rom_path, const char* patch_path,
+		const char* out_path);
+
 // Loading (stopped only). Load the ROM first, then the battery save, then start.
 GBA_API int gba_load_rom(GbaEmu* emu, const char* rom_path);
 // Battery save (.sav). Created if missing; the core writes to it as the game

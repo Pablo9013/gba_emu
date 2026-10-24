@@ -64,7 +64,16 @@ you toggle them off; the list persists per game as JSON. The native bridge gaine
 the desktop smoke test verifies a code changes game memory, keeps re-applying
 over an overwrite, and stops once disabled (clean under ASan/UBSan).
 
-Milestone 6 (ROM patching) is next.
+**Milestone 6 (done): ROM patching.** Apply an IPS or UPS patch (romhack or fan
+translation) to a game from the library's per-game menu: the patch is applied to
+a *copy*, which is added to the library as its own entry — so the hack gets its
+own save, states and cheats, and the original ROM is untouched. The native
+bridge gained a standalone `gba_apply_patch` (IPS/UPS auto-detected via mGBA's
+`loadPatch`, output sized correctly per format); `GameLibrary.applyPatch` writes
+the patched copy with a unique name. The desktop smoke test crafts an IPS patch,
+applies it, and checks the output byte-for-byte (clean under ASan/UBSan).
+
+v0.5 is feature-complete; polish and a few niceties remain before release.
 
 ```
 lib/input/
@@ -81,6 +90,7 @@ lib/
   emulator/gba_core.dart     dart:ffi bindings to the threaded native bridge
   emulator/game_library.dart where ROMs, .sav files and states are stored
   emulator/cheats.dart       per-game cheat model + JSON persistence + payload
+  emulator/game_library.dart ROM/save/state storage + IPS/UPS patch -> new game
   ui/emulator_screen.dart    display-only Ticker (grabs newest frame), menu
   ui/cheats_screen.dart      per-game cheats manager (add/edit/delete/toggle)
   ui/gamepad.dart            multi-touch on-screen gamepad

@@ -79,15 +79,37 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final path = result?.files.single.path;
     if (path == null) return;
     if (!path.toLowerCase().endsWith('.gba')) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('Pick a .gba file')));
-      }
+      if (mounted) _snack('Pick a .gba file');
       return;
     }
     final game = await _library!.import(path);
     await _refresh();
     if (mounted) _play(game);
+  }
+
+  /// Applies an IPS/UPS romhack / translation patch to [game], adding the
+  /// patched result to the library as its own entry (own save, states, cheats).
+  Future<void> _applyPatch(GameFiles game) async {
+    final result = await FilePicker.platform.pickFiles(type: FileType.any);
+    final path = result?.files.single.path;
+    if (path == null) return;
+    final lower = path.toLowerCase();
+    if (!lower.endsWith('.ips') && !lower.endsWith('.ups')) {
+      _snack('Pick an .ips or .ups patch file');
+      return;
+    }
+    final patched = await _library!.applyPatch(game, path);
+    await _refresh();
+    if (!mounted) return;
+    _snack(patched == null
+        ? 'Couldn’t apply that patch to ${game.name} — is it the right ROM?'
+        : 'Created “${patched.name}” — tap it to play');
+  }
+
+  void _snack(String message) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _openControls() async {
@@ -144,12 +166,33 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   leading: const Icon(Icons.videogame_asset_outlined),
                   title: Text(game.name),
                   subtitle: canResume ? const Text('Has a resume point') : null,
-                  trailing: canResume
-                      ? TextButton(
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (canResume)
+                        TextButton(
                           onPressed: () => _play(game, resume: true),
                           child: const Text('Resume'),
-                        )
-                      : null,
+                        ),
+                      PopupMenuButton<String>(
+                        tooltip: 'More',
+                        onSelected: (v) {
+                          if (v == 'patch') _applyPatch(game);
+                        },
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(
+                            value: 'patch',
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(Icons.auto_fix_high_outlined),
+                              title: Text('Apply patch (IPS/UPS)…'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                   onTap: () => _play(game),
                 );
               },
