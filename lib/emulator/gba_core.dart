@@ -25,6 +25,17 @@ abstract final class GbaButton {
   static const l = 1 << 9;
 }
 
+/// Outcome of [GbaCore.applyPatch].
+enum PatchResult {
+  ok,
+
+  /// The patch is for a different version of the ROM (UPS/BPS checksum failed).
+  mismatch,
+
+  /// A file error, or an invalid/corrupt patch.
+  failed,
+}
+
 /// Command codes for [GbaCore.request], matching GBA_CMD_* in gba_bridge.h.
 abstract final class GbaCmd {
   static const saveState = 1;
@@ -157,15 +168,20 @@ class GbaCore {
   /// GBA refresh rate: 16.78 MHz / 280,896 cycles per frame.
   static const framesPerSecond = 59.7275;
 
-  /// Applies an IPS/UPS [patch] to [rom], writing the patched ROM to [out].
-  /// Standalone (no running core); true on success. Used to turn a romhack /
-  /// translation patch into a playable ROM.
-  static bool applyPatch(String rom, String patch, String out) {
+  /// Applies an IPS/UPS/BPS [patch] to [rom], writing the patched ROM to [out].
+  /// Standalone (no running core). Used to turn a romhack / translation patch
+  /// into a playable ROM. [PatchResult.mismatch] means the patch is for a
+  /// different version of the ROM (UPS/BPS checksum failed).
+  static PatchResult applyPatch(String rom, String patch, String out) {
     final r = rom.toNativeUtf8();
     final p = patch.toNativeUtf8();
     final o = out.toNativeUtf8();
     try {
-      return _bindings.applyPatch(r, p, o) == 0; // GBA_OK == 0
+      return switch (_bindings.applyPatch(r, p, o)) {
+        0 => PatchResult.ok, // GBA_OK
+        -5 => PatchResult.mismatch, // GBA_ERR_PATCH_MISMATCH
+        _ => PatchResult.failed,
+      };
     } finally {
       malloc.free(r);
       malloc.free(p);

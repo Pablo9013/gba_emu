@@ -157,6 +157,115 @@ static long file_size(const char* path) {
 	return n;
 }
 
+// Reads a whole file into malloc'd memory (caller frees); sets *size.
+static uint8_t* read_file(const char* path, size_t* size) {
+	FILE* f = fopen(path, "rb");
+	if (!f) {
+		return NULL;
+	}
+	fseek(f, 0, SEEK_END);
+	long n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	uint8_t* buf = malloc(n > 0 ? (size_t) n : 1);
+	if (buf && n >= 0 && fread(buf, 1, (size_t) n, f) == (size_t) n) {
+		*size = (size_t) n;
+	} else {
+		free(buf);
+		buf = NULL;
+	}
+	fclose(f);
+	return buf;
+}
+
+static int write_file(const char* path, const uint8_t* buf, size_t len) {
+	FILE* f = fopen(path, "wb");
+	if (!f) {
+		return 0;
+	}
+	int ok = fwrite(buf, 1, len, f) == len;
+	fclose(f);
+	return ok;
+}
+
+// Standard (zlib) CRC32 — matches mGBA's doCrc32 over a whole buffer, so the
+// footers we craft below pass mGBA's checks.
+static uint32_t test_crc32(const uint8_t* buf, size_t len) {
+	uint32_t crc = 0xFFFFFFFFu;
+	for (size_t i = 0; i < len; ++i) {
+		crc ^= buf[i];
+		for (int k = 0; k < 8; ++k) {
+			if (crc & 1u) {
+				crc = (crc >> 1) ^ 0xEDB88320u; // reversed CRC-32 polynomial
+			} else {
+				crc >>= 1;
+			}
+		}
+	}
+	return crc ^ 0xFFFFFFFFu;
+}
+
+// UPS/BPS variable-length number encoder (inverse of mGBA's _decodeLength).
+static void enc_len(uint8_t* buf, size_t* pos, uint64_t value) {
+	for (;;) {
+		uint8_t x = value & 0x7f;
+		value >>= 7;
+		if (!value) {
+			buf[(*pos)++] = 0x80 | x;
+			break;
+		}
+		buf[(*pos)++] = x;
+		--value;
+	}
+}
+
+// Appends the (source, target, patch) CRC32 footer; returns the full length.
+static size_t finish_crc_patch(uint8_t* out, size_t pos, const uint8_t* src,
+		const uint8_t* tgt, size_t size) {
+	uint32_t inCrc = test_crc32(src, size);
+	uint32_t outCrc = test_crc32(tgt, size);
+	memcpy(out + pos, &inCrc, 4);
+	pos += 4;
+	memcpy(out + pos, &outCrc, 4);
+	pos += 4;
+	uint32_t patchCrc = test_crc32(out, pos); // over everything before this field
+	memcpy(out + pos, &patchCrc, 4);
+	pos += 4;
+	return pos;
+}
+
+// Crafts a UPS patch: src[size] -> tgt[size] (same size), XOR diff blocks.
+static size_t craft_ups(uint8_t* out, const uint8_t* src, const uint8_t* tgt, size_t size) {
+	size_t pos = 0;
+	memcpy(out, "UPS1", 4);
+	pos = 4;
+	enc_len(out, &pos, size); // input size
+	enc_len(out, &pos, size); // output size
+	size_t lastEnd = 0;
+	for (size_t i = 0; i < size; ++i) {
+		if (src[i] != tgt[i]) {
+			enc_len(out, &pos, i - lastEnd); // relative offset
+			out[pos++] = src[i] ^ tgt[i];    // XOR delta (nonzero)
+			out[pos++] = 0x00;               // end of diff block
+			lastEnd = i + 1;
+		}
+	}
+	return finish_crc_patch(out, pos, src, tgt, size);
+}
+
+// Crafts a BPS patch: a single TargetRead covering the whole target.
+static size_t craft_bps(uint8_t* out, const uint8_t* src, const uint8_t* tgt, size_t size) {
+	size_t pos = 0;
+	memcpy(out, "BPS1", 4);
+	pos = 4;
+	enc_len(out, &pos, size); // source size
+	enc_len(out, &pos, size); // target size
+	enc_len(out, &pos, 0);    // metadata size
+	enc_len(out, &pos, ((uint64_t) (size - 1) << 2) | 0x1); // TargetRead, len=size
+	memcpy(out + pos, tgt, size);
+	pos += size;
+	return finish_crc_patch(out, pos, src, tgt, size);
+}
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		fprintf(stderr, "usage: %s test.gba workdir\n", argv[0]);
@@ -290,6 +399,50 @@ int main(int argc, char** argv) {
 	CHECK(gba_apply_patch(NULL, patch, patched) == GBA_ERR_ARG, "null args rejected");
 	CHECK(gba_apply_patch(argv[1], "/no/such/file.ips", patched) == GBA_ERR_IO,
 			"missing patch file rejected");
+
+	// --- UPS / BPS patching (checksummed: wrong-ROM detection) --------------
+	size_t romSize = 0;
+	uint8_t* src = read_file(argv[1], &romSize);
+	CHECK(src != NULL && romSize > 0x210, "read source ROM for UPS/BPS tests");
+	if (src && romSize > 0x210) {
+		uint8_t* tgt = malloc(romSize);
+		memcpy(tgt, src, romSize);
+		tgt[0x208] ^= 0x5A; // flip a padding byte -> known target
+
+		uint8_t* pbuf = malloc(romSize * 2 + 64);
+		char ups[1024], bps[1024], other[1024], pout[1024];
+		snprintf(ups, sizeof(ups), "%s/test.ups", argv[2]);
+		snprintf(bps, sizeof(bps), "%s/test.bps", argv[2]);
+		snprintf(other, sizeof(other), "%s/other.gba", argv[2]);
+		snprintf(pout, sizeof(pout), "%s/checksummed_out.gba", argv[2]);
+
+		// BPS: craft, apply to the correct ROM, verify output bytes.
+		size_t bpsLen = craft_bps(pbuf, src, tgt, romSize);
+		CHECK(write_file(bps, pbuf, bpsLen), "write a test BPS patch");
+		CHECK(gba_apply_patch(argv[1], bps, pout) == GBA_OK, "apply BPS patch");
+		CHECK(file_size(pout) == (long) romSize, "BPS output keeps the size");
+		CHECK(file_byte(pout, 0x208) == tgt[0x208], "BPS changed the target byte");
+		CHECK(file_byte(pout, 0) == src[0], "BPS preserved an unpatched byte");
+
+		// UPS: craft, apply to the correct ROM (matching source CRC) -> ok.
+		size_t upsLen = craft_ups(pbuf, src, tgt, romSize);
+		CHECK(write_file(ups, pbuf, upsLen), "write a test UPS patch");
+		CHECK(gba_apply_patch(argv[1], ups, pout) == GBA_OK, "apply UPS patch (matching ROM)");
+		CHECK(file_byte(pout, 0x208) == tgt[0x208], "UPS changed the target byte");
+
+		// UPS on a same-size but different ROM -> rejected as a mismatch.
+		uint8_t* diff = malloc(romSize);
+		memcpy(diff, src, romSize);
+		diff[0x100] ^= 0xFF; // different source CRC
+		CHECK(write_file(other, diff, romSize), "write a different same-size ROM");
+		CHECK(gba_apply_patch(other, ups, pout) == GBA_ERR_PATCH_MISMATCH,
+				"UPS on the wrong ROM is a mismatch");
+
+		free(tgt);
+		free(pbuf);
+		free(diff);
+	}
+	free(src);
 
 	gba_destroy(emu);
 	printf(failures ? "\n%d check(s) failed\n" : "\nall checks passed\n", failures);

@@ -2,6 +2,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import 'emulator/game_library.dart';
+import 'emulator/gba_core.dart';
 import 'input/controller_mappings.dart';
 import 'ui/controller_mapping_screen.dart';
 import 'ui/emulator_screen.dart';
@@ -87,23 +88,54 @@ class _LibraryScreenState extends State<LibraryScreen> {
     if (mounted) _play(game);
   }
 
-  /// Applies an IPS/UPS romhack / translation patch to [game], adding the
+  /// Applies an IPS/UPS/BPS romhack / translation patch to [game], adding the
   /// patched result to the library as its own entry (own save, states, cheats).
   Future<void> _applyPatch(GameFiles game) async {
     final result = await FilePicker.platform.pickFiles(type: FileType.any);
     final path = result?.files.single.path;
     if (path == null) return;
     final lower = path.toLowerCase();
-    if (!lower.endsWith('.ips') && !lower.endsWith('.ups')) {
-      _snack('Pick an .ips or .ups patch file');
+    if (!lower.endsWith('.ips') && !lower.endsWith('.ups') && !lower.endsWith('.bps')) {
+      _snack('Pick an .ips, .ups or .bps patch file');
       return;
     }
+    // IPS carries no checksum, so we can't tell if it matches this ROM.
+    if (lower.endsWith('.ips') && !await _confirmIpsPatch()) return;
+
     final patched = await _library!.applyPatch(game, path);
+    if (!mounted) return;
     await _refresh();
     if (!mounted) return;
-    _snack(patched == null
-        ? 'Couldn’t apply that patch to ${game.name} — is it the right ROM?'
-        : 'Created “${patched.name}” — tap it to play');
+    _snack(switch (patched.result) {
+      PatchResult.ok => 'Created “${patched.game!.name}” — tap it to play',
+      PatchResult.mismatch =>
+        'This patch is for a different version of the game.',
+      PatchResult.failed =>
+        'Couldn’t apply that patch to ${game.name} — is the file valid?',
+    });
+  }
+
+  /// A heads-up before applying an IPS patch (it has no base-ROM checksum).
+  Future<bool> _confirmIpsPatch() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Apply IPS patch?'),
+        content: const Text(
+          'IPS patches can’t check the base ROM. Make sure it’s the version '
+          'the patch was made for.',
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Apply')),
+        ],
+      ),
+    );
+    return ok ?? false;
   }
 
   void _snack(String message) {
@@ -186,7 +218,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                               dense: true,
                               contentPadding: EdgeInsets.zero,
                               leading: Icon(Icons.auto_fix_high_outlined),
-                              title: Text('Apply patch (IPS/UPS)…'),
+                              title: Text('Apply patch (IPS/UPS/BPS)…'),
                             ),
                           ),
                         ],

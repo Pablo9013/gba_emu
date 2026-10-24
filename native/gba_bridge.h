@@ -43,11 +43,12 @@ enum {
 // Result codes. 0 is success; negatives are errors. (This differs from v0.1,
 // which returned 1 on success — the whole API changed for the threaded design.)
 enum {
-	GBA_OK            =  0,
-	GBA_ERR_ARG       = -1, // null or invalid argument
-	GBA_ERR_BADSTATE  = -2, // called in the wrong lifecycle state (see below)
-	GBA_ERR_IO        = -3, // file open / read / write failed
-	GBA_ERR_QUEUE     = -4, // command queue was full
+	GBA_OK             =  0,
+	GBA_ERR_ARG        = -1, // null or invalid argument
+	GBA_ERR_BADSTATE   = -2, // called in the wrong lifecycle state (see below)
+	GBA_ERR_IO         = -3, // file open / read / write failed
+	GBA_ERR_QUEUE      = -4, // command queue was full
+	GBA_ERR_PATCH_MISMATCH = -5, // patch is for a different ROM (checksum failed)
 };
 
 // Commands queued with gba_request() and run on the emulation thread between
@@ -97,11 +98,16 @@ GBA_API GbaEmu* gba_create(void);
 // Stops the emulation thread first if it is still running.
 GBA_API void gba_destroy(GbaEmu* emu);
 
-// ROM patching (standalone — no emu/thread). Applies an IPS or UPS patch
+// ROM patching (standalone — no emu/thread). Applies an IPS, UPS or BPS patch
 // (auto-detected) at [patch_path] to the ROM at [rom_path] and writes the
 // patched ROM to [out_path]. Non-destructive: the input ROM is untouched, so
-// the result can be imported as its own game. Returns GBA_OK, or GBA_ERR_IO if
-// a file can't be read/written or the patch is not a valid IPS/UPS for this ROM.
+// the result can be imported as its own game.
+//
+// For UPS/BPS (which carry checksums) the base ROM is verified against the
+// patch's source CRC before applying and the result against the target CRC
+// after: a wrong ROM returns GBA_ERR_PATCH_MISMATCH. IPS has no checksums, so
+// it is applied without that guarantee. Returns GBA_OK, GBA_ERR_PATCH_MISMATCH,
+// or GBA_ERR_IO (file error or an invalid/corrupt patch).
 GBA_API int gba_apply_patch(const char* rom_path, const char* patch_path,
 		const char* out_path);
 

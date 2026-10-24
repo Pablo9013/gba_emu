@@ -56,9 +56,11 @@ payload) stops the writes.
 
 ## ROM patch check
 
-The patch section writes a tiny IPS patch, applies it with `gba_apply_patch`,
-and checks the output byte-for-byte: the target byte changed, surrounding bytes
-and the size are preserved, and the source ROM is left untouched.
+The patch section crafts tiny IPS, UPS and BPS patches (with correct CRC32
+footers for UPS/BPS), applies them with `gba_apply_patch`, and checks the output
+byte-for-byte: the target byte changed, surrounding bytes and the size are
+preserved, and the source ROM is left untouched. It also confirms a UPS patch
+applied to a different same-size ROM is rejected as `GBA_ERR_PATCH_MISMATCH`.
 
 Note: under UBSan you may see a "misaligned address" warning from
 `third_party/mgba/.../cart/unlicensed.c` during ROM load — that's in vendored

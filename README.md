@@ -64,14 +64,18 @@ you toggle them off; the list persists per game as JSON. The native bridge gaine
 the desktop smoke test verifies a code changes game memory, keeps re-applying
 over an overwrite, and stops once disabled (clean under ASan/UBSan).
 
-**Milestone 6 (done): ROM patching.** Apply an IPS or UPS patch (romhack or fan
-translation) to a game from the library's per-game menu: the patch is applied to
-a *copy*, which is added to the library as its own entry — so the hack gets its
-own save, states and cheats, and the original ROM is untouched. The native
-bridge gained a standalone `gba_apply_patch` (IPS/UPS auto-detected via mGBA's
-`loadPatch`, output sized correctly per format); `GameLibrary.applyPatch` writes
-the patched copy with a unique name. The desktop smoke test crafts an IPS patch,
-applies it, and checks the output byte-for-byte (clean under ASan/UBSan).
+**Milestone 6 (done): ROM patching.** Apply an IPS, UPS or BPS patch (romhack or
+fan translation) to a game from the library's per-game menu: the patch is applied
+to a *copy*, which is added to the library as its own entry — so the hack gets its
+own save, states and cheats, and the original ROM is untouched. The native bridge
+gained a standalone `gba_apply_patch` (format auto-detected via mGBA's `loadPatch`,
+output sized correctly per format). UPS/BPS carry checksums, so the base ROM is
+verified against the patch's source CRC (and the result against the target CRC):
+a wrong ROM is reported as a distinct mismatch and the UI says "This patch is for
+a different version of the game." IPS has no checksums, so it's applied with a
+one-line heads-up to use the right base ROM. The desktop smoke test crafts IPS,
+UPS and BPS patches, applies them, checks the output byte-for-byte, and confirms a
+wrong same-size ROM is rejected (clean under ASan/UBSan).
 
 v0.5 is feature-complete; polish and a few niceties remain before release.
 

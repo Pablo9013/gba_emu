@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gba_emu/emulator/game_library.dart';
+import 'package:gba_emu/emulator/gba_core.dart';
 import 'package:path/path.dart' as p;
 
 void main() {
@@ -25,16 +26,17 @@ void main() {
   // A fake applier that "patches" by writing a marker file (records its args).
   ({String rom, String patch, String out}) lastCall =
       (rom: '', patch: '', out: '');
-  bool fakeApply(String rom, String patch, String out) {
+  PatchResult fakeApply(String rom, String patch, String out) {
     lastCall = (rom: rom, patch: patch, out: out);
     File(out).writeAsBytesSync([0xBB]);
-    return true;
+    return PatchResult.ok;
   }
 
   test('creates a new game named after the patch, with its own files', () async {
     final patch = p.join(tmp.path, 'Cool Hack v1.ips');
-    final game = await lib.applyPatch(base, patch, apply: fakeApply);
+    final (:game, :result) = await lib.applyPatch(base, patch, apply: fakeApply);
 
+    expect(result, PatchResult.ok);
     expect(game, isNotNull);
     expect(game!.name, 'Cool Hack v1');
     expect(p.basename(game.rom.path), 'Cool Hack v1.gba');
@@ -49,8 +51,9 @@ void main() {
   });
 
   test('explicit name overrides the patch basename', () async {
-    final game = await lib.applyPatch(base, '/x/whatever.ups',
+    final (:game, :result) = await lib.applyPatch(base, '/x/whatever.ups',
         name: 'My Hack', apply: fakeApply);
+    expect(result, PatchResult.ok);
     expect(game!.name, 'My Hack');
   });
 
@@ -58,19 +61,27 @@ void main() {
     final patch = p.join(tmp.path, 'Hack.ips');
     final first = await lib.applyPatch(base, patch, apply: fakeApply);
     final second = await lib.applyPatch(base, patch, apply: fakeApply);
-    expect(first!.name, 'Hack');
-    expect(second!.name, 'Hack (2)');
-    expect(second.rom.existsSync(), isTrue);
+    expect(first.game!.name, 'Hack');
+    expect(second.game!.name, 'Hack (2)');
+    expect(second.game!.rom.existsSync(), isTrue);
   });
 
-  test('returns null and leaves no file when the patch fails', () async {
-    final game = await lib.applyPatch(base, '/x/bad.ips',
+  test('propagates a mismatch and leaves no file', () async {
+    final (:game, :result) = await lib.applyPatch(base, '/x/wrong.ups',
         apply: (rom, patch, out) {
       File(out).writeAsBytesSync([0]); // simulate a partial write before failure
-      return false;
+      return PatchResult.mismatch;
     });
     expect(game, isNull);
-    // The partial output was cleaned up.
+    expect(result, PatchResult.mismatch);
+    expect(File(p.join(tmp.path, 'roms', 'wrong.gba')).existsSync(), isFalse);
+  });
+
+  test('returns failed and leaves no file when the patch is invalid', () async {
+    final (:game, :result) =
+        await lib.applyPatch(base, '/x/bad.ips', apply: (r, pa, o) => PatchResult.failed);
+    expect(game, isNull);
+    expect(result, PatchResult.failed);
     expect(File(p.join(tmp.path, 'roms', 'bad.gba')).existsSync(), isFalse);
   });
 

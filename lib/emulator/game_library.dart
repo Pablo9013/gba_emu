@@ -11,10 +11,9 @@ import 'package:path_provider/path_provider.dart';
 import 'gba_core.dart';
 import 'save_states.dart';
 
-/// Applies an IPS/UPS patch at [patch] to the ROM at [rom], writing [out].
-/// True on success. Injectable so [GameLibrary.applyPatch] is testable without
-/// the native bridge.
-typedef PatchApplier = bool Function(String rom, String patch, String out);
+/// Applies an IPS/UPS/BPS patch at [patch] to the ROM at [rom], writing [out].
+/// Injectable so [GameLibrary.applyPatch] is testable without the native bridge.
+typedef PatchApplier = PatchResult Function(String rom, String patch, String out);
 
 class GameFiles {
   GameFiles({required this.rom, required this.save, required this.stateDir});
@@ -101,12 +100,12 @@ class GameLibrary {
     return roms.map(filesFor).toList();
   }
 
-  /// Applies [patchPath] (an IPS/UPS romhack / translation patch) to [base]'s
+  /// Applies [patchPath] (an IPS/UPS/BPS romhack / translation patch) to [base]'s
   /// ROM and stores the result as a new game in the library, so the patched
   /// game gets its own save, states and cheats. The new game is named [name]
   /// (default: the patch file's basename), uniquified like [import]. Returns the
-  /// new game's files, or null if the patch couldn't be applied to this ROM.
-  Future<GameFiles?> applyPatch(
+  /// new game's files ([PatchResult.ok]) or null with the reason it failed.
+  Future<({GameFiles? game, PatchResult result})> applyPatch(
     GameFiles base,
     String patchPath, {
     String? name,
@@ -120,12 +119,12 @@ class GameLibrary {
       if (await dest.exists()) {
         continue; // name taken by another game — try the next "(n)" suffix
       }
-      final ok = apply(base.rom.path, patchPath, dest.path);
-      if (!ok) {
+      final result = apply(base.rom.path, patchPath, dest.path);
+      if (result != PatchResult.ok) {
         if (await dest.exists()) await dest.delete(); // drop any partial output
-        return null;
+        return (game: null, result: result);
       }
-      return filesFor(dest);
+      return (game: filesFor(dest), result: result);
     }
   }
 

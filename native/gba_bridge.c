@@ -34,6 +34,7 @@
 #include <mgba/internal/gba/cheats.h> // GBA_CHEAT_AUTODETECT
 #include <mgba-util/audio-buffer.h>
 #include <mgba-util/audio-resampler.h>
+#include <mgba-util/crc32.h>
 #include <mgba-util/patch.h>
 #include <mgba-util/vfs.h>
 
@@ -705,9 +706,15 @@ int gba_apply_patch(const char* rom_path, const char* patch_path, const char* ou
 		return GBA_ERR_IO;
 	}
 
-	// Detect the format from the magic so we can size the output correctly.
+	// Detect the format from the magic. IPS has no checksums; UPS/BPS carry a
+	// 12-byte footer of (source, target, patch) CRC32s, letting us reject a
+	// wrong base ROM. (mGBA verifies BPS's source CRC itself but not UPS's, so
+	// we check it here for both and keep the error distinct for the UI.)
 	char magic[5] = { 0 };
-	bool isIps = patchVf->read(patchVf, magic, 5) == 5 && memcmp(magic, "PATCH", 5) == 0;
+	ssize_t magicRead = patchVf->read(patchVf, magic, 5);
+	bool isIps = magicRead == 5 && memcmp(magic, "PATCH", 5) == 0;
+	bool checksummed = magicRead >= 4 &&
+			(memcmp(magic, "UPS1", 4) == 0 || memcmp(magic, "BPS1", 4) == 0);
 
 	int result = GBA_ERR_IO;
 	void* in = NULL;
@@ -717,22 +724,34 @@ int gba_apply_patch(const char* rom_path, const char* patch_path, const char* ou
 	// stay open until after we've applied it.
 	if (loadPatch(patchVf, &patch)) {
 		ssize_t inSize = romVf->size(romVf);
-		// UPS encodes its true output size; IPS does not (we compute it).
+		// UPS/BPS encode their true output size; IPS does not (we compute it).
 		size_t outSize = inSize <= 0 ? 0
 				: isIps ? ipsOutputSize(patchVf, (size_t) inSize)
 						: patch.outputSize(&patch, (size_t) inSize);
-		if (outSize > 0) {
+		// Read the source/target checksums from the footer (UPS/BPS).
+		uint32_t wantInCrc = 0, wantOutCrc = 0;
+		bool footerOk = !checksummed ||
+				(patchVf->seek(patchVf, -12, SEEK_END) >= 0 &&
+				 patchVf->read(patchVf, &wantInCrc, 4) == 4 &&
+				 patchVf->read(patchVf, &wantOutCrc, 4) == 4);
+		if (outSize > 0 && footerOk) {
 			in = malloc((size_t) inSize);
 			out = calloc(1, outSize); // zero any grown region the patch leaves as a gap
-			if (in && out &&
-					romVf->read(romVf, in, (size_t) inSize) == inSize &&
-					patch.applyPatch(&patch, in, (size_t) inSize, out, outSize)) {
-				struct VFile* outVf = VFileOpen(out_path, O_CREAT | O_TRUNC | O_RDWR);
-				if (outVf) {
-					if (outVf->write(outVf, out, outSize) == (ssize_t) outSize) {
-						result = GBA_OK;
+			if (in && out && romVf->read(romVf, in, (size_t) inSize) == inSize) {
+				if (checksummed && doCrc32(in, (size_t) inSize) != wantInCrc) {
+					result = GBA_ERR_PATCH_MISMATCH; // wrong base ROM
+				} else if (!patch.applyPatch(&patch, in, (size_t) inSize, out, outSize)) {
+					result = GBA_ERR_IO; // invalid / corrupt patch
+				} else if (checksummed && doCrc32(out, outSize) != wantOutCrc) {
+					result = GBA_ERR_PATCH_MISMATCH; // result isn't the expected ROM
+				} else {
+					struct VFile* outVf = VFileOpen(out_path, O_CREAT | O_TRUNC | O_RDWR);
+					if (outVf) {
+						if (outVf->write(outVf, out, outSize) == (ssize_t) outSize) {
+							result = GBA_OK;
+						}
+						outVf->close(outVf);
 					}
-					outVf->close(outVf);
 				}
 			}
 		}
