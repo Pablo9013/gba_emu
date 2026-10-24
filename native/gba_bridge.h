@@ -51,19 +51,32 @@ enum {
 };
 
 // Commands queued with gba_request() and run on the emulation thread between
-// frames. Results come back through gba_poll_event(). New values (cheats,
-// patches) will be added in later milestones without breaking existing ones.
+// frames. Results come back through gba_poll_event(). New values are added here
+// over time without breaking existing ones.
 enum {
 	GBA_CMD_SAVE_STATE = 1, // path = state file to write
 	GBA_CMD_LOAD_STATE = 2, // path = state file to read
 	GBA_CMD_RESET      = 3, // path ignored
+	// Cheats. path = the whole active cheat payload: one "set" per cheat,
+	// sets separated by a blank line, code lines within a set separated by a
+	// newline. Formats are auto-detected per line (GameShark/PAR/Codebreaker,
+	// and VBA "AAAAAAAA:VV" direct writes). An empty path clears all cheats.
+	// Replaces the previous set each time, so Dart just sends the enabled list.
+	GBA_CMD_SET_CHEATS = 4,
+	// Memory peek/poke (debug/testing). PEEK: path = "ADDR WIDTH" (hex addr,
+	// width 1|2|4); the read value comes back in GbaEvent.value. POKE: path =
+	// "ADDR WIDTH VALUE" (all hex). Run on the emulation thread, so they never
+	// race the core.
+	GBA_CMD_PEEK       = 5,
+	GBA_CMD_POKE       = 6,
 };
 
 // Result of a completed command, returned by gba_poll_event().
 typedef struct GbaEvent {
-	uint32_t id;  // the id the caller passed to gba_request()
-	int32_t cmd;  // which GBA_CMD_* this is answering
-	int32_t ok;   // 1 = success, 0 = failure
+	uint32_t id;    // the id the caller passed to gba_request()
+	int32_t cmd;    // which GBA_CMD_* this is answering
+	int32_t ok;     // 1 = success, 0 = failure
+	uint32_t value; // GBA_CMD_PEEK result; 0 for other commands
 } GbaEvent;
 
 typedef struct GbaEmu GbaEmu;

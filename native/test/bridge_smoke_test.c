@@ -49,19 +49,54 @@ static int center_is_green(GbaEmu* emu) {
 	return p[1] > 200 && p[0] < 40 && p[2] < 40;
 }
 
-// Waits up to timeout_ms for a completed command with the given id.
-static int wait_event(GbaEmu* emu, uint32_t id, int* ok_out) {
+// Waits up to timeout_ms for a completed command with the given id. value_out
+// may be NULL (used only by PEEK).
+static int wait_event(GbaEmu* emu, uint32_t id, int* ok_out, uint32_t* value_out) {
 	for (int i = 0; i < 200; ++i) {
 		GbaEvent ev;
 		while (gba_poll_event(emu, &ev)) {
 			if (ev.id == id) {
 				*ok_out = ev.ok;
+				if (value_out) {
+					*value_out = ev.value;
+				}
 				return 1;
 			}
 		}
 		sleep_ms(5);
 	}
 	return 0;
+}
+
+// Cheat/memory helpers over the command queue. Each uses a unique id and waits
+// for its ack so the sequence is deterministic. Return 1 on success.
+static uint32_t g_reqId = 100;
+
+static int set_cheats(GbaEmu* emu, const char* payload) {
+	uint32_t id = ++g_reqId;
+	int ok = 0;
+	return gba_request(emu, GBA_CMD_SET_CHEATS, payload, id) == GBA_OK &&
+		wait_event(emu, id, &ok, NULL) && ok;
+}
+
+static int poke(GbaEmu* emu, const char* arg) {
+	uint32_t id = ++g_reqId;
+	int ok = 0;
+	return gba_request(emu, GBA_CMD_POKE, arg, id) == GBA_OK &&
+		wait_event(emu, id, &ok, NULL) && ok;
+}
+
+// Reads memory after letting a few frames run, so any per-frame cheat has
+// re-applied. Returns the value, or 0xFFFFFFFF on failure.
+static uint32_t peek_after_frames(GbaEmu* emu, const char* arg) {
+	sleep_ms(50); // ~3 frames: cheats apply at frame end
+	uint32_t id = ++g_reqId, value = 0xFFFFFFFFu;
+	int ok = 0;
+	if (gba_request(emu, GBA_CMD_PEEK, arg, id) != GBA_OK ||
+			!wait_event(emu, id, &ok, &value) || !ok) {
+		return 0xFFFFFFFFu;
+	}
+	return value;
 }
 
 // Waits until the frame counter advances past `from`, or times out.
@@ -123,7 +158,7 @@ int main(int argc, char** argv) {
 	// Save state mid-green via the command queue.
 	int ok = 0;
 	CHECK(gba_request(emu, GBA_CMD_SAVE_STATE, state, 1) == GBA_OK, "queue save state");
-	CHECK(wait_event(emu, 1, &ok) && ok, "save state completes ok");
+	CHECK(wait_event(emu, 1, &ok, NULL) && ok, "save state completes ok");
 
 	// Release A -> back to red.
 	gba_set_keys(emu, 0);
@@ -133,11 +168,31 @@ int main(int argc, char** argv) {
 	// Load the (green) state back. We held A at save time, so after loading and
 	// a few frames with A still released, the saved input state is restored.
 	CHECK(gba_request(emu, GBA_CMD_LOAD_STATE, state, 2) == GBA_OK, "queue load state");
-	CHECK(wait_event(emu, 2, &ok) && ok, "load state completes ok");
+	CHECK(wait_event(emu, 2, &ok, NULL) && ok, "load state completes ok");
 
 	// Reset command.
 	CHECK(gba_request(emu, GBA_CMD_RESET, NULL, 3) == GBA_OK, "queue reset");
-	CHECK(wait_event(emu, 3, &ok) && ok, "reset completes ok");
+	CHECK(wait_event(emu, 3, &ok, NULL) && ok, "reset completes ok");
+
+	// --- cheats -------------------------------------------------------------
+	// Use a VBA direct-write code on a byte of EWRAM the ROM never touches
+	// (0x02000000). It's hook-less, so it re-applies every frame while enabled.
+	const char* addr = "02000000 1"; // "ADDR WIDTH" for PEEK
+	// Establish a known baseline (don't assume reset zeroes EWRAM).
+	CHECK(poke(emu, "02000000 1 00"), "poke cheat target to 0 (baseline)");
+	CHECK(peek_after_frames(emu, addr) == 0x00, "baseline reads back 0");
+
+	CHECK(set_cheats(emu, "02000000:42"), "enable cheat (VBA 02000000:42)");
+	CHECK(peek_after_frames(emu, addr) == 0x42, "cheat writes 0x42 to memory");
+
+	// It isn't a one-shot: overwrite the byte, and the cheat restores it.
+	CHECK(poke(emu, "02000000 1 00"), "poke the cheated byte back to 0");
+	CHECK(peek_after_frames(emu, addr) == 0x42, "cheat re-applies every frame");
+
+	// Disable all cheats: the write stops, so a poke now sticks.
+	CHECK(set_cheats(emu, ""), "disable cheats (empty payload)");
+	CHECK(poke(emu, "02000000 1 00"), "poke the byte back to 0 again");
+	CHECK(peek_after_frames(emu, addr) == 0x00, "disabled cheat stops writing");
 
 	// Fast-forward (clock-timed, audio muted) runs more frames per wall second.
 	gba_set_speed(emu, 1.0f);

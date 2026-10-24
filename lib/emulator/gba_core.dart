@@ -30,14 +30,20 @@ abstract final class GbaCmd {
   static const saveState = 1;
   static const loadState = 2;
   static const reset = 3;
+  static const setCheats = 4;
+  static const peek = 5;
+  static const poke = 6;
 }
 
 /// Result of a completed command (see [GbaCore.pollEvent]).
 class GbaEvent {
-  const GbaEvent(this.id, this.cmd, this.ok);
+  const GbaEvent(this.id, this.cmd, this.ok, this.value);
   final int id;
   final int cmd;
   final bool ok;
+
+  /// The read value for a [GbaCmd.peek]; 0 for other commands.
+  final int value;
 }
 
 final class _GbaEmu extends Opaque {}
@@ -49,6 +55,8 @@ final class _NativeEvent extends Struct {
   external int cmd;
   @Int32()
   external int ok;
+  @Uint32()
+  external int value;
 }
 
 typedef _CreateC = Pointer<_GbaEmu> Function();
@@ -181,8 +189,14 @@ class GbaCore {
       return null;
     }
     final e = _event.ref;
-    return GbaEvent(e.id, e.cmd, e.ok == 1);
+    return GbaEvent(e.id, e.cmd, e.ok == 1, e.value);
   }
+
+  /// Replaces the active cheats with [payload] (see GBA_CMD_SET_CHEATS: one set
+  /// per cheat, sets separated by a blank line). An empty payload clears them.
+  /// Fire-and-forget; the ack arrives via [pollEvent] with [id].
+  bool setCheats(String payload, {required int id}) =>
+      request(GbaCmd.setCheats, path: payload, id: id);
 
   /// The newest frame if it changed since [sinceSeq], else null. The returned
   /// pixels are a fresh copy (RGBA8888), safe to hand to async decoders.

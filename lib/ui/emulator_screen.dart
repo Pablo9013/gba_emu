@@ -12,12 +12,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
+import '../emulator/cheats.dart';
 import '../emulator/game_library.dart';
 import '../emulator/gba_core.dart';
 import '../emulator/save_states.dart';
 import '../input/controller_mappings.dart';
 import '../input/gamepad_channel.dart';
 import '../input/input_router.dart';
+import 'cheats_screen.dart';
 import 'gamepad.dart';
 import 'gamepad_editor.dart';
 import 'gamepad_layout.dart';
@@ -80,6 +82,12 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   LayoutSettings? _layout;
   bool _editing = false;
 
+  // Per-game cheats; the active codes are pushed to the core once loaded and
+  // again whenever the list changes.
+  late final CheatRepository _cheatRepo =
+      CheatRepository(FileCheatStore(widget.game.name));
+  CheatList? _cheats;
+
   // Pending state commands, by request id: (success message, failure message).
   int _nextRequestId = 1;
   final Map<int, (String, String)> _pending = {};
@@ -96,6 +104,11 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       if (!mounted) return;
       setState(() => _layout = l);
       _applySystemUi();
+    });
+    _cheatRepo.load().then((c) {
+      if (!mounted) return;
+      _cheats = c;
+      _applyCheats(); // push the saved enabled codes to the running core
     });
     _applySystemUi();
   }
@@ -326,6 +339,33 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     if (mounted) _core.resume();
   }
 
+  // --- cheats ---------------------------------------------------------------
+
+  /// Pushes the currently enabled codes to the core (replacing any previous).
+  void _applyCheats() {
+    if (_error != null) return;
+    final cheats = _cheats;
+    if (cheats == null) return;
+    _core.setCheats(cheats.toPayload(), id: _nextRequestId++);
+  }
+
+  Future<void> _openCheats() async {
+    final cheats = _cheats;
+    if (cheats == null) return; // still loading
+    _core.pause();
+    await showCheats(
+      context,
+      list: cheats,
+      title: 'Cheats — ${_core.title.isEmpty ? widget.game.name : _core.title}',
+      onChanged: (updated) {
+        _cheats = updated;
+        _cheatRepo.save(updated); // persist per-game
+        _applyCheats(); // live-update the running core
+      },
+    );
+    if (mounted) _core.resume();
+  }
+
   Future<void> _openMenu() async {
     _menuOpen = true;
     _core.pause();
@@ -340,6 +380,15 @@ class _EmulatorScreenState extends State<EmulatorScreen>
               onTap: () {
                 Navigator.pop(context);
                 _openStates();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.videogame_asset_outlined),
+              title: const Text('Cheats'),
+              enabled: _cheats != null,
+              onTap: () {
+                Navigator.pop(context);
+                _openCheats();
               },
             ),
             ListTile(

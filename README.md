@@ -54,7 +54,17 @@ outlined »/≡ are small and secondary. The D-pad and A/B mirror each other on 
 line. `test/layout_preview_test.dart` renders the default for each device to
 `build/previews/*.png` (samples in `docs/layout_previews/`).
 
-Milestones 5–6 (cheats, ROM patching) are next.
+**Milestone 5 (done): cheats.** Per-game cheat lists — each cheat is a name,
+its code lines and an enabled toggle — managed from the in-game pause menu
+(add / edit / delete / enable). Codes are auto-detected per line
+(GameShark / Pro Action Replay / Codebreaker, and VBA `AAAAAAAA:VV` direct
+writes) by mGBA, applied live each frame while enabled and stopped the moment
+you toggle them off; the list persists per game as JSON. The native bridge gained
+`GBA_CMD_SET_CHEATS` plus `PEEK`/`POKE` (all run on the emulation thread), and
+the desktop smoke test verifies a code changes game memory, keeps re-applying
+over an overwrite, and stops once disabled (clean under ASan/UBSan).
+
+Milestone 6 (ROM patching) is next.
 
 ```
 lib/input/
@@ -70,7 +80,9 @@ lib/
   main.dart                  game library + "Import ROM"
   emulator/gba_core.dart     dart:ffi bindings to the threaded native bridge
   emulator/game_library.dart where ROMs, .sav files and states are stored
+  emulator/cheats.dart       per-game cheat model + JSON persistence + payload
   ui/emulator_screen.dart    display-only Ticker (grabs newest frame), menu
+  ui/cheats_screen.dart      per-game cheats manager (add/edit/delete/toggle)
   ui/gamepad.dart            multi-touch on-screen gamepad
 native/
   gba_bridge.h / .c          threaded C API over mGBA (same code for Android/iOS)

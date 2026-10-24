@@ -27,9 +27,11 @@
 #endif
 
 #include <mgba/core/core.h>
+#include <mgba/core/cheats.h>
 #include <mgba/core/log.h>
 #include <mgba/core/serialize.h>
 #include <mgba/gba/core.h>
+#include <mgba/internal/gba/cheats.h> // GBA_CHEAT_AUTODETECT
 #include <mgba-util/audio-buffer.h>
 #include <mgba-util/audio-resampler.h>
 #include <mgba-util/vfs.h>
@@ -144,13 +146,14 @@ static void sleepUntil(int64_t deadlineNanos) {
 
 // --- event queue (emulation thread -> Dart) --------------------------------
 
-static void pushEvent(GbaEmu* emu, uint32_t id, int cmd, int ok) {
+static void pushEvent(GbaEmu* emu, uint32_t id, int cmd, int ok, uint32_t value) {
 	pthread_mutex_lock(&emu->queueMtx);
 	if (emu->evtCount < EVT_CAPACITY) {
 		int tail = (emu->evtHead + emu->evtCount) % EVT_CAPACITY;
 		emu->evtQ[tail].id = id;
 		emu->evtQ[tail].cmd = cmd;
 		emu->evtQ[tail].ok = ok;
+		emu->evtQ[tail].value = value;
 		emu->evtCount++;
 	}
 	pthread_mutex_unlock(&emu->queueMtx);
@@ -170,8 +173,88 @@ static bool popCommand(GbaEmu* emu, Command* out) {
 	return got;
 }
 
+// --- cheats & memory (run on the emulation thread only) --------------------
+
+// Applies the cheat payload: clears the current sets, then adds one set per
+// cheat. Sets are separated by a blank line, lines within a set by '\n'. The
+// buffer is modified in place. An empty/NULL payload just clears.
+static void applyCheats(GbaEmu* emu, char* payload) {
+	struct mCheatDevice* device = emu->core->cheatDevice(emu->core);
+	if (!device) {
+		return;
+	}
+	// Disable + refresh each existing set first so any ROM patches are reverted
+	// before we drop the sets, then clear.
+	for (size_t i = 0; i < mCheatSetsSize(&device->cheats); ++i) {
+		struct mCheatSet* old = *mCheatSetsGetPointer(&device->cheats, i);
+		old->enabled = false;
+		mCheatRefresh(device, old);
+	}
+	mCheatDeviceClear(device);
+	if (!payload || !*payload) {
+		return;
+	}
+	struct mCheatSet* set = NULL;
+	for (char* line = payload; line;) {
+		char* nl = strchr(line, '\n');
+		if (nl) {
+			*nl = '\0';
+		}
+		if (*line == '\0') {
+			// Blank line: end the current set so the next line starts a new one.
+			if (set) {
+				mCheatAddSet(device, set);
+				set = NULL;
+			}
+		} else {
+			if (!set) {
+				set = device->createSet(device, NULL);
+				set->enabled = true;
+			}
+			set->addLine(set, line, GBA_CHEAT_AUTODETECT);
+		}
+		line = nl ? nl + 1 : NULL;
+	}
+	if (set) {
+		mCheatAddSet(device, set);
+	}
+	// Re-apply every set now so a freshly enabled cheat takes effect at once.
+	for (size_t i = 0; i < mCheatSetsSize(&device->cheats); ++i) {
+		mCheatRefresh(device, *mCheatSetsGetPointer(&device->cheats, i));
+	}
+}
+
+// Reads "ADDR WIDTH" (hex). Returns 1 and sets *value on success.
+static int peekMemory(GbaEmu* emu, const char* arg, uint32_t* value) {
+	uint32_t addr = 0, width = 0;
+	if (!arg || sscanf(arg, "%x %u", &addr, &width) != 2) {
+		return 0;
+	}
+	switch (width) {
+	case 1: *value = emu->core->rawRead8(emu->core, addr, -1); return 1;
+	case 2: *value = emu->core->rawRead16(emu->core, addr, -1); return 1;
+	case 4: *value = emu->core->rawRead32(emu->core, addr, -1); return 1;
+	default: return 0;
+	}
+}
+
+// Reads "ADDR WIDTH VALUE" (hex). Returns 1 on success.
+static int pokeMemory(GbaEmu* emu, const char* arg) {
+	uint32_t addr = 0, width = 0, value = 0;
+	if (!arg || sscanf(arg, "%x %u %x", &addr, &width, &value) != 3) {
+		return 0;
+	}
+	switch (width) {
+	case 1: emu->core->rawWrite8(emu->core, addr, -1, (uint8_t) value); return 1;
+	case 2: emu->core->rawWrite16(emu->core, addr, -1, (uint16_t) value); return 1;
+	case 4: emu->core->rawWrite32(emu->core, addr, -1, value); return 1;
+	default: return 0;
+	}
+}
+
 static void runCommand(GbaEmu* emu, const Command* c) {
 	int ok = 0;
+	uint32_t value = 0;
 	switch (c->cmd) {
 	case GBA_CMD_SAVE_STATE: {
 		struct VFile* vf = c->path ? VFileOpen(c->path, O_CREAT | O_TRUNC | O_RDWR) : NULL;
@@ -194,11 +277,21 @@ static void runCommand(GbaEmu* emu, const Command* c) {
 		emu->core->reset(emu->core);
 		ok = 1;
 		break;
+	case GBA_CMD_SET_CHEATS:
+		applyCheats(emu, c->path); // c->path is this command's private copy
+		ok = 1;
+		break;
+	case GBA_CMD_PEEK:
+		ok = peekMemory(emu, c->path, &value);
+		break;
+	case GBA_CMD_POKE:
+		ok = pokeMemory(emu, c->path);
+		break;
 	default:
 		ok = 0;
 		break;
 	}
-	pushEvent(emu, c->id, c->cmd, ok);
+	pushEvent(emu, c->id, c->cmd, ok, value);
 }
 
 static void drainCommands(GbaEmu* emu) {
