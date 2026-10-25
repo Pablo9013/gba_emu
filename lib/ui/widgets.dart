@@ -5,18 +5,45 @@ import 'package:flutter/services.dart';
 
 import 'theme.dart';
 
-/// A solid status bar in the theme background colour, with icons that contrast
-/// it. Wrap a screen in `AnnotatedRegion(value: statusBarStyle(context.c), …)`
-/// so scrolling content never shows through the (otherwise transparent) bar.
+/// Status-bar icon colours for the current theme. (On Android 15+/edge-to-edge
+/// the bar colour itself is forced transparent, so we draw our own scrim — see
+/// [ScrimmedScaffold] — and only use this for icon brightness.)
 SystemUiOverlayStyle statusBarStyle(AppColors c) => SystemUiOverlayStyle(
-      statusBarColor: c.background,
+      statusBarColor: c.background, // honoured pre-Android-15; ignored after
       systemNavigationBarColor: c.background,
-      // Android icon colour.
       statusBarIconBrightness: c.dark ? Brightness.light : Brightness.dark,
       systemNavigationBarIconBrightness: c.dark ? Brightness.light : Brightness.dark,
-      // iOS: brightness of the content *behind* the bar.
-      statusBarBrightness: c.dark ? Brightness.dark : Brightness.light,
+      statusBarBrightness: c.dark ? Brightness.dark : Brightness.light, // iOS
     );
+
+/// A [Scaffold] that draws its own solid status-bar scrim in the theme
+/// background colour, so scrolling content never shows through the status bar —
+/// works even on Android 15+ where `statusBarColor` is ignored. The scrim is a
+/// non-scrolling band of height `MediaQuery.viewPadding.top`; the body is inset
+/// for the remaining (bottom / side) system areas via SafeArea.
+class ScrimmedScaffold extends StatelessWidget {
+  const ScrimmedScaffold({super.key, required this.child, this.floatingActionButton});
+
+  final Widget child; // the scrollable body
+  final Widget? floatingActionButton;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: statusBarStyle(c),
+      child: Scaffold(
+        floatingActionButton: floatingActionButton,
+        body: Column(
+          children: [
+            Container(height: MediaQuery.viewPaddingOf(context).top, color: c.background),
+            Expanded(child: SafeArea(top: false, child: child)),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 /// Fredoka (headings / buttons / labels).
 TextStyle fredoka(double size, FontWeight weight, Color color) => TextStyle(

@@ -4,7 +4,7 @@ import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle, SystemUiOverlayStyle;
+import 'package:flutter/services.dart' show rootBundle;
 
 import 'emulator/game_library.dart';
 import 'emulator/gba_core.dart';
@@ -125,6 +125,22 @@ class _LibraryScreenState extends State<LibraryScreen> {
   void dispose() {
     _search.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _logInsets('start'); // (a) fresh app start + any later MediaQuery change
+  }
+
+  // Diagnostic: the system insets the library sees. viewPadding is the raw
+  // status-bar/nav height; padding is what SafeArea actually consumes (0 if a
+  // parent removed it or the bars are hidden). Check `adb logcat | grep INSET`.
+  void _logInsets(String when) {
+    if (!mounted) return;
+    final mq = MediaQuery.of(context);
+    debugPrint('INSET[$when] viewPadding.top=${mq.viewPadding.top} '
+        'padding.top=${mq.padding.top} os=${Platform.operatingSystemVersion}');
   }
 
   Future<void> _refresh() async {
@@ -363,6 +379,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     ));
     await widget.onReturnFromGame(); // pick up in-game setting changes
     await _refresh();
+    _logInsets('after-game'); // (b) after returning from the emulator
   }
 
   // The most recently played/saved time for a game (newest state, else ROM).
@@ -399,12 +416,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final c = context.c;
     final games = searchGames(_games, _query);
     final jump = _query.isEmpty ? jumpBackInGame(_games) : null;
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: statusBarStyle(c),
-      child: Scaffold(
+    return ScrimmedScaffold(
       floatingActionButton: _addGameFab(c),
-      body: SafeArea(
-        child: ListView(
+      child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 10, 20, 110),
           children: [
             _header(c),
@@ -430,8 +444,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 ),
           ],
         ),
-      ),
-    ),
     );
   }
 

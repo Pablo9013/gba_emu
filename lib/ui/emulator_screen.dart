@@ -76,6 +76,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   int _controllerKeys = 0;
   bool _controllerActive = false; // hides the on-screen pad while true
   bool _menuOpen = false;
+  bool _leaving = false; // leaving the game: don't re-assert immersive bars
 
   // On-screen gamepad layout (portrait + landscape), opacity, haptics.
   final LayoutRepository _layoutRepo = LayoutRepository(FileLayoutStore());
@@ -126,6 +127,10 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   @override
   void didChangeMetrics() {
     // Android can restore the bars on rotation/fold — re-assert immersive.
+    // But NOT while leaving: we deliberately restored edge-to-edge in _leave,
+    // and re-hiding here (during the auto-save await, before the pop) is what
+    // left the library with a 0 top inset and content under the status bar.
+    if (_leaving) return;
     _applySystemUi();
   }
 
@@ -290,6 +295,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   }
 
   Future<void> _leave() async {
+    _leaving = true; // stop didChangeMetrics from re-hiding the bars
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge); // restore bars
     if (_error == null) await _autoSave(awaitThumbnail: true);
     if (mounted) Navigator.of(context).pop();
