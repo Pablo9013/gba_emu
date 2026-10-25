@@ -127,22 +127,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
     super.dispose();
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _logInsets('start'); // (a) fresh app start + any later MediaQuery change
-  }
-
-  // Diagnostic: the system insets the library sees. viewPadding is the raw
-  // status-bar/nav height; padding is what SafeArea actually consumes (0 if a
-  // parent removed it or the bars are hidden). Check `adb logcat | grep INSET`.
-  void _logInsets(String when) {
-    if (!mounted) return;
-    final mq = MediaQuery.of(context);
-    debugPrint('INSET[$when] viewPadding.top=${mq.viewPadding.top} '
-        'padding.top=${mq.padding.top} os=${Platform.operatingSystemVersion}');
-  }
-
   Future<void> _refresh() async {
     final library = _library ??= await GameLibrary.open();
     final games = await library.list();
@@ -379,7 +363,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
     ));
     await widget.onReturnFromGame(); // pick up in-game setting changes
     await _refresh();
-    _logInsets('after-game'); // (b) after returning from the emulator
   }
 
   // The most recently played/saved time for a game (newest state, else ROM).
