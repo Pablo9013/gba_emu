@@ -1,4 +1,4 @@
-# GBA Emu — v0.5 (in progress)
+# GBA Emu — v0.6 (in progress)
 
 Flutter app on top of the mGBA core. **v0.1** (shipped): import a ROM, play,
 battery saves, touch controls, save-state slots, fast-forward, reset.
@@ -76,6 +76,26 @@ a different version of the game." IPS has no checksums, so it's applied with a
 one-line heads-up to use the right base ROM. The desktop smoke test crafts IPS,
 UPS and BPS patches, applies them, checks the output byte-for-byte, and confirms a
 wrong same-size ROM is rejected (clean under ASan/UBSan).
+
+**v0.6 (done): "Playful" redesign — themes, search, new look.** The whole app is
+re-skinned from a single theme built from two settings: **mode** (dark / light,
+default dark) and **accent** (orange / green / red / purple), both persisted and
+applied live. Colours flow through an `AppColors` theme extension (accent `tint`
+and `deep` shades) so widgets never hard-code hex; accent text uses the `deep`
+shade on light backgrounds to keep WCAG AA contrast (all 8 combinations are
+contrast-tested). Fonts are **Fredoka** (headings/labels) and **Nunito** (body),
+bundled for offline use with their OFL licences on the About page. The **library**
+gets a header, a live **search** (case- and accent-insensitive), a "Jump back in"
+card for the last-played game with an auto state, thumbnailed game rows with a
+"Patched" chip, and an accent "Add a game" FAB. A new **Settings** screen groups
+Appearance (theme + accent with a live preview), Gameplay (bars, haptics,
+fast-forward, controllers) and System (BIOS, About). The **in-game controls** are
+redrawn — rounded game view with an accent border, a dark D-pad with grey
+direction triangles, an accent A / tint B, dark L/R and Start/Select pills, and
+outlined system circles — without touching the layout engine (sizes, auto/custom,
+hit areas unchanged). New **app icon**: a fixed-orange adaptive icon (black
+console-face foreground, monochrome layer for Android 13+, legacy PNG mipmaps).
+Rendered screens live in `docs/goldens_v0.6/`.
 
 **v0.5 release polish (done).** Library management: **rename** a game (moves its
 ROM and all attached saves/states/cheats together) and **delete** it (with

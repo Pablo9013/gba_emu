@@ -1,7 +1,7 @@
 name: gba_emu
 description: Game Boy Advance emulator built on the mGBA core. White Bull Studio.
 publish_to: "none"
-version: 0.5.0+1
+version: 0.6.0+1
 
 environment:
   sdk: ^3.6.0 # Flutter 3.27+ (uses Color.withValues)
@@ -18,9 +18,23 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^4.0.0
+  path_provider_platform_interface: ^2.1.0 # golden tests mock the docs dir
 
 flutter:
   uses-material-design: true
   assets:
     # mGBA's licence text, surfaced on the About / licences page (MPL-2.0).
     - native/third_party/mgba/LICENSE
+    # Bundled font licences (SIL OFL), also shown on the licences page.
+    - assets/fonts/Fredoka-OFL.txt
+    - assets/fonts/Nunito-OFL.txt
+  fonts:
+    # Headings / buttons / control labels. Variable weight (Flutter maps
+    # fontWeight to the `wght` axis); bundled so the app works fully offline.
+    - family: Fredoka
+      fonts:
+        - asset: assets/fonts/Fredoka.ttf
+    # Body text.
+    - family: Nunito
+      fonts:
+        - asset: assets/fonts/Nunito.ttf

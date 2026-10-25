@@ -24,6 +24,7 @@ import 'gamepad.dart';
 import 'gamepad_editor.dart';
 import 'gamepad_layout.dart';
 import 'state_slots_sheet.dart';
+import 'theme.dart';
 
 class EmulatorScreen extends StatefulWidget {
   const EmulatorScreen({super.key, required this.game, this.resume = false});
@@ -38,16 +39,16 @@ class EmulatorScreen extends StatefulWidget {
 }
 
 /// Fast-forward speeds: 2x/3x/4x throttled, plus unthrottled "max".
-enum _FfSpeed {
+enum FfSpeed {
   x2(2.0, '2×'),
   x3(3.0, '3×'),
   x4(4.0, '4×'),
   max(0.0, 'MAX');
 
-  const _FfSpeed(this.multiplier, this.label);
+  const FfSpeed(this.multiplier, this.label);
   final double multiplier;
   final String label;
-  bool get isMax => this == _FfSpeed.max;
+  bool get isMax => this == FfSpeed.max;
 }
 
 class _EmulatorScreenState extends State<EmulatorScreen>
@@ -63,7 +64,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   // Fast-forward: a selected speed, a top-bar toggle, and a controller hold
   // (hold-to-fast-forward lives on physical controllers — on touch both thumbs
   // are already on the gamepad).
-  _FfSpeed _ffSpeed = _FfSpeed.x3;
+  FfSpeed _ffSpeed = FfSpeed.x3;
   bool _ffToggle = false;
   bool _ffControllerHold = false;
   bool get _ffOn => _ffToggle || _ffControllerHold;
@@ -102,7 +103,10 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _initInput();
     _layoutRepo.load().then((l) {
       if (!mounted) return;
-      setState(() => _layout = l);
+      setState(() {
+        _layout = l;
+        _ffSpeed = FfSpeed.values[l.ffSpeedIndex.clamp(0, FfSpeed.values.length - 1)];
+      });
       _applySystemUi();
     });
     _cheatRepo.load().then((c) {
@@ -321,8 +325,13 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _applyFastForward();
   }
 
-  void _chooseSpeed(_FfSpeed speed) {
+  void _chooseSpeed(FfSpeed speed) {
     _ffSpeed = speed;
+    final settings = _layout;
+    if (settings != null) {
+      settings.ffSpeedIndex = speed.index;
+      _layoutRepo.save(settings); // persist so Settings + next game agree
+    }
     if (_ffOn) {
       _applyFastForward();
     } else {
@@ -398,7 +407,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
               leading: const Icon(Icons.fast_forward),
               title: const Text('Fast-forward speed'),
               trailing: Wrap(spacing: 4, children: [
-                for (final s in _FfSpeed.values)
+                for (final s in FfSpeed.values)
                   ChoiceChip(
                     label: Text(s.label),
                     selected: _ffSpeed == s,
@@ -545,17 +554,31 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       child: Scaffold(
         backgroundColor: Colors.black,
         body: Stack(children: [
-          Positioned.fromRect(rect: game, child: _gameImage()),
+          Positioned.fromRect(
+              rect: game, child: _gameImage(orientation, context.c.accent)),
           Positioned.fill(child: _controls(orientation, layout, settings, game)),
         ]),
       ),
     );
   }
 
-  Widget _gameImage() => _image == null
-      ? const ColoredBox(color: Colors.black)
+  // The game stays black in both themes, but gets rounded corners and (in
+  // portrait) a 4px accent border drawn inside the rect the layout computed.
+  Widget _gameImage(Orientation orientation, Color accent) {
+    final portrait = orientation == Orientation.portrait;
+    return Container(
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: Colors.black,
+        borderRadius: BorderRadius.circular(portrait ? 24 : 16),
+        border: portrait ? Border.all(color: accent, width: 4) : null,
+      ),
       // Nearest-neighbour scaling keeps pixel art sharp.
-      : RawImage(image: _image, fit: BoxFit.contain, filterQuality: FilterQuality.none);
+      child: _image == null
+          ? const SizedBox.expand()
+          : RawImage(image: _image, fit: BoxFit.contain, filterQuality: FilterQuality.none),
+    );
+  }
 
   Widget _controls(
       Orientation orientation, GamepadLayout layout, LayoutSettings settings, Rect game) {

@@ -8,10 +8,12 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gba_emu/ui/gamepad.dart';
 import 'package:gba_emu/ui/gamepad_layout.dart';
+import 'package:gba_emu/ui/theme.dart';
+
+import 'test_fonts.dart';
 
 const aspect = 240.0 / 160.0;
 
@@ -41,15 +43,7 @@ final _cases = <_Case>[
 ];
 
 void main() {
-  final scheme = ColorScheme.fromSeed(
-      seedColor: const Color(0xFFFF991C), brightness: Brightness.dark);
-
-  setUpAll(() async {
-    // Real text in the renders instead of the Ahem test font's blocks.
-    final bytes = File('test/fonts/Roboto-Regular.ttf').readAsBytesSync();
-    await (FontLoader('Roboto')..addFont(Future.value(ByteData.view(bytes.buffer))))
-        .load();
-  });
+  setUpAll(loadTestFonts);
 
   testWidgets('render default layout previews', (tester) async {
     final dir = Directory('build/previews')..createSync(recursive: true);
@@ -79,17 +73,17 @@ void main() {
                     alignment: Alignment.center,
                     child: const Text('GAME',
                         style: TextStyle(
-                            color: Colors.white24, fontSize: 18, fontFamily: 'Roboto')),
+                            color: Colors.white24, fontSize: 18, fontFamily: 'Nunito')),
                   ),
                 ),
                 Positioned.fill(
                   child: CustomPaint(
                     painter: GamepadPainter(
                       layout: layout,
-                      colors: scheme,
+                      accent: Accent.orange.main,
+                      tint: Accent.orange.tint,
                       opacity: 0.85,
                       gameRect: game,
-                      fontFamily: 'Roboto',
                     ),
                   ),
                 ),

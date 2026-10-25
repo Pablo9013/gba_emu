@@ -7,65 +7,101 @@ import 'package:flutter/services.dart' show rootBundle;
 
 import 'emulator/game_library.dart';
 import 'emulator/gba_core.dart';
+import 'emulator/save_states.dart';
 import 'input/controller_mappings.dart';
 import 'ui/controller_mapping_screen.dart';
 import 'ui/emulator_screen.dart';
+import 'ui/gamepad_layout.dart';
+import 'ui/relative_time.dart';
 import 'ui/settings_screen.dart';
+import 'ui/theme.dart';
+import 'ui/widgets.dart';
 
-/// Shown on the About / licenses page. Keep in sync with pubspec `version`.
-const String appVersion = 'v0.5.0';
+/// Working title. Shown in the header and on the About / licenses page.
+const String appName = 'GBA Emu';
+
+/// Keep in sync with pubspec `version`.
+const String appVersion = 'v0.6.0';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  // mGBA is MPL-2.0: surface its full licence text on the About page.
+  // Surface the bundled third-party licences on the About page: mGBA (MPL-2.0)
+  // and the Fredoka / Nunito fonts (SIL OFL).
   LicenseRegistry.addLicense(() async* {
-    final text = await rootBundle.loadString('native/third_party/mgba/LICENSE');
-    yield LicenseEntryWithLineBreaks(const ['mGBA'], text);
+    yield LicenseEntryWithLineBreaks(
+        const ['mGBA'], await rootBundle.loadString('native/third_party/mgba/LICENSE'));
+    for (final font in const ['Fredoka', 'Nunito']) {
+      yield LicenseEntryWithLineBreaks(
+          [font], await rootBundle.loadString('assets/fonts/$font-OFL.txt'));
+    }
   });
   runApp(const GbaApp());
 }
 
-class GbaApp extends StatelessWidget {
+/// Owns the single [LayoutSettings] so the theme (mode + accent) and other
+/// shared settings apply live across the whole app without a restart.
+class GbaApp extends StatefulWidget {
   const GbaApp({super.key});
 
-  /// Brand palette: orange on black.
-  static const _orange = Color(0xFFFF991C);
+  @override
+  State<GbaApp> createState() => _GbaAppState();
+}
+
+class _GbaAppState extends State<GbaApp> {
+  final LayoutRepository _repo = LayoutRepository(FileLayoutStore());
+  LayoutSettings _settings = LayoutSettings.defaults();
+
+  @override
+  void initState() {
+    super.initState();
+    _repo.load().then((s) {
+      if (mounted) setState(() => _settings = s);
+    });
+  }
+
+  /// Settings changed in-app (e.g. theme/accent): persist + rebuild live.
+  void _saveSettings() {
+    _repo.save(_settings);
+    setState(() {});
+  }
+
+  /// Re-read from disk after a game closes, to pick up in-game changes
+  /// (haptics, fast-forward speed, custom layouts) without clobbering them.
+  Future<void> _reloadSettings() async {
+    final s = await _repo.load();
+    if (mounted) setState(() => _settings = s);
+  }
 
   @override
   Widget build(BuildContext context) {
-    final scheme = ColorScheme.fromSeed(
-      seedColor: _orange,
-      brightness: Brightness.dark,
-      primary: _orange,
-      onPrimary: Colors.black,
-      secondary: _orange,
-      onSecondary: Colors.black,
-      surface: Colors.black,
-      onSurface: Colors.white,
-    );
-    final theme = ThemeData(
-      colorScheme: scheme,
-      scaffoldBackgroundColor: Colors.black,
-      useMaterial3: true,
-      // M3 defaults the FAB to primaryContainer (a softer orange); force the
-      // exact brand orange with black text/icon.
-      floatingActionButtonTheme: const FloatingActionButtonThemeData(
-        backgroundColor: _orange,
-        foregroundColor: Colors.black,
-      ),
-    );
     return MaterialApp(
-      title: 'GBA Emu', // working title — pick your own brand before release
-      theme: theme,
-      darkTheme: theme,
-      themeMode: ThemeMode.dark, // always the orange-on-black brand look
-      home: const LibraryScreen(),
+      title: appName,
+      theme: buildTheme(AppThemeMode.light, _settings.accent),
+      darkTheme: buildTheme(AppThemeMode.dark, _settings.accent),
+      themeMode: _settings.themeMode.isDark ? ThemeMode.dark : ThemeMode.light,
+      home: LibraryScreen(
+        settings: _settings,
+        repo: _repo,
+        onSettingsChanged: _saveSettings,
+        onReturnFromGame: _reloadSettings,
+      ),
     );
   }
 }
 
 class LibraryScreen extends StatefulWidget {
-  const LibraryScreen({super.key});
+  const LibraryScreen({
+    super.key,
+    required this.settings,
+    required this.repo,
+    required this.onSettingsChanged,
+    required this.onReturnFromGame,
+  });
+
+  final LayoutSettings settings;
+  final LayoutRepository repo;
+  final VoidCallback onSettingsChanged;
+  final Future<void> Function() onReturnFromGame;
 
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
@@ -74,11 +110,20 @@ class LibraryScreen extends StatefulWidget {
 class _LibraryScreenState extends State<LibraryScreen> {
   GameLibrary? _library;
   List<GameFiles> _games = const [];
+  final TextEditingController _search = TextEditingController();
+  String _query = '';
 
   @override
   void initState() {
     super.initState();
+    _search.addListener(() => setState(() => _query = _search.text));
     _refresh();
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
   }
 
   Future<void> _refresh() async {
@@ -270,7 +315,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
   Future<void> _openSettings() async {
     if (_library == null) return;
     await Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => SettingsScreen(library: _library!),
+      builder: (_) => SettingsScreen(
+        library: _library!,
+        settings: widget.settings,
+        onChanged: widget.onSettingsChanged,
+        onAbout: _showAbout,
+        onControls: _openControls,
+        version: appVersion,
+      ),
     ));
     await _refresh();
   }
@@ -278,7 +330,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   void _showAbout() {
     showLicensePage(
       context: context,
-      applicationName: 'GBA Emu',
+      applicationName: appName,
       applicationVersion: appVersion,
       applicationLegalese: 'Built on the mGBA emulator core, used under the '
           'Mozilla Public License 2.0.\n'
@@ -305,142 +357,375 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<void> _play(GameFiles game, {bool resume = false}) async {
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => EmulatorScreen(game: game, resume: resume),
-      ),
-    );
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => EmulatorScreen(game: game, resume: resume),
+    ));
+    await widget.onReturnFromGame(); // pick up in-game setting changes
     await _refresh();
+  }
+
+  // The most recently played/saved time for a game (newest state, else ROM).
+  DateTime _lastPlayed(GameFiles g) {
+    DateTime? at;
+    for (final slot in SaveStateManager.slotOrder) {
+      final s = g.states.stateFile(slot);
+      if (s.existsSync()) {
+        final m = s.lastModifiedSync();
+        if (at == null || m.isAfter(at)) at = m;
+      }
+    }
+    return at ?? g.rom.lastModifiedSync();
+  }
+
+  File? _latestThumb(GameFiles g) {
+    File? best;
+    DateTime? at;
+    for (final slot in SaveStateManager.slotOrder) {
+      final t = g.states.thumbnailFile(slot);
+      if (t.existsSync()) {
+        final m = t.lastModifiedSync();
+        if (at == null || m.isAfter(at)) {
+          best = t;
+          at = m;
+        }
+      }
+    }
+    return best;
   }
 
   @override
   Widget build(BuildContext context) {
+    final c = context.c;
+    final games = searchGames(_games, _query);
+    final jump = _query.isEmpty ? jumpBackInGame(_games) : null;
     return Scaffold(
-      appBar: AppBar(title: const Text('Games'), actions: [
-        IconButton(
-          tooltip: 'Controls',
-          icon: const Icon(Icons.sports_esports_outlined),
-          onPressed: _openControls,
+      floatingActionButton: _addGameFab(c),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 10, 20, 110),
+          children: [
+            _header(c),
+            const SizedBox(height: 18),
+            _searchField(c),
+            if (jump != null) ...[
+              const SizedBox(height: 20),
+              _jumpBackCard(c, jump),
+            ],
+            const SizedBox(height: 24),
+            if (_games.isNotEmpty)
+              Text('Your games', style: fredoka(20, FontWeight.w600, c.text)),
+            const SizedBox(height: 12),
+            if (_games.isEmpty)
+              _emptyLibrary(c)
+            else if (games.isEmpty)
+              _noResults(c)
+            else
+              for (final g in games)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: _gameRow(c, g),
+                ),
+          ],
         ),
-        PopupMenuButton<String>(
+      ),
+    );
+  }
+
+  Widget _header(AppColors c) => Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Hey, ready to play?', style: nunito(15, FontWeight.w700, c.secondary)),
+                const SizedBox(height: 2),
+                Text(appName, style: fredoka(30, FontWeight.w700, c.text)),
+              ],
+            ),
+          ),
+          CircleButton(
+              icon: Icons.settings_outlined, tooltip: 'Settings', onPressed: _openSettings),
+        ],
+      );
+
+  Widget _searchField(AppColors c) => Container(
+        height: 52,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        decoration: BoxDecoration(
+          color: c.surface,
+          borderRadius: BorderRadius.circular(26),
+          border: c.dark ? null : Border.all(color: c.border),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.search, color: c.secondary, size: 22),
+            const SizedBox(width: 10),
+            Expanded(
+              child: TextField(
+                controller: _search,
+                style: nunito(15, FontWeight.w700, c.text),
+                cursorColor: c.accent,
+                decoration: InputDecoration(
+                  isCollapsed: true,
+                  border: InputBorder.none,
+                  hintText: 'Search your games',
+                  hintStyle: nunito(15, FontWeight.w700, c.secondary),
+                ),
+              ),
+            ),
+            if (_query.isNotEmpty)
+              GestureDetector(
+                onTap: _search.clear,
+                child: Icon(Icons.close, color: c.secondary, size: 20),
+              ),
+          ],
+        ),
+      );
+
+  Widget _jumpBackCard(AppColors c, GameFiles game) {
+    final thumb = game.states.thumbnailFile(SaveStateManager.autoSlot);
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: c.accent,
+        borderRadius: BorderRadius.circular(28),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text('Jump back in', style: fredoka(17, FontWeight.w600, Colors.black)),
+              const Spacer(),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                    color: Colors.black, borderRadius: BorderRadius.circular(20)),
+                child: Text(relativeTime(_lastPlayed(game)),
+                    style: nunito(12, FontWeight.w800, c.accent)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(20),
+            child: Container(
+              height: 120,
+              width: double.infinity,
+              color: Colors.black,
+              child: thumb.existsSync()
+                  ? Image.file(thumb,
+                      key: ValueKey(thumb.lastModifiedSync()),
+                      fit: BoxFit.contain,
+                      filterQuality: FilterQuality.none,
+                      gaplessPlayback: true)
+                  : Icon(Icons.videogame_asset,
+                      color: Colors.white.withValues(alpha: 0.3)),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: Text(game.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: fredoka(22, FontWeight.w700, Colors.black)),
+              ),
+              const SizedBox(width: 12),
+              _blackPlayButton(c, () => _play(game, resume: true)),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _blackPlayButton(AppColors c, VoidCallback onTap) => Material(
+        color: Colors.black,
+        borderRadius: BorderRadius.circular(24),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Container(
+            height: 48,
+            padding: const EdgeInsets.symmetric(horizontal: 18),
+            alignment: Alignment.center,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.play_arrow_rounded, color: c.accent, size: 22),
+                const SizedBox(width: 6),
+                Text('Play', style: fredoka(16, FontWeight.w600, Colors.white)),
+              ],
+            ),
+          ),
+        ),
+      );
+
+  Widget _gameRow(AppColors c, GameFiles game) {
+    final thumb = _latestThumb(game);
+    return SurfaceCard(
+      radius: 22,
+      onTap: () => _play(game),
+      padding: const EdgeInsets.all(10),
+      child: Row(
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(12),
+            child: Container(
+              width: 60,
+              height: 42,
+              color: Colors.black,
+              child: thumb != null
+                  ? Image.file(thumb,
+                      key: ValueKey(thumb.lastModifiedSync()),
+                      fit: BoxFit.contain,
+                      filterQuality: FilterQuality.none,
+                      gaplessPlayback: true)
+                  : Icon(Icons.videogame_asset_outlined,
+                      size: 20, color: c.secondary),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(game.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: fredoka(17, FontWeight.w600, c.text)),
+                    ),
+                    if (game.isPatched) ...[
+                      const SizedBox(width: 8),
+                      _patchedChip(c),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text('Played ${relativeTime(_lastPlayed(game))}',
+                    style: nunito(13, FontWeight.w700, c.secondary)),
+              ],
+            ),
+          ),
+          _gameMenu(game),
+        ],
+      ),
+    );
+  }
+
+  // Patched: tinted pill. Dark uses an accent-tinted fill with accent text;
+  // light uses the soft tint fill with near-black text (keeps AA contrast).
+  Widget _patchedChip(AppColors c) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        decoration: BoxDecoration(
+          color: c.dark ? c.accent.withValues(alpha: 0.18) : c.tint,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Text('Patched',
+            style: fredoka(11, FontWeight.w600, c.dark ? c.accent : c.text)),
+      );
+
+  Widget _gameMenu(GameFiles game) => SizedBox(
+        width: 44,
+        height: 44,
+        child: PopupMenuButton<String>(
           tooltip: 'More',
+          icon: Icon(Icons.more_vert, color: context.c.secondary),
           onSelected: (v) {
             switch (v) {
-              case 'settings':
-                _openSettings();
-              case 'about':
-                _showAbout();
+              case 'rename':
+                _renameGame(game);
+              case 'export':
+                _exportSave(game);
+              case 'import':
+                _importSave(game);
+              case 'patch':
+                _applyPatch(game);
+              case 'delete':
+                _deleteGame(game);
             }
           },
           itemBuilder: (_) => const [
-            PopupMenuItem(value: 'settings', child: Text('Settings')),
-            PopupMenuItem(value: 'about', child: Text('About')),
+            PopupMenuItem(value: 'rename', child: _MenuRow(Icons.drive_file_rename_outline, 'Rename')),
+            PopupMenuItem(value: 'export', child: _MenuRow(Icons.upload_file_outlined, 'Export save')),
+            PopupMenuItem(value: 'import', child: _MenuRow(Icons.download_outlined, 'Import save')),
+            PopupMenuItem(value: 'patch', child: _MenuRow(Icons.auto_fix_high_outlined, 'Apply patch (IPS/UPS/BPS)…')),
+            PopupMenuDivider(),
+            PopupMenuItem(value: 'delete', child: _MenuRow(Icons.delete_outline, 'Delete')),
           ],
         ),
-      ]),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _library == null ? null : _import,
-        icon: const Icon(Icons.add),
-        label: const Text('Import ROM'),
-      ),
-      body: _games.isEmpty
-          ? const Center(
-              child: Padding(
-                padding: EdgeInsets.all(32),
-                child: Text(
-                  'Import a .gba file you own to start playing.',
-                  textAlign: TextAlign.center,
-                ),
-              ),
-            )
-          : ListView.builder(
-              itemCount: _games.length,
-              itemBuilder: (context, i) {
-                final game = _games[i];
-                final canResume = game.states.hasAutoSave();
-                return ListTile(
-                  leading: const Icon(Icons.videogame_asset_outlined),
-                  title: Text(game.name),
-                  subtitle: canResume ? const Text('Has a resume point') : null,
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (canResume)
-                        TextButton(
-                          onPressed: () => _play(game, resume: true),
-                          child: const Text('Resume'),
-                        ),
-                      PopupMenuButton<String>(
-                        tooltip: 'More',
-                        onSelected: (v) {
-                          switch (v) {
-                            case 'rename':
-                              _renameGame(game);
-                            case 'export':
-                              _exportSave(game);
-                            case 'import':
-                              _importSave(game);
-                            case 'patch':
-                              _applyPatch(game);
-                            case 'delete':
-                              _deleteGame(game);
-                          }
-                        },
-                        itemBuilder: (_) => const [
-                          PopupMenuItem(
-                            value: 'rename',
-                            child: ListTile(
-                              dense: true,
-                              contentPadding: EdgeInsets.zero,
-                              leading: Icon(Icons.drive_file_rename_outline),
-                              title: Text('Rename'),
-                            ),
-                          ),
-                          PopupMenuItem(
-                            value: 'export',
-                            child: ListTile(
-                              dense: true,
-                              contentPadding: EdgeInsets.zero,
-                              leading: Icon(Icons.upload_file_outlined),
-                              title: Text('Export save'),
-                            ),
-                          ),
-                          PopupMenuItem(
-                            value: 'import',
-                            child: ListTile(
-                              dense: true,
-                              contentPadding: EdgeInsets.zero,
-                              leading: Icon(Icons.download_outlined),
-                              title: Text('Import save'),
-                            ),
-                          ),
-                          PopupMenuItem(
-                            value: 'patch',
-                            child: ListTile(
-                              dense: true,
-                              contentPadding: EdgeInsets.zero,
-                              leading: Icon(Icons.auto_fix_high_outlined),
-                              title: Text('Apply patch (IPS/UPS/BPS)…'),
-                            ),
-                          ),
-                          PopupMenuDivider(),
-                          PopupMenuItem(
-                            value: 'delete',
-                            child: ListTile(
-                              dense: true,
-                              contentPadding: EdgeInsets.zero,
-                              leading: Icon(Icons.delete_outline),
-                              title: Text('Delete'),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                  onTap: () => _play(game),
-                );
-              },
+      );
+
+  Widget _addGameFab(AppColors c) => Material(
+        color: c.accent,
+        borderRadius: BorderRadius.circular(30),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: _library == null ? null : _import,
+          child: Container(
+            height: 60,
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            alignment: Alignment.center,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.add, color: Colors.black, size: 24),
+                const SizedBox(width: 8),
+                Text('Add a game', style: fredoka(18, FontWeight.w600, Colors.black)),
+              ],
             ),
-    );
-  }
+          ),
+        ),
+      );
+
+  Widget _emptyLibrary(AppColors c) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 48),
+        child: Column(
+          children: [
+            Icon(Icons.videogame_asset_outlined, size: 56, color: c.secondary),
+            const SizedBox(height: 16),
+            Text('No games yet', style: fredoka(20, FontWeight.w600, c.text)),
+            const SizedBox(height: 8),
+            Text('Tap “Add a game” to import a .gba file you own.',
+                textAlign: TextAlign.center,
+                style: nunito(14, FontWeight.w700, c.secondary)),
+          ],
+        ),
+      );
+
+  Widget _noResults(AppColors c) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 32),
+        child: Column(
+          children: [
+            Text('No games match “$_query”',
+                textAlign: TextAlign.center,
+                style: fredoka(17, FontWeight.w600, c.text)),
+            const SizedBox(height: 12),
+            TextButton(
+              onPressed: _search.clear,
+              child: Text('Clear search',
+                  style: fredoka(15, FontWeight.w600, c.accentText)),
+            ),
+          ],
+        ),
+      );
+}
+
+class _MenuRow extends StatelessWidget {
+  const _MenuRow(this.icon, this.label);
+  final IconData icon;
+  final String label;
+  @override
+  Widget build(BuildContext context) => Row(
+        children: [
+          Icon(icon, size: 20, color: context.c.text),
+          const SizedBox(width: 12),
+          Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
+        ],
+      );
 }

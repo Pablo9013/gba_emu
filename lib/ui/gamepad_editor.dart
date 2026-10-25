@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import 'gamepad.dart';
 import 'gamepad_layout.dart';
+import 'theme.dart';
 
 class GamepadEditor extends StatefulWidget {
   const GamepadEditor({
@@ -78,7 +79,7 @@ class _GamepadEditorState extends State<GamepadEditor> {
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
+    final c = context.c;
     return LayoutBuilder(builder: (context, constraints) {
       _size = constraints.biggest;
       return Stack(children: [
@@ -91,7 +92,8 @@ class _GamepadEditorState extends State<GamepadEditor> {
             size: constraints.biggest,
             painter: GamepadPainter(
               layout: _working,
-              colors: colors,
+              accent: c.accent,
+              tint: c.tint,
               opacity: _opacity,
               selected: _selected,
             ),

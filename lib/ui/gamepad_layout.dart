@@ -20,6 +20,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../emulator/gba_core.dart';
+import 'theme.dart';
 
 enum ControlShape { dpad, round, pill }
 
@@ -496,6 +497,9 @@ class LayoutSettings {
     this.opacity = 0.5,
     this.haptics = true,
     this.hideSystemBars = true,
+    this.themeMode = AppThemeMode.dark,
+    this.accent = Accent.orange,
+    this.ffSpeedIndex = 1,
   });
 
   GamepadLayout? portraitCustom;
@@ -503,8 +507,13 @@ class LayoutSettings {
   double opacity;
   bool haptics;
   bool hideSystemBars;
+  AppThemeMode themeMode;
+  Accent accent;
 
-  static const int schemaVersion = 2;
+  /// Index into the fast-forward speed options (2x/3x/4x/max); the default is 3x.
+  int ffSpeedIndex;
+
+  static const int schemaVersion = 3;
 
   factory LayoutSettings.defaults() => LayoutSettings();
 
@@ -541,6 +550,9 @@ class LayoutSettings {
         'opacity': opacity,
         'haptics': haptics,
         'hideSystemBars': hideSystemBars,
+        'themeMode': themeMode.name,
+        'accent': accent.name,
+        'ffSpeedIndex': ffSpeedIndex,
         'portrait': portraitCustom?.toJson(),
         'landscape': landscapeCustom?.toJson(),
       };
@@ -550,6 +562,10 @@ class LayoutSettings {
     final opacity = (json['opacity'] as num?)?.toDouble() ?? 0.5;
     final haptics = json['haptics'] as bool? ?? true;
     final hideBars = json['hideSystemBars'] as bool? ?? true;
+    // Theme settings arrived in v3; older files default to dark / orange.
+    final themeMode = AppThemeMode.byName(json['themeMode'] as String?);
+    final accent = Accent.byName(json['accent'] as String?);
+    final ffSpeedIndex = ((json['ffSpeedIndex'] as num?)?.toInt() ?? 1).clamp(0, 3);
 
     GamepadLayout? layoutAt(String key) {
       final v = json[key];
@@ -563,6 +579,9 @@ class LayoutSettings {
         opacity: opacity,
         haptics: haptics,
         hideSystemBars: hideBars,
+        themeMode: themeMode,
+        accent: accent,
+        ffSpeedIndex: ffSpeedIndex,
       );
     }
 
@@ -583,6 +602,9 @@ class LayoutSettings {
       opacity: opacity,
       haptics: haptics,
       hideSystemBars: hideBars,
+      themeMode: themeMode,
+      accent: accent,
+      ffSpeedIndex: ffSpeedIndex,
     );
   }
 }

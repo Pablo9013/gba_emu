@@ -15,6 +15,53 @@ import 'save_states.dart';
 /// Outcome of [GameLibrary.importBios].
 enum BiosResult { ok, wrongSize, wrongChecksum, ioError }
 
+/// Lower-cases and strips common Latin diacritics, so library search is both
+/// case- and accent-insensitive ("pokemon" matches "Pokémon").
+String foldForSearch(String s) {
+  const groups = {
+    'a': 'àáâãäåā',
+    'e': 'èéêëē',
+    'i': 'ìíîïī',
+    'o': 'òóôõöō',
+    'u': 'ùúûüū',
+    'c': 'ç',
+    'n': 'ñ',
+    'y': 'ýÿ',
+  };
+  var out = s.toLowerCase();
+  groups.forEach((base, accents) {
+    for (final ch in accents.split('')) {
+      out = out.replaceAll(ch, base);
+    }
+  });
+  return out;
+}
+
+/// Games whose name matches [query] (case- and accent-insensitive). An empty
+/// query returns all of them, order preserved.
+List<GameFiles> searchGames(List<GameFiles> games, String query) {
+  final q = foldForSearch(query.trim());
+  if (q.isEmpty) return games;
+  return [for (final g in games) if (foldForSearch(g.name).contains(q)) g];
+}
+
+/// The most recently played game that has a resumable auto-save state (by the
+/// auto slot's modified time), or null if none do — the "Jump back in" pick.
+GameFiles? jumpBackInGame(List<GameFiles> games) {
+  GameFiles? best;
+  DateTime? bestAt;
+  for (final g in games) {
+    final f = g.states.stateFile(SaveStateManager.autoSlot);
+    if (!f.existsSync()) continue;
+    final at = f.lastModifiedSync();
+    if (bestAt == null || at.isAfter(bestAt)) {
+      best = g;
+      bestAt = at;
+    }
+  }
+  return best;
+}
+
 /// Applies an IPS/UPS/BPS patch at [patch] to the ROM at [rom], writing [out].
 /// Injectable so [GameLibrary.applyPatch] is testable without the native bridge.
 typedef PatchApplier = PatchResult Function(String rom, String patch, String out);
@@ -35,6 +82,10 @@ class GameFiles {
   /// The optional official BIOS, shared by all games (gba/gba_bios.bin). When
   /// present it's loaded instead of mGBA's built-in HLE BIOS.
   File get bios => File(p.join(p.dirname(stateDir.path), 'gba_bios.bin'));
+
+  /// Marker written next to a ROM created by applying a patch.
+  File get patchMarker => File(p.join(p.dirname(rom.path), '$name.patched'));
+  bool get isPatched => patchMarker.existsSync();
 }
 
 class GameLibrary {
@@ -132,7 +183,9 @@ class GameLibrary {
         if (await dest.exists()) await dest.delete(); // drop any partial output
         return (game: null, result: result);
       }
-      return (game: filesFor(dest), result: result);
+      final game = filesFor(dest);
+      await game.patchMarker.writeAsString(''); // mark it as a patched entry
+      return (game: game, result: result);
     }
   }
 
@@ -149,6 +202,7 @@ class GameLibrary {
         game.states.thumbnailFile(slot),
       ],
       File(p.join(_root.path, 'cheats', '$name.json')),
+      game.patchMarker,
     ];
   }
 

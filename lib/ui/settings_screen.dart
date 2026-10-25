@@ -1,23 +1,321 @@
-// App settings. Currently: the optional official GBA BIOS. Without one, the
-// emulator uses mGBA's built-in high-level BIOS, which runs the vast majority
-// of games; a real BIOS improves accuracy for the few that need it. We never
-// bundle a BIOS — the user supplies their own dump.
+// App settings (v0.6): Appearance (theme + accent, with a live preview),
+// Gameplay (hide bars, vibrate, fast-forward, controllers) and System (BIOS,
+// About). All settings persist through the shared [LayoutSettings]; theme
+// changes apply live because [onChanged] rebuilds the app's MaterialApp.
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../emulator/game_library.dart';
+import 'emulator_screen.dart' show FfSpeed;
+import 'gamepad_layout.dart';
+import 'theme.dart';
+import 'widgets.dart';
 
 class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key, required this.library});
+  const SettingsScreen({
+    super.key,
+    required this.library,
+    required this.settings,
+    required this.onChanged,
+    required this.onAbout,
+    required this.onControls,
+    required this.version,
+  });
 
   final GameLibrary library;
+  final LayoutSettings settings;
+  final VoidCallback onChanged; // persist + rebuild the themed app
+  final VoidCallback onAbout;
+  final VoidCallback onControls;
+  final String version;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
+  LayoutSettings get s => widget.settings;
+
+  // Mutate a setting, persist and re-theme live.
+  void _change(VoidCallback mutate) {
+    setState(mutate);
+    widget.onChanged();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    return Scaffold(
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 40),
+          children: [
+            Row(
+              children: [
+                CircleButton(
+                    icon: Icons.arrow_back,
+                    size: 44,
+                    tooltip: 'Back',
+                    onPressed: () => Navigator.pop(context)),
+                const SizedBox(width: 14),
+                Text('Settings', style: fredoka(28, FontWeight.w700, c.text)),
+              ],
+            ),
+            const SizedBox(height: 20),
+            _card(c, 'Appearance', [_appearance(c)]),
+            const SizedBox(height: 16),
+            _card(c, 'Gameplay', _gameplay(c)),
+            const SizedBox(height: 16),
+            _card(c, 'System', _system(c)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _card(AppColors c, String title, List<Widget> children) => SurfaceCard(
+        radius: 24,
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: fredoka(18, FontWeight.w600, c.text)),
+            const SizedBox(height: 12),
+            ...children,
+            const SizedBox(height: 8),
+          ],
+        ),
+      );
+
+  // --- Appearance -----------------------------------------------------------
+
+  Widget _appearance(AppColors c) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Theme', style: nunito(14, FontWeight.w800, c.secondary)),
+          const SizedBox(height: 8),
+          _themeSegmented(c),
+          const SizedBox(height: 18),
+          Text('Accent colour', style: nunito(14, FontWeight.w800, c.secondary)),
+          const SizedBox(height: 12),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [for (final a in Accent.values) _accentCircle(c, a)],
+          ),
+          const SizedBox(height: 18),
+          _preview(c),
+        ],
+      );
+
+  Widget _themeSegmented(AppColors c) {
+    Widget seg(String label, AppThemeMode mode) {
+      final selected = s.themeMode == mode;
+      return Expanded(
+        child: GestureDetector(
+          onTap: selected ? null : () => _change(() => s.themeMode = mode),
+          child: Container(
+            height: 40,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: selected ? c.accent : Colors.transparent,
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: Text(label,
+                style: fredoka(15, FontWeight.w600, selected ? Colors.black : c.text)),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+          color: c.surface2, borderRadius: BorderRadius.circular(24)),
+      child: Row(children: [seg('Dark', AppThemeMode.dark), seg('Light', AppThemeMode.light)]),
+    );
+  }
+
+  Widget _accentCircle(AppColors c, Accent accent) {
+    final selected = s.accent == accent;
+    return Column(
+      children: [
+        GestureDetector(
+          onTap: () => _change(() => s.accent = accent),
+          child: SizedBox(
+            width: 58,
+            height: 58,
+            child: Center(
+              child: Container(
+                // 3px ring in the text colour, 3px offset, when selected.
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                      color: selected ? c.text : Colors.transparent, width: 3),
+                ),
+                padding: const EdgeInsets.all(3),
+                child: Container(
+                  width: 48,
+                  height: 48,
+                  decoration: BoxDecoration(shape: BoxShape.circle, color: accent.main),
+                  child: selected
+                      ? const Icon(Icons.check, color: Colors.black, size: 24)
+                      : null,
+                ),
+              ),
+            ),
+          ),
+        ),
+        Text(accent.label, style: nunito(12, FontWeight.w700, c.secondary)),
+      ],
+    );
+  }
+
+  // Live preview: a mini Jump-back-in card + small A/B buttons.
+  Widget _preview(AppColors c) => Row(
+        children: [
+          Expanded(
+            child: Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                  color: c.accent, borderRadius: BorderRadius.circular(18)),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Jump back in',
+                      style: fredoka(13, FontWeight.w600, Colors.black)),
+                  const SizedBox(height: 8),
+                  Container(
+                    height: 34,
+                    decoration: BoxDecoration(
+                        color: Colors.black, borderRadius: BorderRadius.circular(10)),
+                    alignment: Alignment.center,
+                    child: Text('Play',
+                        style: fredoka(13, FontWeight.w600, c.accent)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 14),
+          _previewButton('A', c.accent),
+          const SizedBox(width: 10),
+          _previewButton('B', c.tint),
+        ],
+      );
+
+  Widget _previewButton(String label, Color fill) => Container(
+        width: 42,
+        height: 42,
+        decoration: BoxDecoration(shape: BoxShape.circle, color: fill),
+        alignment: Alignment.center,
+        child: Text(label, style: fredoka(18, FontWeight.w700, Colors.black)),
+      );
+
+  // --- Gameplay -------------------------------------------------------------
+
+  List<Widget> _gameplay(AppColors c) => [
+        _switchRow(c, 'Hide system bars', s.hideSystemBars,
+            (v) => _change(() => s.hideSystemBars = v)),
+        _switchRow(c, 'Vibrate on button press', s.haptics,
+            (v) => _change(() => s.haptics = v)),
+        _tapRow(c, 'Fast-forward speed', FfSpeed.values[s.ffSpeedIndex].label,
+            _pickSpeed),
+        _tapRow(c, 'Controllers', 'Map buttons', () {
+          Navigator.pop(context);
+          widget.onControls();
+        }),
+      ];
+
+  Widget _switchRow(AppColors c, String title, bool value, ValueChanged<bool> onChanged) =>
+      Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(
+          children: [
+            Expanded(child: Text(title, style: nunito(15, FontWeight.w700, c.text))),
+            Switch(
+              value: value,
+              onChanged: onChanged,
+              activeThumbColor: Colors.black,
+              activeTrackColor: c.accent,
+            ),
+          ],
+        ),
+      );
+
+  Widget _tapRow(AppColors c, String title, String value, VoidCallback onTap) =>
+      InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          child: Row(
+            children: [
+              Expanded(child: Text(title, style: nunito(15, FontWeight.w700, c.text))),
+              Text(value, style: nunito(14, FontWeight.w700, c.secondary)),
+              const SizedBox(width: 6),
+              Icon(Icons.chevron_right, color: c.secondary),
+            ],
+          ),
+        ),
+      );
+
+  Future<void> _pickSpeed() async {
+    final c = context.c;
+    final picked = await showModalBottomSheet<int>(
+      context: context,
+      backgroundColor: c.surface,
+      builder: (_) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text('Fast-forward speed',
+                  style: fredoka(18, FontWeight.w600, c.text)),
+            ),
+            for (final sp in FfSpeed.values)
+              ListTile(
+                title: Text(sp.label, style: nunito(16, FontWeight.w700, c.text)),
+                trailing: s.ffSpeedIndex == sp.index
+                    ? Icon(Icons.check, color: c.accentText)
+                    : null,
+                onTap: () => Navigator.pop(context, sp.index),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (picked != null) _change(() => s.ffSpeedIndex = picked);
+  }
+
+  // --- System ---------------------------------------------------------------
+
+  List<Widget> _system(AppColors c) => [
+        _tapRow(
+          c,
+          'BIOS',
+          widget.library.hasBios() ? 'Official BIOS installed' : 'Built-in',
+          () async {
+            await Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (_) => BiosScreen(library: widget.library)));
+            setState(() {}); // refresh the status line
+          },
+        ),
+        _tapRow(c, 'About', widget.version, () => widget.onAbout()),
+      ];
+}
+
+/// The optional official BIOS. Without one the emulator uses mGBA's built-in
+/// high-level BIOS, which runs the vast majority of games. We never bundle one.
+class BiosScreen extends StatefulWidget {
+  const BiosScreen({super.key, required this.library});
+  final GameLibrary library;
+
+  @override
+  State<BiosScreen> createState() => _BiosScreenState();
+}
+
+class _BiosScreenState extends State<BiosScreen> {
   bool get _hasBios => widget.library.hasBios();
 
   void _snack(String message) {
@@ -36,8 +334,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _snack(switch (outcome) {
       BiosResult.ok => 'Official BIOS installed',
       BiosResult.wrongSize => 'That file isn’t 16 KB — not a GBA BIOS',
-      BiosResult.wrongChecksum =>
-        'That file doesn’t match the official GBA BIOS',
+      BiosResult.wrongChecksum => 'That file doesn’t match the official GBA BIOS',
       BiosResult.ioError => 'Could not read that file',
     });
   }
@@ -51,51 +348,76 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
+    final c = context.c;
     return Scaffold(
-      appBar: AppBar(title: const Text('Settings')),
-      body: ListView(
-        children: [
-          const Padding(
-            padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
-            child: Text('BIOS', style: TextStyle(fontWeight: FontWeight.bold)),
-          ),
-          ListTile(
-            leading: Icon(_hasBios ? Icons.verified_outlined : Icons.memory),
-            title: Text(_hasBios
-                ? 'Official BIOS installed'
-                : 'Using built-in HLE BIOS'),
-            subtitle: Text(_hasBios
-                ? 'Games run with the real GBA BIOS.'
-                : 'Works for almost every game. Import a real gba_bios.bin for '
-                    'maximum accuracy.'),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Row(
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 40),
+          children: [
+            Row(
               children: [
-                FilledButton.icon(
-                  onPressed: _importBios,
-                  icon: const Icon(Icons.file_open_outlined),
-                  label: Text(_hasBios ? 'Replace BIOS' : 'Import BIOS'),
-                ),
-                const SizedBox(width: 12),
-                if (_hasBios)
-                  TextButton(
-                      onPressed: _removeBios, child: const Text('Remove')),
+                CircleButton(
+                    icon: Icons.arrow_back,
+                    size: 44,
+                    onPressed: () => Navigator.pop(context)),
+                const SizedBox(width: 14),
+                Text('BIOS', style: fredoka(28, FontWeight.w700, c.text)),
               ],
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-            child: Text(
-              'The BIOS must be a 16 KB dump of the official GBA BIOS. '
-              'This app never includes one — dump it from your own device.',
-              style: TextStyle(
-                  color: colors.onSurface.withValues(alpha: 0.6), fontSize: 12),
+            const SizedBox(height: 20),
+            SurfaceCard(
+              radius: 24,
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(_hasBios ? Icons.verified_outlined : Icons.memory,
+                          color: c.accentText),
+                      const SizedBox(width: 10),
+                      Text(
+                          _hasBios ? 'Official BIOS installed' : 'Using built-in HLE BIOS',
+                          style: fredoka(16, FontWeight.w600, c.text)),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    _hasBios
+                        ? 'Games run with the real GBA BIOS.'
+                        : 'Works for almost every game. Import a real gba_bios.bin '
+                            'for maximum accuracy.',
+                    style: nunito(14, FontWeight.w700, c.secondary),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                            backgroundColor: c.accent, foregroundColor: Colors.black),
+                        onPressed: _importBios,
+                        icon: const Icon(Icons.file_open_outlined),
+                        label: Text(_hasBios ? 'Replace BIOS' : 'Import BIOS'),
+                      ),
+                      const SizedBox(width: 12),
+                      if (_hasBios)
+                        TextButton(
+                            onPressed: _removeBios,
+                            child: Text('Remove',
+                                style: nunito(14, FontWeight.w800, c.accentText))),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    'Must be a 16 KB dump of the official GBA BIOS. This app never '
+                    'includes one — dump it from your own device.',
+                    style: nunito(12, FontWeight.w700, c.secondary),
+                  ),
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
