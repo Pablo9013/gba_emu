@@ -4,7 +4,7 @@ import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart' show rootBundle, SystemUiOverlayStyle;
 
 import 'emulator/game_library.dart';
 import 'emulator/gba_core.dart';
@@ -399,7 +399,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final c = context.c;
     final games = searchGames(_games, _query);
     final jump = _query.isEmpty ? jumpBackInGame(_games) : null;
-    return Scaffold(
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: statusBarStyle(c),
+      child: Scaffold(
       floatingActionButton: _addGameFab(c),
       body: SafeArea(
         child: ListView(
@@ -429,6 +431,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ],
         ),
       ),
+    ),
     );
   }
 

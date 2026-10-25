@@ -1,8 +1,22 @@
 // Small shared building blocks for the Playful UI.
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'theme.dart';
+
+/// A solid status bar in the theme background colour, with icons that contrast
+/// it. Wrap a screen in `AnnotatedRegion(value: statusBarStyle(context.c), …)`
+/// so scrolling content never shows through the (otherwise transparent) bar.
+SystemUiOverlayStyle statusBarStyle(AppColors c) => SystemUiOverlayStyle(
+      statusBarColor: c.background,
+      systemNavigationBarColor: c.background,
+      // Android icon colour.
+      statusBarIconBrightness: c.dark ? Brightness.light : Brightness.dark,
+      systemNavigationBarIconBrightness: c.dark ? Brightness.light : Brightness.dark,
+      // iOS: brightness of the content *behind* the bar.
+      statusBarBrightness: c.dark ? Brightness.dark : Brightness.light,
+    );
 
 /// Fredoka (headings / buttons / labels).
 TextStyle fredoka(double size, FontWeight weight, Color color) => TextStyle(

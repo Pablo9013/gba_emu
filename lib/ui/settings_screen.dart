@@ -5,6 +5,7 @@
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 
 import '../emulator/game_library.dart';
 import 'emulator_screen.dart' show FfSpeed;
@@ -46,7 +47,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    return Scaffold(
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: statusBarStyle(c),
+      child: Scaffold(
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 40),
@@ -71,6 +74,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ],
         ),
       ),
+    ),
     );
   }
 
@@ -369,7 +373,9 @@ class _BiosScreenState extends State<BiosScreen> {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    return Scaffold(
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: statusBarStyle(c),
+      child: Scaffold(
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 40),
@@ -439,6 +445,7 @@ class _BiosScreenState extends State<BiosScreen> {
           ],
         ),
       ),
+    ),
     );
   }
 }
