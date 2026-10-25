@@ -62,15 +62,17 @@ void main() {
     if (await tmp.exists()) await tmp.delete(recursive: true);
   });
 
-  Future<void> capture(WidgetTester tester, String name, Size size, Widget app) async {
+  Future<void> capture(WidgetTester tester, String name, Size size, Widget app,
+      {double textScale = 1.0}) async {
     final key = GlobalKey();
     await tester.runAsync(() async {
       tester.view.physicalSize = size;
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
-      await tester.pumpWidget(
-          MediaQuery(data: MediaQueryData(size: size), child: RepaintBoundary(key: key, child: app)));
+      await tester.pumpWidget(MediaQuery(
+          data: MediaQueryData(size: size, textScaler: TextScaler.linear(textScale)),
+          child: RepaintBoundary(key: key, child: app)));
       // Let any async library load + layout settle.
       for (var i = 0; i < 6; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 40));
@@ -119,6 +121,8 @@ void main() {
 
   const phone = Size(412, 915);
 
+  testWidgets('library 360dp text1.3', (t) => capture(t, 'library_360_scale13',
+      const Size(360, 740), libraryApp(AppThemeMode.dark, Accent.orange), textScale: 1.3));
   testWidgets('library dark/orange', (t) => capture(t, 'library_dark_orange', phone, libraryApp(AppThemeMode.dark, Accent.orange)));
   testWidgets('library light/orange', (t) => capture(t, 'library_light_orange', phone, libraryApp(AppThemeMode.light, Accent.orange)));
   testWidgets('library dark/purple', (t) => capture(t, 'library_dark_purple', phone, libraryApp(AppThemeMode.dark, Accent.purple)));
@@ -138,11 +142,7 @@ void main() {
         Positioned.fromRect(
           rect: game,
           child: Container(
-            decoration: BoxDecoration(
-              color: const Color(0xFF14202A),
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(color: accent.main, width: 4),
-            ),
+            color: const Color(0xFF14202A), // plain rect, square corners, no border
             alignment: Alignment.center,
             child: const Text('GAME',
                 style: TextStyle(color: Colors.white24, fontSize: 18, fontFamily: bodyFont)),

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -495,34 +496,26 @@ class _LibraryScreenState extends State<LibraryScreen> {
         children: [
           Row(
             children: [
-              Text('Jump back in', style: fredoka(17, FontWeight.w600, Colors.black)),
-              const Spacer(),
+              Expanded(
+                child: Text('Jump back in',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: fredoka(17, FontWeight.w600, Colors.black)),
+              ),
+              const SizedBox(width: 8),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                 decoration: BoxDecoration(
                     color: Colors.black, borderRadius: BorderRadius.circular(20)),
                 child: Text(relativeTime(_lastPlayed(game)),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: nunito(12, FontWeight.w800, c.accent)),
               ),
             ],
           ),
           const SizedBox(height: 12),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(20),
-            child: Container(
-              height: 120,
-              width: double.infinity,
-              color: Colors.black,
-              child: thumb.existsSync()
-                  ? Image.file(thumb,
-                      key: ValueKey(thumb.lastModifiedSync()),
-                      fit: BoxFit.contain,
-                      filterQuality: FilterQuality.none,
-                      gaplessPlayback: true)
-                  : Icon(Icons.videogame_asset,
-                      color: Colors.white.withValues(alpha: 0.3)),
-            ),
-          ),
+          _jumpThumb(c, thumb),
           const SizedBox(height: 12),
           Row(
             children: [
@@ -539,6 +532,33 @@ class _LibraryScreenState extends State<LibraryScreen> {
         ],
       ),
     );
+  }
+
+  // A 3:2 thumbnail box at the card's full inner width. On short screens the
+  // ideal 3:2 height would push the card past the first screen, so cap it and
+  // letterbox the image against a tint of the accent card (never black bars).
+  Widget _jumpThumb(AppColors c, File thumb) {
+    final maxH = MediaQuery.sizeOf(context).height * 0.24;
+    final bars = Color.alphaBlend(Colors.black.withValues(alpha: 0.22), c.accent);
+    return LayoutBuilder(builder: (ctx, cons) {
+      final w = cons.maxWidth;
+      final h = math.min(w * 2 / 3, maxH);
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: Container(
+          width: w,
+          height: h,
+          color: bars,
+          child: thumb.existsSync()
+              ? Image.file(thumb,
+                  key: ValueKey(thumb.lastModifiedSync()),
+                  fit: BoxFit.contain,
+                  filterQuality: FilterQuality.none,
+                  gaplessPlayback: true)
+              : Icon(Icons.videogame_asset, color: Colors.black.withValues(alpha: 0.35)),
+        ),
+      );
+    });
   }
 
   Widget _blackPlayButton(AppColors c, VoidCallback onTap) => Material(
@@ -575,7 +595,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
             borderRadius: BorderRadius.circular(12),
             child: Container(
               width: 60,
-              height: 42,
+              height: 40, // 3:2, matching the GBA frame — no stretch or bars
               color: Colors.black,
               child: thumb != null
                   ? Image.file(thumb,
@@ -661,23 +681,28 @@ class _LibraryScreenState extends State<LibraryScreen> {
         ),
       );
 
+  // Sized to its content (icon + label + padding); the Scaffold anchors it
+  // bottom-right above the system navigation bar. (An `alignment` here would
+  // make it expand to the Scaffold's loose constraints and run off-screen.)
   Widget _addGameFab(AppColors c) => Material(
+        key: const Key('addGameFab'),
         color: c.accent,
         borderRadius: BorderRadius.circular(30),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: _library == null ? null : _import,
-          child: Container(
-            height: 60,
-            padding: const EdgeInsets.symmetric(horizontal: 24),
-            alignment: Alignment.center,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.add, color: Colors.black, size: 24),
-                const SizedBox(width: 8),
-                Text('Add a game', style: fredoka(18, FontWeight.w600, Colors.black)),
-              ],
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 22),
+            child: SizedBox(
+              height: 60,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.add, color: Colors.black, size: 24),
+                  const SizedBox(width: 8),
+                  Text('Add a game', style: fredoka(18, FontWeight.w600, Colors.black)),
+                ],
+              ),
             ),
           ),
         ),

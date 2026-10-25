@@ -494,7 +494,7 @@ class LayoutSettings {
   LayoutSettings({
     this.portraitCustom,
     this.landscapeCustom,
-    this.opacity = 0.5,
+    this.opacity = 1.0,
     this.haptics = true,
     this.hideSystemBars = true,
     this.themeMode = AppThemeMode.dark,
@@ -513,7 +513,7 @@ class LayoutSettings {
   /// Index into the fast-forward speed options (2x/3x/4x/max); the default is 3x.
   int ffSpeedIndex;
 
-  static const int schemaVersion = 3;
+  static const int schemaVersion = 4;
 
   factory LayoutSettings.defaults() => LayoutSettings();
 
@@ -559,7 +559,10 @@ class LayoutSettings {
 
   factory LayoutSettings.fromJson(Map<String, dynamic> json) {
     final version = (json['version'] as num?)?.toInt() ?? 1;
-    final opacity = (json['opacity'] as num?)?.toDouble() ?? 0.5;
+    // v4 brightened the default control opacity to fully opaque; reset older
+    // files (the whole control look changed in the v0.6 redesign).
+    final opacity =
+        version < 4 ? 1.0 : ((json['opacity'] as num?)?.toDouble() ?? 1.0);
     final haptics = json['haptics'] as bool? ?? true;
     final hideBars = json['hideSystemBars'] as bool? ?? true;
     // Theme settings arrived in v3; older files default to dark / orange.

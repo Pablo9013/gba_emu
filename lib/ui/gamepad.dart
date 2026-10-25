@@ -178,11 +178,12 @@ class GamepadPainter extends CustomPainter {
   final Rect? gameRect; // if set, controls over it are drawn dimmer
   final ControlId? selected; // highlighted in the editor
 
-  // Fixed control plastic colours (independent of theme / accent).
-  static const Color _dark = Color(0xFF1F1F1F);
-  static const Color _darkPressed = Color(0xFF333333);
-  static const Color _triangle = Color(0xFF8C8C8C);
-  static const Color _ssLabel = Color(0xFFD4D4D4);
+  // Fixed control plastic colours (independent of theme / accent). Chosen to
+  // read clearly on a black game background.
+  static const Color _dark = Color(0xFF262626);
+  static const Color _darkPressed = Color(0xFF3A3A3A);
+  static const Color _triangle = Color(0xFFBDBDBD); // d-pad arrows + L/R labels
+  static const Color _ssLabel = Color(0xFFD4D4D4); // Start / Select text
   static const Color _sysOutline = Color(0xFF4D4D4D);
   static const Color _sysIcon = Color(0xFFD4D4D4);
 
@@ -214,7 +215,7 @@ class GamepadPainter extends CustomPainter {
         case ControlId.l:
         case ControlId.r:
           _paintPill(canvas, rect, id.label, headingFont, FontWeight.w600,
-              Colors.white, 0.44, down);
+              _triangle, 0.44, down);
         case ControlId.start:
         case ControlId.select:
           _paintPill(canvas, rect, id.label, bodyFont, FontWeight.w800, _ssLabel,

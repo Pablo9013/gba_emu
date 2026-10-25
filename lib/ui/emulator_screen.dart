@@ -24,7 +24,6 @@ import 'gamepad.dart';
 import 'gamepad_editor.dart';
 import 'gamepad_layout.dart';
 import 'state_slots_sheet.dart';
-import 'theme.dart';
 
 class EmulatorScreen extends StatefulWidget {
   const EmulatorScreen({super.key, required this.game, this.resume = false});
@@ -554,31 +553,18 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       child: Scaffold(
         backgroundColor: Colors.black,
         body: Stack(children: [
-          Positioned.fromRect(
-              rect: game, child: _gameImage(orientation, context.c.accent)),
+          Positioned.fromRect(rect: game, child: _gameImage()),
           Positioned.fill(child: _controls(orientation, layout, settings, game)),
         ]),
       ),
     );
   }
 
-  // The game stays black in both themes, but gets rounded corners and (in
-  // portrait) a 4px accent border drawn inside the rect the layout computed.
-  Widget _gameImage(Orientation orientation, Color accent) {
-    final portrait = orientation == Orientation.portrait;
-    return Container(
-      clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(
-        color: Colors.black,
-        borderRadius: BorderRadius.circular(portrait ? 24 : 16),
-        border: portrait ? Border.all(color: accent, width: 4) : null,
-      ),
-      // Nearest-neighbour scaling keeps pixel art sharp.
-      child: _image == null
-          ? const SizedBox.expand()
-          : RawImage(image: _image, fit: BoxFit.contain, filterQuality: FilterQuality.none),
-    );
-  }
+  // Plain rectangle, square corners, no border — so every pixel of the 240x160
+  // frame is visible. Nearest-neighbour scaling keeps pixel art sharp.
+  Widget _gameImage() => _image == null
+      ? const ColoredBox(color: Colors.black)
+      : RawImage(image: _image, fit: BoxFit.contain, filterQuality: FilterQuality.none);
 
   Widget _controls(
       Orientation orientation, GamepadLayout layout, LayoutSettings settings, Rect game) {

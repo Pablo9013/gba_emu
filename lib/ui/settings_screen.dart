@@ -166,7 +166,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         ),
-        Text(accent.label, style: nunito(12, FontWeight.w700, c.secondary)),
+        SizedBox(
+          width: 60,
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(accent.label, style: nunito(12, FontWeight.w700, c.secondary)),
+          ),
+        ),
       ],
     );
   }
@@ -183,6 +189,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text('Jump back in',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: fredoka(13, FontWeight.w600, Colors.black)),
                   const SizedBox(height: 8),
                   Container(
@@ -250,8 +258,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
           padding: const EdgeInsets.symmetric(vertical: 12),
           child: Row(
             children: [
-              Expanded(child: Text(title, style: nunito(15, FontWeight.w700, c.text))),
-              Text(value, style: nunito(14, FontWeight.w700, c.secondary)),
+              Expanded(
+                child: Text(title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: nunito(15, FontWeight.w700, c.text)),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(value,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.right,
+                    style: nunito(14, FontWeight.w700, c.secondary)),
+              ),
               const SizedBox(width: 6),
               Icon(Icons.chevron_right, color: c.secondary),
             ],
