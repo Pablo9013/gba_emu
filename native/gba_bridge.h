@@ -157,6 +157,12 @@ GBA_API const char* gba_game_title(GbaEmu* emu);
 GBA_API uint32_t gba_frame_count(GbaEmu* emu);
 GBA_API int gba_audio_sample_rate(GbaEmu* emu);
 
+// Performance stats for the on-screen overlay (all cheap atomic reads).
+GBA_API int gba_audio_fill(GbaEmu* emu);       // audio frames currently queued
+GBA_API int gba_audio_ring_frames(GbaEmu* emu);// audio ring capacity, in frames
+GBA_API int gba_audio_underruns(GbaEmu* emu);  // cumulative audio underruns
+GBA_API int gba_frame_micros(GbaEmu* emu);     // avg emulation compute µs / frame
+
 #ifdef __cplusplus
 }
 #endif

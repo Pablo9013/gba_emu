@@ -225,6 +225,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             (v) => _change(() => s.hideSystemBars = v)),
         _switchRow(c, 'Vibrate on button press', s.haptics,
             (v) => _change(() => s.haptics = v)),
+        _switchRow(c, 'Show speed', s.showSpeed,
+            (v) => _change(() => s.showSpeed = v)),
         _tapRow(c, 'Fast-forward speed', FfSpeed.values[s.ffSpeedIndex].label,
             _pickSpeed),
         _tapRow(c, 'Controllers', 'Map buttons', () {

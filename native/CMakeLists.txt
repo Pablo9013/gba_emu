@@ -23,6 +23,15 @@ if(NOT EXISTS "${MGBA_DIR}/CMakeLists.txt")
 	message(FATAL_ERROR "mGBA not found at ${MGBA_DIR}. Run: git submodule update --init --recursive")
 endif()
 
+# Always optimise the emulator core + bridge, even in Debug / unspecified
+# builds — an unoptimised mGBA can't reach full GBA speed on a mid-range phone.
+# (Release builds already get -O2+; this only lifts Debug, and applies to every
+# target defined below, including the mGBA subdirectory.)
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+	add_compile_options(-O2)
+	add_compile_definitions(NDEBUG)
+endif()
+
 # mGBA as a lean static library: GBA core only, no frontends or optional deps.
 set(LIBMGBA_ONLY ON CACHE BOOL "" FORCE)
 set(M_CORE_GBA ON CACHE BOOL "" FORCE)
@@ -76,4 +85,6 @@ endif()
 if(GBA_BRIDGE_TESTS)
 	add_executable(bridge_smoke_test test/bridge_smoke_test.c)
 	target_link_libraries(bridge_smoke_test PRIVATE gbabridge Threads::Threads)
+	add_executable(bridge_timing_test test/timing_test.c)
+	target_link_libraries(bridge_timing_test PRIVATE gbabridge Threads::Threads)
 endif()

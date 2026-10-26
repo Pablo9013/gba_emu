@@ -22,7 +22,7 @@ import 'ui/widgets.dart';
 const String appName = 'GBA Emu';
 
 /// Keep in sync with pubspec `version`.
-const String appVersion = 'v0.6.0';
+const String appVersion = 'v0.6.1';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -97,12 +97,16 @@ class LibraryScreen extends StatefulWidget {
     required this.repo,
     required this.onSettingsChanged,
     required this.onReturnFromGame,
+    this.launchOverride,
   });
 
   final LayoutSettings settings;
   final LayoutRepository repo;
   final VoidCallback onSettingsChanged;
   final Future<void> Function() onReturnFromGame;
+
+  /// Test seam: when set, launches call this instead of opening the emulator.
+  final Future<void> Function(GameFiles game, {required bool resume})? launchOverride;
 
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
@@ -358,12 +362,37 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<void> _play(GameFiles game, {bool resume = false}) async {
+    if (widget.launchOverride != null) {
+      await widget.launchOverride!(game, resume: resume);
+      return;
+    }
     await Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => EmulatorScreen(game: game, resume: resume),
     ));
     await widget.onReturnFromGame(); // pick up in-game setting changes
     await _refresh();
   }
+
+  // Resume loads the auto-save state; Start boots from the title screen (no
+  // state; the battery .sav still carries in-game progress).
+  Future<void> _resume(GameFiles game) => _play(game, resume: true);
+
+  Future<void> _start(GameFiles game) async {
+    if (game.states.hasAutoSave()) {
+      final ok = await _confirm(
+        'Start from the title screen?',
+        'Your quick-resume point will be replaced when you leave the game.',
+        'Start',
+      );
+      if (!ok) return;
+    }
+    await _play(game, resume: false);
+  }
+
+  // Tapping a row resumes if there's an auto state, else starts (no confirm
+  // needed — there's no resume point to replace).
+  void _rowTap(GameFiles game) =>
+      game.states.hasAutoSave() ? _resume(game) : _play(game, resume: false);
 
   // The most recently played/saved time for a game (newest state, else ROM).
   DateTime _lastPlayed(GameFiles g) {
@@ -515,16 +544,31 @@ class _LibraryScreenState extends State<LibraryScreen> {
           const SizedBox(height: 12),
           _jumpThumb(c, thumb),
           const SizedBox(height: 12),
+          Text(game.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: fredoka(22, FontWeight.w700, Colors.black)),
+          const SizedBox(height: 12),
           Row(
             children: [
               Expanded(
-                child: Text(game.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: fredoka(22, FontWeight.w700, Colors.black)),
+                child: _pillButton(
+                  fill: Colors.black,
+                  labelColor: Colors.white,
+                  icon: Icons.play_arrow_rounded,
+                  iconColor: c.accent,
+                  label: 'Resume',
+                  onTap: () => _resume(game),
+                ),
               ),
-              const SizedBox(width: 12),
-              _blackPlayButton(c, () => _play(game, resume: true)),
+              const SizedBox(width: 10),
+              _pillButton(
+                fill: Colors.transparent,
+                labelColor: Colors.black,
+                borderColor: Colors.black,
+                label: 'Start',
+                onTap: () => _start(game),
+              ),
             ],
           ),
         ],
@@ -559,23 +603,45 @@ class _LibraryScreenState extends State<LibraryScreen> {
     });
   }
 
-  Widget _blackPlayButton(AppColors c, VoidCallback onTap) => Material(
-        color: Colors.black,
-        borderRadius: BorderRadius.circular(24),
+  // A stadium button sized to its content (icon + label), ≥48dp tall, that
+  // scales its label down rather than overflowing at large text sizes.
+  Widget _pillButton({
+    required Color fill,
+    required Color labelColor,
+    required String label,
+    required VoidCallback onTap,
+    IconData? icon,
+    Color? iconColor,
+    Color? borderColor,
+  }) =>
+      Material(
+        color: fill,
         clipBehavior: Clip.antiAlias,
+        shape: StadiumBorder(
+            side: borderColor != null
+                ? BorderSide(color: borderColor, width: 2)
+                : BorderSide.none),
         child: InkWell(
           onTap: onTap,
-          child: Container(
-            height: 48,
-            padding: const EdgeInsets.symmetric(horizontal: 18),
-            alignment: Alignment.center,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.play_arrow_rounded, color: c.accent, size: 22),
-                const SizedBox(width: 6),
-                Text('Play', style: fredoka(16, FontWeight.w600, Colors.white)),
-              ],
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: SizedBox(
+              height: 52,
+              child: Center(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (icon != null) ...[
+                        Icon(icon, color: iconColor ?? labelColor, size: 22),
+                        const SizedBox(width: 6),
+                      ],
+                      Text(label, style: fredoka(16, FontWeight.w600, labelColor)),
+                    ],
+                  ),
+                ),
+              ),
             ),
           ),
         ),
@@ -585,7 +651,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final thumb = _latestThumb(game);
     return SurfaceCard(
       radius: 22,
-      onTap: () => _play(game),
+      onTap: () => _rowTap(game),
       padding: const EdgeInsets.all(10),
       child: Row(
         children: [
@@ -656,6 +722,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
           icon: Icon(Icons.more_vert, color: context.c.secondary),
           onSelected: (v) {
             switch (v) {
+              case 'resume':
+                _resume(game);
+              case 'start':
+                _start(game);
               case 'rename':
                 _renameGame(game);
               case 'export':
@@ -668,13 +738,19 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 _deleteGame(game);
             }
           },
-          itemBuilder: (_) => const [
-            PopupMenuItem(value: 'rename', child: _MenuRow(Icons.drive_file_rename_outline, 'Rename')),
-            PopupMenuItem(value: 'export', child: _MenuRow(Icons.upload_file_outlined, 'Export save')),
-            PopupMenuItem(value: 'import', child: _MenuRow(Icons.download_outlined, 'Import save')),
-            PopupMenuItem(value: 'patch', child: _MenuRow(Icons.auto_fix_high_outlined, 'Apply patch (IPS/UPS/BPS)…')),
-            PopupMenuDivider(),
-            PopupMenuItem(value: 'delete', child: _MenuRow(Icons.delete_outline, 'Delete')),
+          itemBuilder: (_) => [
+            if (game.states.hasAutoSave())
+              const PopupMenuItem(
+                  value: 'resume', child: _MenuRow(Icons.play_arrow_rounded, 'Resume')),
+            const PopupMenuItem(
+                value: 'start', child: _MenuRow(Icons.flag_outlined, 'Start from title screen')),
+            const PopupMenuDivider(),
+            const PopupMenuItem(value: 'rename', child: _MenuRow(Icons.drive_file_rename_outline, 'Rename')),
+            const PopupMenuItem(value: 'export', child: _MenuRow(Icons.upload_file_outlined, 'Export save')),
+            const PopupMenuItem(value: 'import', child: _MenuRow(Icons.download_outlined, 'Import save')),
+            const PopupMenuItem(value: 'patch', child: _MenuRow(Icons.auto_fix_high_outlined, 'Apply patch (IPS/UPS/BPS)…')),
+            const PopupMenuDivider(),
+            const PopupMenuItem(value: 'delete', child: _MenuRow(Icons.delete_outline, 'Delete')),
           ],
         ),
       );

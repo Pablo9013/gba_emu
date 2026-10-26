@@ -23,6 +23,7 @@ import 'cheats_screen.dart';
 import 'gamepad.dart';
 import 'gamepad_editor.dart';
 import 'gamepad_layout.dart';
+import 'perf_overlay.dart';
 import 'state_slots_sheet.dart';
 
 class EmulatorScreen extends StatefulWidget {
@@ -561,6 +562,12 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         body: Stack(children: [
           Positioned.fromRect(rect: game, child: _gameImage()),
           Positioned.fill(child: _controls(orientation, layout, settings, game)),
+          if (settings.showSpeed && !_editing)
+            Positioned(
+              top: mq.viewPadding.top + 8,
+              left: 8,
+              child: PerfOverlay(core: _core),
+            ),
         ]),
       ),
     );

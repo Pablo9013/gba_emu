@@ -24,6 +24,7 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <sys/resource.h>
 #endif
 
 #include <mgba/core/core.h>
@@ -78,6 +79,7 @@ struct GbaEmu {
 	_Atomic float speed;
 	_Atomic uint32_t frameCount;
 	_Atomic int audioRate;
+	_Atomic int frameMicros; // EMA of per-frame emulation compute time (µs)
 
 	// Video. mGBA's renderer assumes a single persistent buffer (it redraws only
 	// changed scanlines), so it always renders into renderBuf; publishFrame then
@@ -353,6 +355,11 @@ static void pumpAudio(GbaEmu* emu) {
 
 static void* emuThreadMain(void* arg) {
 	GbaEmu* emu = (GbaEmu*) arg;
+#ifdef __ANDROID__
+	// Run emulation at audio-thread priority so the scheduler keeps it on a fast
+	// core and it reliably produces a frame every ~16.7ms (non-fatal if denied).
+	setpriority(PRIO_PROCESS, 0, -16);
+#endif
 	// Point mGBA at the single persistent render buffer before resetting.
 	emu->core->setVideoBuffer(emu->core, emu->renderBuf, GBA_SCREEN_WIDTH);
 	emu->core->reset(emu->core);
@@ -371,6 +378,18 @@ static void* emuThreadMain(void* arg) {
 		audio_backend_start(emu->audio);
 		audioOk = true;
 		atomic_store(&emu->audioRate, deviceRate);
+		// One-shot: confirms the audio-driven 1.0x timing is set up right.
+		double ratio = coreRate ? (double) deviceRate / (double) coreRate : 0.0;
+		size_t ringCap = audio_backend_capacity(emu->audio);
+#ifdef __ANDROID__
+		__android_log_print(ANDROID_LOG_INFO, "gba.audio",
+				"device=%dHz core=%uHz ratio=%.4f ringCap=%zuframes chunk=%dframes",
+				deviceRate, coreRate, ratio, ringCap, AUDIO_CHUNK_FRAMES);
+#else
+		fprintf(stderr, "gba.audio: device=%dHz core=%uHz ratio=%.4f "
+				"ringCap=%zuframes chunk=%dframes\n",
+				deviceRate, coreRate, ratio, ringCap, AUDIO_CHUNK_FRAMES);
+#endif
 	}
 
 	bool prevAudioDriven = false;
@@ -408,8 +427,14 @@ static void* emuThreadMain(void* arg) {
 		drainCommands(emu);
 
 		emu->core->setKeys(emu->core, atomic_load(&emu->keys) & 0x3FF);
+		int64_t frameStart = nowNanos();
 		emu->core->runFrame(emu->core);
 		publishFrame(emu);
+		// Rolling average of the actual compute time per frame (µs). If this
+		// exceeds ~16700 the device is CPU-bound and can't hit full speed.
+		int computeUs = (int) ((nowNanos() - frameStart) / 1000);
+		int prevUs = atomic_load(&emu->frameMicros);
+		atomic_store(&emu->frameMicros, prevUs == 0 ? computeUs : (prevUs * 7 + computeUs) / 8);
 		atomic_store(&emu->frameCount, emu->core->frameCounter(emu->core));
 
 		float speed = atomic_load(&emu->speed);
@@ -849,4 +874,20 @@ uint32_t gba_frame_count(GbaEmu* emu) {
 
 int gba_audio_sample_rate(GbaEmu* emu) {
 	return emu ? atomic_load(&emu->audioRate) : 0;
+}
+
+int gba_audio_fill(GbaEmu* emu) {
+	return emu ? (int) audio_backend_fill(emu->audio) : 0;
+}
+
+int gba_audio_ring_frames(GbaEmu* emu) {
+	return emu ? (int) audio_backend_capacity(emu->audio) : 0;
+}
+
+int gba_audio_underruns(GbaEmu* emu) {
+	return emu ? (int) audio_backend_underruns(emu->audio) : 0;
+}
+
+int gba_frame_micros(GbaEmu* emu) {
+	return emu ? atomic_load(&emu->frameMicros) : 0;
 }

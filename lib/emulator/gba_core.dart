@@ -125,6 +125,10 @@ class _Bindings {
         gameTitle = lib.lookupFunction<_TitleC, _TitleC>('gba_game_title'),
         frameCount = lib.lookupFunction<_FrameCountC, _IntEmu>('gba_frame_count'),
         audioSampleRate = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_audio_sample_rate'),
+        audioFill = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_audio_fill'),
+        audioRingFrames = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_audio_ring_frames'),
+        audioUnderruns = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_audio_underruns'),
+        frameMicros = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_frame_micros'),
         applyPatch = lib.lookupFunction<_ApplyPatchC, _ApplyPatch>('gba_apply_patch');
 
   final _CreateC create;
@@ -145,7 +149,36 @@ class _Bindings {
   final _TitleC gameTitle;
   final _IntEmu frameCount;
   final _IntEmu audioSampleRate;
+  final _IntEmu audioFill;
+  final _IntEmu audioRingFrames;
+  final _IntEmu audioUnderruns;
+  final _IntEmu frameMicros;
   final _ApplyPatch applyPatch;
+}
+
+/// A snapshot of emulation performance for the on-screen overlay.
+class PerfStats {
+  const PerfStats({
+    required this.fps,
+    required this.audioFill,
+    required this.audioRingFrames,
+    required this.underruns,
+    required this.frameMicros,
+  });
+
+  final double fps; // emulated frames/second over the last sample window
+  final int audioFill; // audio frames currently queued
+  final int audioRingFrames; // audio ring capacity, in frames
+  final int underruns; // cumulative audio underruns
+  final int frameMicros; // average emulation compute time per frame
+
+  /// GBA target refresh rate.
+  static const double targetFps = GbaCore.framesPerSecond;
+
+  double get speedPercent => fps / targetFps * 100;
+  double get bufferPercent =>
+      audioRingFrames > 0 ? audioFill / audioRingFrames * 100 : 0;
+  double get frameMillis => frameMicros / 1000.0;
 }
 
 final _Bindings _bindings = _Bindings(_openBridge());
@@ -249,6 +282,10 @@ class GbaCore {
   String get title => _bindings.gameTitle(_check()).toDartString();
   int get frameCount => _bindings.frameCount(_check());
   int get audioSampleRate => _bindings.audioSampleRate(_check());
+  int get audioFill => _bindings.audioFill(_check());
+  int get audioRingFrames => _bindings.audioRingFrames(_check());
+  int get audioUnderruns => _bindings.audioUnderruns(_check());
+  int get frameMicros => _bindings.frameMicros(_check());
 
   void dispose() {
     if (_disposed) return;

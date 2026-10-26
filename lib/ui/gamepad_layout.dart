@@ -500,6 +500,7 @@ class LayoutSettings {
     this.themeMode = AppThemeMode.dark,
     this.accent = Accent.orange,
     this.ffSpeedIndex = 1,
+    this.showSpeed = false,
   });
 
   GamepadLayout? portraitCustom;
@@ -512,6 +513,9 @@ class LayoutSettings {
 
   /// Index into the fast-forward speed options (2x/3x/4x/max); the default is 3x.
   int ffSpeedIndex;
+
+  /// Show the on-screen emulation performance overlay (FPS / speed / audio).
+  bool showSpeed;
 
   static const int schemaVersion = 4;
 
@@ -553,6 +557,7 @@ class LayoutSettings {
         'themeMode': themeMode.name,
         'accent': accent.name,
         'ffSpeedIndex': ffSpeedIndex,
+        'showSpeed': showSpeed,
         'portrait': portraitCustom?.toJson(),
         'landscape': landscapeCustom?.toJson(),
       };
@@ -569,6 +574,7 @@ class LayoutSettings {
     final themeMode = AppThemeMode.byName(json['themeMode'] as String?);
     final accent = Accent.byName(json['accent'] as String?);
     final ffSpeedIndex = ((json['ffSpeedIndex'] as num?)?.toInt() ?? 1).clamp(0, 3);
+    final showSpeed = json['showSpeed'] as bool? ?? false;
 
     GamepadLayout? layoutAt(String key) {
       final v = json[key];
@@ -585,6 +591,7 @@ class LayoutSettings {
         themeMode: themeMode,
         accent: accent,
         ffSpeedIndex: ffSpeedIndex,
+        showSpeed: showSpeed,
       );
     }
 
@@ -608,6 +615,7 @@ class LayoutSettings {
       themeMode: themeMode,
       accent: accent,
       ffSpeedIndex: ffSpeedIndex,
+      showSpeed: showSpeed,
     );
   }
 }

@@ -67,6 +67,8 @@ public:
 
 	int rate() const { return rate_; }
 	PcmRing* ring() { return &ring_; }
+	size_t fill() { return pcm_ring_available(&ring_); }
+	unsigned underruns() const { return underruns_.load(std::memory_order_relaxed); }
 
 	// --- Oboe callbacks -------------------------------------------------------
 	oboe::DataCallbackResult onAudioReady(oboe::AudioStream*, void* audioData,
@@ -74,6 +76,7 @@ public:
 		int16_t* out = static_cast<int16_t*>(audioData);
 		size_t got = pcm_ring_read(&ring_, out, (size_t) numFrames);
 		if (got < (size_t) numFrames) {
+			underruns_.fetch_add(1, std::memory_order_relaxed);
 			fillUnderrun(out, got, (size_t) numFrames);
 		} else {
 			std::memcpy(lastFrame_, &out[(got - 1) * channels_],
@@ -143,6 +146,7 @@ private:
 	unsigned channels_ = 2;
 	int preferredRate_ = 0;
 	std::atomic<int> rate_{0};
+	std::atomic<unsigned> underruns_{0};
 	bool started_ = false;
 	int16_t lastFrame_[8] = {0};
 	std::shared_ptr<oboe::AudioStream> stream_;
@@ -213,6 +217,14 @@ void audio_backend_flush(AudioBackend* ab) {
 	if (ab) {
 		pcm_ring_clear(ab->impl.ring());
 	}
+}
+
+size_t audio_backend_fill(AudioBackend* ab) {
+	return ab ? ab->impl.fill() : 0;
+}
+
+unsigned audio_backend_underruns(AudioBackend* ab) {
+	return ab ? ab->impl.underruns() : 0;
 }
 
 } // extern "C"

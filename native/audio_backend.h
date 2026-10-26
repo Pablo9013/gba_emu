@@ -47,6 +47,10 @@ size_t audio_backend_write(AudioBackend* ab, const int16_t* frames, size_t count
 size_t audio_backend_wait_space(AudioBackend* ab, size_t min_free, int timeout_ms);
 void audio_backend_flush(AudioBackend* ab);                  // drop queued audio
 
+// Stats for the on-screen performance overlay.
+size_t audio_backend_fill(AudioBackend* ab);                 // frames currently queued
+unsigned audio_backend_underruns(AudioBackend* ab);          // cumulative underrun count
+
 #ifdef __cplusplus
 }
 #endif

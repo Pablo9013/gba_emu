@@ -11,6 +11,7 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <time.h>
 
 #define NULL_DEFAULT_RATE 48000
@@ -21,29 +22,39 @@ struct AudioBackend {
 	int rate;
 	unsigned channels;
 	atomic_bool running;
+	atomic_uint underruns;
 	pthread_t consumer;
 	bool have_thread;
 };
 
-static void sleep_ms(long ms) {
-	struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
-	nanosleep(&ts, NULL);
-}
-
-// Drains ~10 ms of audio every ~10 ms, mimicking a device consuming at `rate`.
+// Drains `rate` frames per wall-clock second, mimicking a real device. Uses an
+// absolute 10 ms deadline (clock_nanosleep) so there is no cumulative drift —
+// important for the timing test, which counts frames over 10 real seconds.
 static void* consumer_main(void* arg) {
 	AudioBackend* ab = (AudioBackend*) arg;
-	const size_t chunk = (size_t) (ab->rate / 100); // 10 ms worth
+	const double framesPer10ms = ab->rate / 100.0;
+	double carry = 0.0;
 	int16_t scratch[1024 * 2];
+	struct timespec next;
+	clock_gettime(CLOCK_MONOTONIC, &next);
 	while (atomic_load(&ab->running)) {
-		size_t left = chunk;
+		next.tv_nsec += 10 * 1000000L;
+		while (next.tv_nsec >= 1000000000L) {
+			next.tv_nsec -= 1000000000L;
+			++next.tv_sec;
+		}
+		clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+		carry += framesPer10ms;
+		size_t left = (size_t) carry;
+		carry -= (double) left;
 		while (left > 0) {
 			size_t want = left < 1024 ? left : 1024;
 			size_t got = pcm_ring_read(&ab->ring, scratch, want);
-			left -= want; // advance even on underrun (device would output silence)
-			(void) got;
+			if (got < want) {
+				atomic_fetch_add(&ab->underruns, 1); // device would output silence
+			}
+			left -= want;
 		}
-		sleep_ms(10);
 	}
 	return NULL;
 }
@@ -65,7 +76,14 @@ int audio_backend_open(AudioBackend* ab, int preferred_rate, unsigned channels) 
 	if (!ab) {
 		return -1;
 	}
-	ab->rate = preferred_rate > 0 ? preferred_rate : NULL_DEFAULT_RATE;
+	// GBA_NULL_RATE lets tests exercise the pacing at different device rates.
+	int fallback = NULL_DEFAULT_RATE;
+	const char* env = getenv("GBA_NULL_RATE");
+	if (env) {
+		int r = atoi(env);
+		if (r > 0) fallback = r;
+	}
+	ab->rate = preferred_rate > 0 ? preferred_rate : fallback;
 	ab->channels = channels;
 	if (!pcm_ring_init(&ab->ring, RING_FRAMES, channels)) {
 		return -1;
@@ -126,4 +144,12 @@ void audio_backend_flush(AudioBackend* ab) {
 	if (ab) {
 		pcm_ring_clear(&ab->ring);
 	}
+}
+
+size_t audio_backend_fill(AudioBackend* ab) {
+	return ab ? pcm_ring_available(&ab->ring) : 0;
+}
+
+unsigned audio_backend_underruns(AudioBackend* ab) {
+	return ab ? atomic_load(&ab->underruns) : 0;
 }
