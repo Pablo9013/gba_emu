@@ -2,8 +2,14 @@
 // draining at 48 kHz and at 44.1 kHz, the core must run ~59.73 frames/second
 // (597 ± 3 over 10 real seconds) regardless of the device sample rate.
 //
+// If a second ROM is given it is also checked. Pass the --soundbias variant
+// (a ROM that raises the GBA audio rate to 65536 Hz at boot, like FireRed) to
+// guard the runtime rate-change path: if the resampler's source rate is left
+// stale the core emits 2x the samples per frame and 1.0x pacing drops to ~30
+// fps (~300 frames), so this variant must still measure 597 ± 3.
+//
 // Build: cmake -S native -B build -DGBA_BRIDGE_TESTS=ON && build the target.
-// Run:   ./bridge_timing_test test.gba
+// Run:   ./bridge_timing_test test.gba [test_soundbias.gba]
 
 #include "../gba_bridge.h"
 
@@ -25,7 +31,7 @@ static double now_s(void) {
 }
 
 // Runs the ROM at the given device rate for 10 s and checks the frame count.
-static void check_rate(const char* rom, int rate) {
+static void check_rate(const char* label, const char* rom, int rate) {
 	char buf[32];
 	snprintf(buf, sizeof(buf), "%d", rate);
 	setenv("GBA_NULL_RATE", buf, 1);
@@ -55,18 +61,24 @@ static void check_rate(const char* rom, int rate) {
 	double fps = frames / elapsed;
 	int ok = frames >= 594 && frames <= 600; // 597 ± 3
 	if (!ok) ++failures;
-	printf("  %s rate=%dHz (dev=%dHz): %d frames in %.2fs = %.2f fps "
+	printf("  %s %-9s rate=%dHz (dev=%dHz): %d frames in %.2fs = %.2f fps "
 			"(want 597+/-3), underruns=%d, compute=%dus/frame\n",
-			ok ? "ok  " : "FAIL", rate, dev, frames, elapsed, fps, underruns, computeUs);
+			ok ? "ok  " : "FAIL", label, rate, dev, frames, elapsed, fps, underruns, computeUs);
 }
 
 int main(int argc, char** argv) {
 	if (argc < 2) {
-		fprintf(stderr, "usage: %s test.gba\n", argv[0]);
+		fprintf(stderr, "usage: %s test.gba [test_soundbias.gba]\n", argv[0]);
 		return 2;
 	}
-	check_rate(argv[1], 48000);
-	check_rate(argv[1], 44100);
+	check_rate("baseline", argv[1], 48000);
+	check_rate("baseline", argv[1], 44100);
+	if (argc >= 3) {
+		// A game that raises the audio rate at runtime (65536 Hz) must still
+		// pace to full speed — i.e. the resampler source rate is kept in sync.
+		check_rate("soundbias", argv[2], 48000);
+		check_rate("soundbias", argv[2], 44100);
+	}
 	printf(failures ? "\n%d check(s) failed\n" : "\nall checks passed\n", failures);
 	return failures ? 1 : 0;
 }

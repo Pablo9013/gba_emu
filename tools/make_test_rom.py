@@ -8,7 +8,13 @@ The ROM switches to video mode 3 and fills the screen with:
 It exercises the CPU, the display and the keypad, which is enough to check
 that the native bridge, rendering and touch input are wired correctly.
 
-Usage: python3 tools/make_test_rom.py test.gba
+With --soundbias it also writes SOUNDBIAS at boot to raise the GBA audio
+sample rate to 65536 Hz (resolution 1), the way Pokémon FireRed and other
+commercial games do. That variant is used by the timing test to guard against
+the resampler's source rate going stale on a runtime rate change (which
+otherwise throttles audio-driven 1.0x emulation to half speed).
+
+Usage: python3 tools/make_test_rom.py [--soundbias] test.gba
 """
 
 import struct
@@ -25,12 +31,19 @@ AL, EQ, NE = 0xE, 0x0, 0x1
 CODE = 0xC0  # code starts right after the 192-byte cartridge header
 
 
-def build() -> bytes:
-    code = [
+def build(soundbias: bool = False) -> bytes:
+    init = [
         0xE3A00301,  # mov   r0, #0x04000000      ; I/O base
         0xE3A01B01,  # mov   r1, #0x400           ; BG2 on
         0xE3811003,  # orr   r1, r1, #3           ; mode 3 (240x160 bitmap)
         0xE1C010B0,  # strh  r1, [r0]             ; DISPCNT
+    ]
+    if soundbias:
+        init += [
+            0xE3A07C42,  # mov   r7, #0x4200       ; SOUNDBIAS: resolution 1 + bias 0x200
+            0xE1C078B8,  # strh  r7, [r0, #0x88]   ; -> 65536 Hz audio (like FireRed)
+        ]
+    loop = [
         # loop:
         0xE2803F4C,  # add   r3, r0, #0x130       ; KEYINPUT
         0xE1D320B0,  # ldrh  r2, [r3]
@@ -46,10 +59,13 @@ def build() -> bytes:
         None,        # bne   fill
         None,        # b     loop
     ]
-    loop_at = CODE + 4 * 4
-    fill_at = CODE + 12 * 4
-    code[14] = branch(NE, CODE + 14 * 4, fill_at)
-    code[15] = branch(AL, CODE + 15 * 4, loop_at)
+    code = init + loop
+    loop_i = len(init)             # loop label: first instruction after init
+    fill_i = loop_i + 8            # fill label: 8 instructions into the loop
+    bne_i = loop_i + 10            # bne fill
+    b_i = loop_i + 11              # b   loop
+    code[bne_i] = branch(NE, CODE + bne_i * 4, CODE + fill_i * 4)
+    code[b_i] = branch(AL, CODE + b_i * 4, CODE + loop_i * 4)
 
     rom = bytearray(CODE)
     struct.pack_into("<I", rom, 0x00, branch(AL, 0, CODE))  # entry point
@@ -65,7 +81,10 @@ def build() -> bytes:
 
 
 if __name__ == "__main__":
-    out = sys.argv[1] if len(sys.argv) > 1 else "test.gba"
+    args = sys.argv[1:]
+    soundbias = "--soundbias" in args
+    args = [a for a in args if a != "--soundbias"]
+    out = args[0] if args else "test.gba"
     with open(out, "wb") as f:
-        f.write(build())
-    print(f"wrote {out}")
+        f.write(build(soundbias=soundbias))
+    print(f"wrote {out}{' (SOUNDBIAS 65536 Hz)' if soundbias else ''}")

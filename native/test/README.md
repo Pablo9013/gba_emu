@@ -33,6 +33,28 @@ wsl -e bash -lc '
 
 (Build under the WSL home, not `/tmp` — a stopped WSL distro clears `/tmp`.)
 
+## Timing test
+
+`timing_test.c` checks audio-driven 1.0x pacing: with the null backend draining
+at 48 kHz and 44.1 kHz, the core must run 597 ± 3 frames over 10 real seconds,
+regardless of device rate. Pass a second ROM built with `--soundbias` (it raises
+the GBA audio rate to 65536 Hz at boot, like Pokémon FireRed) to also guard the
+runtime rate-change path — if the resampler's source rate goes stale the core
+emits 2x the samples per frame and pacing drops to ~30 fps (~300 frames).
+
+```bash
+python3 tools/make_test_rom.py ~/test.gba
+python3 tools/make_test_rom.py --soundbias ~/test_sb.gba
+
+cmake -S native -B build-test -DGBA_BRIDGE_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-test --target bridge_timing_test -j"$(nproc)"
+
+./build-test/bridge_timing_test ~/test.gba ~/test_sb.gba   # "all checks passed"
+```
+
+Takes ~42 s (four 10 s runs). The `soundbias` lines must report ~597 frames; a
+regression that leaves the source rate stale shows them at ~300.
+
 ## Sanitizers
 
 The test is designed for AddressSanitizer / UBSan / ThreadSanitizer. Add the
