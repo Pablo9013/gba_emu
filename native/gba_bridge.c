@@ -447,6 +447,17 @@ static void* emuThreadMain(void* arg) {
 				audio_backend_flush(emu->audio);
 				mAudioBufferClear(&emu->resampleDest);
 			}
+			// Games can raise the GBA audio rate at runtime via SOUNDBIAS (e.g.
+			// Pokémon FireRed switches to 65536 Hz at boot). If the resampler's
+			// source rate is left at the power-on 32768 Hz it emits ~2x the
+			// samples per frame, and audio-driven pacing then runs the whole
+			// emulator at half speed. Keep the source rate in sync.
+			unsigned nowRate = emu->core->audioSampleRate(emu->core);
+			if (nowRate > 0 && nowRate != coreRate) {
+				coreRate = nowRate;
+				mAudioResamplerSetSource(&emu->resampler,
+						emu->core->getAudioBuffer(emu->core), coreRate, true);
+			}
 			pumpAudio(emu);
 		} else {
 			// Fast-forward / unthrottled / no audio: discard audio (mute).
