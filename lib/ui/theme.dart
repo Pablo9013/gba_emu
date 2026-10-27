@@ -16,7 +16,8 @@ enum Accent {
   orange(Color(0xFFFF991C), Color(0xFFFFD9A8), Color(0xFFA85A00)),
   green(Color(0xFF3DDC84), Color(0xFFBDF3D3), Color(0xFF1B7F45)),
   red(Color(0xFFFF5A5F), Color(0xFFFFC9CB), Color(0xFFC0262C)),
-  purple(Color(0xFFB98CFF), Color(0xFFE3D3FF), Color(0xFF6B3FC4));
+  purple(Color(0xFFB98CFF), Color(0xFFE3D3FF), Color(0xFF6B3FC4)),
+  pink(Color(0xFFFF5CA8), Color(0xFFFFD1E6), Color(0xFFB02566));
 
   const Accent(this.main, this.tint, this.deep);
   final Color main;
@@ -28,6 +29,7 @@ enum Accent {
         Accent.green => 'Green',
         Accent.red => 'Red',
         Accent.purple => 'Purple',
+        Accent.pink => 'Pink',
       };
 
   static Accent byName(String? name) =>

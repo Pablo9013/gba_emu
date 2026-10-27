@@ -97,8 +97,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 18),
           Text('Accent colour', style: nunito(14, FontWeight.w800, c.secondary)),
           const SizedBox(height: 12),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            runSpacing: 12,
             children: [for (final a in Accent.values) _accentCircle(c, a)],
           ),
           const SizedBox(height: 18),
