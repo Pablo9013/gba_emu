@@ -389,9 +389,14 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _core.pause();
     await showModalBottomSheet<void>(
       context: context,
+      // Scroll-controlled so the sheet sizes to its content (all items visible
+      // in portrait) and scrolls instead of clipping when the list is taller
+      // than the screen (e.g. landscape). A plain Column clipped the last items.
+      isScrollControlled: true,
       builder: (context) => StatefulBuilder(
         builder: (context, setSheet) => SafeArea(
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
+          child: SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
             ListTile(
               leading: const Icon(Icons.bookmarks_outlined),
               title: const Text('Save states'),
@@ -472,6 +477,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
               },
             ),
           ]),
+          ),
         ),
       ),
     );
