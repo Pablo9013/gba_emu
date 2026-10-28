@@ -1,7 +1,9 @@
 name: gba_emu
 description: Game Boy Advance emulator built on the mGBA core. White Bull Studio.
 publish_to: "none"
-version: 0.6.1+1
+# Build number (the +N) must strictly increase on every Play upload; see
+# README "Versioning". Version name is the user-facing x.y.z.
+version: 1.0.0+1
 
 environment:
   sdk: ^3.6.0 # Flutter 3.27+ (uses Color.withValues)
@@ -19,6 +21,7 @@ dev_dependencies:
     sdk: flutter
   flutter_lints: ^4.0.0
   path_provider_platform_interface: ^2.1.0 # golden tests mock the docs dir
+  flutter_native_splash: ^2.4.0 # generates the launch screen (run: dart run flutter_native_splash:create)
 
 flutter:
   uses-material-design: true
@@ -38,3 +41,22 @@ flutter:
     - family: Nunito
       fonts:
         - asset: assets/fonts/Nunito.ttf
+
+# Launch screen. Regenerate after changing the icon with:
+#   dart run flutter_native_splash:create
+# Black background with the app icon centered; the Android 12+ SplashScreen API
+# and the pre-12 windowBackground are both generated so there's no white flash.
+flutter_native_splash:
+  color: "#000000"
+  color_dark: "#000000"
+  image: assets/splash/icon.png
+  android_12:
+    image: assets/splash/icon.png
+    color: "#000000"
+    color_dark: "#000000"
+    icon_background_color: "#000000"
+    icon_background_color_dark: "#000000"
+  android: true
+  ios: false
+  web: false
+  fullscreen: true

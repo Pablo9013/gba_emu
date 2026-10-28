@@ -1,4 +1,8 @@
-# GBA Emu — v0.6 (in progress)
+# GBA Bull Emulator — v1.0 (closed testing)
+
+By White Bull Studio. A GBA emulator for Android, built in Flutter on top of the
+mGBA core. Package `com.whitebullstudio.gbabullemulator`. No games are included —
+use your own legally obtained ROMs.
 
 Flutter app on top of the mGBA core. **v0.1** (shipped): import a ROM, play,
 battery saves, touch controls, save-state slots, fast-forward, reset.
@@ -201,6 +205,65 @@ flutter run --release                       # use release for real speed
 Import `test.gba`: the screen is **red**, and turns **green while you hold A**. That proves the core, rendering and touch input are connected. Then try a game you own.
 
 Use `--release` (or `--profile`) when judging speed. Debug builds of Dart are much slower.
+
+## App identity (permanent)
+
+- **applicationId / namespace:** `com.whitebullstudio.gbabullemulator`. This is
+  the Play Store identity and **can never change** after the first upload. The
+  Kotlin package matches it. (The Dart package stays `gba_emu`; the input
+  EventChannel name `gba_emu/input` is an internal Dart↔Kotlin contract and is
+  intentionally left as-is.)
+- **Names:** launcher icon label **GBA Bull** (short, so Android doesn't
+  truncate it under the icon); the full product name **GBA Bull Emulator** is
+  used in the library header, the About page, and the recents / task switcher
+  (set via `setTaskDescription` in `MainActivity`).
+
+## Versioning
+
+`pubspec.yaml` holds `version: x.y.z+BUILD`. `x.y.z` is the user-facing version
+name; `BUILD` (the `+N`) is the Android `versionCode`. **`BUILD` must strictly
+increase on every upload to Google Play** — Play rejects a bundle whose
+versionCode it has seen before. The version name can repeat or go backwards;
+only `BUILD` is load-bearing. Bump `BUILD` by 1 for each build you upload
+(1.0.0+1 → 1.0.0+2 → 1.0.1+3 …). `flutter build appbundle` reads both from
+pubspec; for split APKs Flutter adds `1000 * ABI` to the versionCode, which
+still only increases.
+
+## Release signing
+
+Release builds are signed with an **upload key** whose keystore and passwords
+live in `android/key.properties` — **git-ignored, never committed** (along with
+`*.jks`). When the file is absent (fresh checkout, CI without the secret) the
+build falls back to the debug key so `flutter run --release` still works.
+
+Create the keystore once (keep the `.jks` and passwords somewhere safe — losing
+them means you can't update the app unless you enrol in Play App Signing key
+reset):
+
+```bash
+keytool -genkey -v -keystore upload-keystore.jks \
+  -keyalg RSA -keysize 2048 -validity 10000 -alias upload
+```
+
+Then create `android/key.properties` (not committed):
+
+```properties
+storePassword=<the store password you chose>
+keyPassword=<the key password you chose>
+keyAlias=upload
+storeFile=/absolute/path/to/upload-keystore.jks
+```
+
+Build the bundle for the Play closed/production track:
+
+```bash
+flutter build appbundle --release
+# -> build/app/outputs/bundle/release/app-release.aab
+```
+
+The bundle targets **API 36** (Google Play's requirement for new apps as of the
+31 Aug 2026 deadline), ships `arm64-v8a`, `armeabi-v7a` and `x86_64`, and keeps
+the 16 KB page-size link flag (`native/CMakeLists.txt`) for Android 15+ devices.
 
 ## Test the bridge on your computer (Linux/macOS)
 

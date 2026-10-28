@@ -45,6 +45,12 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 
+# Release signing secrets — NEVER commit the upload keystore or its passwords.
+# See README "Release signing" for how to create key.properties locally.
+/android/key.properties
+*.jks
+*.keystore
+
 # Widget Preview related
 .widget_preview/
 

@@ -18,8 +18,9 @@ import 'ui/settings_screen.dart';
 import 'ui/theme.dart';
 import 'ui/widgets.dart';
 
-/// Working title. Shown in the header and on the About / licenses page.
-const String appName = 'GBA Emu';
+/// Product name. Shown in the header, the task switcher and the About page.
+/// The Android launcher icon uses the shorter "GBA Bull" (see AndroidManifest).
+const String appName = 'GBA Bull Emulator';
 
 /// Keep in sync with pubspec `version`.
 const String appVersion = 'v0.6.1';
@@ -337,9 +338,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
       context: context,
       applicationName: appName,
       applicationVersion: appVersion,
-      applicationLegalese: 'Built on the mGBA emulator core, used under the '
+      applicationLegalese: 'by White Bull Studio\n\n'
+          'Built on the mGBA emulator core, used under the '
           'Mozilla Public License 2.0.\n'
           'mGBA source: https://github.com/mgba-emu/mgba\n\n'
+          'Fonts: Fredoka and Nunito, under the SIL Open Font License.\n\n'
           'See the licences below for full terms.',
     );
   }
@@ -467,7 +470,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
               children: [
                 Text('Hey, ready to play?', style: nunito(15, FontWeight.w700, c.secondary)),
                 const SizedBox(height: 2),
-                Text(appName, style: fredoka(30, FontWeight.w700, c.text)),
+                // Long product name: wrap to at most two lines (never overflow)
+                // on a 320 dp screen at large text scales.
+                Text(appName,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: fredoka(30, FontWeight.w700, c.text)),
               ],
             ),
           ),

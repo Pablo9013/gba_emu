@@ -1,5 +1,7 @@
-package com.whitebullstudio.gba_emu
+package com.whitebullstudio.gbabullemulator
 
+import android.app.ActivityManager
+import android.os.Bundle
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -25,6 +27,14 @@ class MainActivity : FlutterActivity() {
         MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_RTRIGGER,
         MotionEvent.AXIS_GAS, MotionEvent.AXIS_BRAKE,
     )
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // The launcher icon is labelled "GBA Bull" (short, so Android doesn't
+        // truncate it); use the full name in the recents / task switcher.
+        @Suppress("DEPRECATION")
+        setTaskDescription(ActivityManager.TaskDescription("GBA Bull Emulator"))
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)

@@ -1,11 +1,25 @@
+import java.util.Properties
+import java.io.FileInputStream
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// Upload-key signing. The keystore and its passwords live in android/key.properties
+// (git-ignored, never committed). When the file is absent — e.g. a fresh checkout or
+// CI without the secret — we fall back to debug signing so `flutter run --release`
+// still works. See README "Release signing" for the keytool command.
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+val hasReleaseSigning = keystorePropertiesFile.exists()
+if (hasReleaseSigning) {
+    keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+}
+
 android {
-    namespace = "com.whitebullstudio.gba_emu"
+    namespace = "com.whitebullstudio.gbabullemulator"
     // Raised to 36: file_picker and other plugins require compiling against API 36+.
     compileSdk = 36
     // Pinned to an NDK version installed on this machine (SDK Manager → SDK Tools).
@@ -31,12 +45,12 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.whitebullstudio.gba_emu"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
+        // Permanent Play identity — must never change after the first upload.
+        applicationId = "com.whitebullstudio.gbabullemulator"
         minSdk = 24 // required by the native mGBA bridge
-        targetSdk = flutter.targetSdkVersion
+        // Google Play requires new apps to target API 36 (Android 16) as of the
+        // 31 Aug 2026 deadline. compileSdk is 36 to match.
+        targetSdk = 36
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
@@ -47,19 +61,31 @@ android {
                 arguments += "-DANDROID_STL=c++_shared"
             }
         }
-        // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
-        // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
-        // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
-        // flag during build.
+        // Version name + monotonically increasing build number come from
+        // pubspec.yaml (version: x.y.z+BUILD). See README "Versioning".
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        create("release") {
+            if (hasReleaseSigning) {
+                keyAlias = keystoreProperties["keyAlias"] as String
+                keyPassword = keystoreProperties["keyPassword"] as String
+                storeFile = (keystoreProperties["storeFile"] as String?)?.let { file(it) }
+                storePassword = keystoreProperties["storePassword"] as String
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                // Fall back to debug keys so release builds still run locally.
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }
