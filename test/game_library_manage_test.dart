@@ -4,6 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:gba_emu/emulator/game_library.dart';
 import 'package:path/path.dart' as p;
 
+import 'fake_library.dart';
+
 void main() {
   late Directory tmp;
   late GameLibrary lib;
@@ -17,114 +19,102 @@ void main() {
     if (await tmp.exists()) await tmp.delete(recursive: true);
   });
 
-  // Creates a full set of files for a game and returns its GameFiles.
-  Future<GameFiles> makeGame(String name, {int romByte = 0xAA}) async {
-    final rom = File(p.join(tmp.path, 'roms', '$name.gba'));
-    await rom.writeAsBytes([romByte]);
-    final game = lib.filesFor(rom);
+  // Imports a game (content-hashed id) and fills in a save, a state slot + its
+  // thumbnail, and a cheats file, all under the game's id.
+  Future<GameFiles> makeGame(String name) async {
+    final game = await addGame(lib, name);
     await game.save.parent.create(recursive: true);
     await game.save.writeAsBytes([1, 2, 3]);
+    await game.states.ensureDir();
     await game.states.stateFile(1).writeAsBytes([4, 5]);
     await game.states.thumbnailFile(1).writeAsBytes([6]);
-    final cheats = File(p.join(tmp.path, 'cheats', '$name.json'));
-    await cheats.parent.create(recursive: true);
-    await cheats.writeAsString('{"version":1,"cheats":[]}');
+    await game.cheatsFile.parent.create(recursive: true);
+    await game.cheatsFile.writeAsString('{"version":1,"cheats":[]}');
     return game;
   }
 
-  List<File> associated(String name) => [
-        File(p.join(tmp.path, 'roms', '$name.gba')),
-        File(p.join(tmp.path, 'saves', '$name.sav')),
-        File(p.join(tmp.path, 'states', '$name.ss1')),
-        File(p.join(tmp.path, 'states', '$name.ss1.png')),
-        File(p.join(tmp.path, 'cheats', '$name.json')),
+  List<File> associated(GameFiles g) => [
+        g.rom,
+        g.save,
+        g.states.stateFile(1),
+        g.states.thumbnailFile(1),
+        g.cheatsFile,
       ];
 
   group('delete', () {
-    test('removes the ROM and every associated file', () async {
+    test('removes the ROM and every associated file + the index entry', () async {
       final game = await makeGame('Game A');
-      for (final f in associated('Game A')) {
+      for (final f in associated(game)) {
         expect(f.existsSync(), isTrue, reason: '${f.path} should exist first');
       }
       await lib.delete(game);
-      for (final f in associated('Game A')) {
+      for (final f in associated(game)) {
         expect(f.existsSync(), isFalse, reason: '${f.path} should be gone');
       }
+      expect(lib.gameById(game.id), isNull);
+      expect((await lib.list()).any((g) => g.id == game.id), isFalse);
     });
 
     test('leaves other games untouched (e.g. a patched entry)', () async {
       final base = await makeGame('Base');
-      await makeGame('Base (hack)'); // a patched entry is just another game
+      final hack = await addPatched(lib, base, 'Base (hack)');
+      await hack.states.ensureDir();
+      await hack.states.stateFile(1).writeAsBytes([9]);
+
       await lib.delete(base);
-      for (final f in associated('Base')) {
+      for (final f in associated(base)) {
         expect(f.existsSync(), isFalse);
       }
-      for (final f in associated('Base (hack)')) {
-        expect(f.existsSync(), isTrue, reason: 'patched entry must survive');
-      }
+      expect(hack.rom.existsSync(), isTrue, reason: 'patched ROM must survive');
+      expect(hack.states.stateFile(1).existsSync(), isTrue);
+      expect(lib.gameById(hack.id), isNotNull);
     });
 
     test('is a no-op when files are already gone', () async {
       final game = await makeGame('Gone');
       await lib.delete(game);
       await lib.delete(game); // should not throw
-      expect(associated('Gone').every((f) => !f.existsSync()), isTrue);
+      expect(associated(game).every((f) => !f.existsSync()), isTrue);
     });
   });
 
-  group('rename', () {
-    test('moves every associated file and keeps them attached', () async {
-      await makeGame('Old Name', romByte: 0x11);
-      final game = lib.filesFor(File(p.join(tmp.path, 'roms', 'Old Name.gba')));
+  group('rename (display name only)', () {
+    test('changes the name but keeps the id and all files in place', () async {
+      final game = await makeGame('Old Name');
+      final romPath = game.rom.path;
+      final savePath = game.save.path;
 
       final renamed = await lib.rename(game, 'New Name');
       expect(renamed, isNotNull);
       expect(renamed!.name, 'New Name');
+      expect(renamed.id, game.id, reason: 'identity is content-based, unchanged');
 
-      // Old files gone, new files present with preserved content.
-      for (final f in associated('Old Name')) {
-        expect(f.existsSync(), isFalse, reason: '${f.path} should be moved');
-      }
-      for (final f in associated('New Name')) {
-        expect(f.existsSync(), isTrue, reason: '${f.path} should exist');
-      }
-      expect(renamed.rom.readAsBytesSync(), [0x11]);
+      // Nothing moved: same id-keyed paths, same content.
+      expect(renamed.rom.path, romPath);
+      expect(renamed.save.path, savePath);
       expect(renamed.save.readAsBytesSync(), [1, 2, 3]);
-      // The resolved GameFiles points at the moved save/states/cheats.
-      expect(renamed.save.path, p.join(tmp.path, 'saves', 'New Name.sav'));
       expect(renamed.states.stateFile(1).readAsBytesSync(), [4, 5]);
+
+      // The index reflects the new name.
+      expect(lib.gameById(game.id)!.name, 'New Name');
     });
 
-    test('a patched entry renames without touching its base', () async {
-      await makeGame('Base');
-      await makeGame('Hack');
-      final hack = lib.filesFor(File(p.join(tmp.path, 'roms', 'Hack.gba')));
-      await lib.rename(hack, 'Hack v2');
-      expect(associated('Hack v2').every((f) => f.existsSync()), isTrue);
-      expect(associated('Base').every((f) => f.existsSync()), isTrue);
-    });
-
-    test('refuses a name already taken by another game', () async {
+    test('allows a name already used by another game (id is identity)', () async {
       await makeGame('A');
-      await makeGame('B');
-      final a = lib.filesFor(File(p.join(tmp.path, 'roms', 'A.gba')));
-      final result = await lib.rename(a, 'B');
-      expect(result, isNull);
-      // A's files are untouched.
-      expect(associated('A').every((f) => f.existsSync()), isTrue);
+      final b = await makeGame('B');
+      final r = await lib.rename(b, 'A');
+      expect(r, isNotNull);
+      expect(r!.name, 'A');
+      // Two distinct games may now share the display name "A".
+      final names = (await lib.list()).map((g) => g.name).toList();
+      expect(names.where((n) => n == 'A').length, 2);
     });
 
     test('empty / whitespace name returns null', () async {
       final game = await makeGame('Keep');
       expect(await lib.rename(game, '   '), isNull);
       expect(await lib.rename(game, '.gba'), isNull);
-    });
-
-    test('renaming to the same name is a no-op', () async {
-      final game = await makeGame('Same');
-      final r = await lib.rename(game, 'Same');
-      expect(r!.name, 'Same');
-      expect(associated('Same').every((f) => f.existsSync()), isTrue);
+      expect(lib.gameById(game.id)!.name, 'Keep');
     });
   });
 

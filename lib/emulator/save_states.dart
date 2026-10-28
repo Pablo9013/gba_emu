@@ -31,10 +31,10 @@ class SlotInfo {
 }
 
 class SaveStateManager {
-  SaveStateManager({required this.stateDir, required this.gameName});
+  SaveStateManager({required this.stateDir});
 
+  /// The per-game state directory: gba/states/<game id>/.
   final Directory stateDir;
-  final String gameName;
 
   static const int autoSlot = 0;
   static const int manualSlots = 4;
@@ -43,12 +43,14 @@ class SaveStateManager {
   static List<int> get slotOrder =>
       [autoSlot, for (var i = 1; i <= manualSlots; i++) i];
 
-  /// The state file for [slot] (e.g. "Game.ss0" for auto, "Game.ss1"..).
-  File stateFile(int slot) => File(p.join(stateDir.path, '$gameName.ss$slot'));
+  /// The state file for [slot] ("0.ss" for auto, "1.ss".. inside [stateDir]).
+  File stateFile(int slot) => File(p.join(stateDir.path, '$slot.ss'));
 
   /// The thumbnail that sits next to the state file.
-  File thumbnailFile(int slot) =>
-      File(p.join(stateDir.path, '$gameName.ss$slot.png'));
+  File thumbnailFile(int slot) => File(p.join(stateDir.path, '$slot.png'));
+
+  /// Ensures the per-game state directory exists before a slot is written.
+  Future<void> ensureDir() => stateDir.create(recursive: true);
 
   Future<SlotInfo> slotInfo(int slot) async {
     final file = stateFile(slot);

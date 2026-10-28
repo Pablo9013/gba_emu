@@ -10,7 +10,7 @@ void main() {
 
   setUp(() async {
     tmp = await Directory.systemTemp.createTemp('gba_states_test');
-    mgr = SaveStateManager(stateDir: tmp, gameName: 'Test Game');
+    mgr = SaveStateManager(stateDir: tmp);
   });
 
   tearDown(() async {
@@ -23,11 +23,11 @@ void main() {
     expect(SaveStateManager.manualSlots, 4);
   });
 
-  test('state and thumbnail paths match the game name and slot', () {
-    expect(p.basename(mgr.stateFile(0).path), 'Test Game.ss0');
-    expect(p.basename(mgr.stateFile(3).path), 'Test Game.ss3');
-    expect(p.basename(mgr.thumbnailFile(0).path), 'Test Game.ss0.png');
-    expect(p.basename(mgr.thumbnailFile(3).path), 'Test Game.ss3.png');
+  test('state and thumbnail paths are named by slot inside the state dir', () {
+    expect(p.basename(mgr.stateFile(0).path), '0.ss');
+    expect(p.basename(mgr.stateFile(3).path), '3.ss');
+    expect(p.basename(mgr.thumbnailFile(0).path), '0.png');
+    expect(p.basename(mgr.thumbnailFile(3).path), '3.png');
   });
 
   test('a missing slot reports not-existing with no timestamp', () async {
@@ -74,8 +74,8 @@ void main() {
     expect(slots[4].exists, true);
   });
 
-  test('different games do not share slot files', () {
-    final other = SaveStateManager(stateDir: tmp, gameName: 'Other Game');
+  test('different games (different state dirs) do not share slot files', () {
+    final other = SaveStateManager(stateDir: Directory(p.join(tmp.path, 'other')));
     expect(mgr.stateFile(1).path, isNot(other.stateFile(1).path));
   });
 }

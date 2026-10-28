@@ -103,15 +103,16 @@ abstract class CheatStore {
   Future<void> write(String data);
 }
 
-/// Stores each game's cheats as JSON at {documents}/gba/cheats/{game}.json.
+/// Stores each game's cheats as JSON at {documents}/gba/cheats/<game id>.json,
+/// keyed by the ROM content id so cheats stay attached across renames/moves.
 class FileCheatStore implements CheatStore {
-  FileCheatStore(this.gameName);
+  FileCheatStore(this.gameId);
 
-  final String gameName;
+  final String gameId;
 
   Future<File> _file() async {
     final docs = await getApplicationDocumentsDirectory();
-    return File(p.join(docs.path, 'gba', 'cheats', '$gameName.json'));
+    return File(p.join(docs.path, 'gba', 'cheats', '$gameId.json'));
   }
 
   @override

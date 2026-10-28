@@ -87,7 +87,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   // Per-game cheats; the active codes are pushed to the core once loaded and
   // again whenever the list changes.
   late final CheatRepository _cheatRepo =
-      CheatRepository(FileCheatStore(widget.game.name));
+      CheatRepository(FileCheatStore(widget.game.id));
   CheatList? _cheats;
 
   // Pending state commands, by request id: (success message, failure message).
@@ -173,6 +173,9 @@ class _EmulatorScreenState extends State<EmulatorScreen>
 
   void _start() {
     final game = widget.game;
+    // Per-game state dir (gba/states/<id>/) must exist before the core writes
+    // the auto slot or we load one on Resume.
+    game.states.stateDir.createSync(recursive: true);
     if (!_core.loadRom(game.rom.path)) {
       _error = 'Could not load ${game.name}. Is it a valid .gba file?';
       return;

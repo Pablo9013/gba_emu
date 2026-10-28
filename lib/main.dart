@@ -148,9 +148,25 @@ class _LibraryScreenState extends State<LibraryScreen> {
       if (mounted) _snack('Pick a .gba file');
       return;
     }
-    final game = await _library!.import(path);
+    final res = await _library!.import(path);
     await _refresh();
-    if (mounted) _play(game);
+    if (!mounted) return;
+    switch (res.status) {
+      case ImportStatus.added:
+        _play(res.game);
+      case ImportStatus.reattached:
+        _snack('Found your saves for “${res.game.name}”');
+        _play(res.game);
+      case ImportStatus.duplicate:
+        final replace = await _confirm(
+          'Already in your library',
+          '“${res.game.name}” is already here. Replace the stored ROM file with '
+              'this copy? Your saves and states are kept either way.',
+          'Replace',
+        );
+        if (replace) await _library!.replaceStoredRom(res.game, path);
+        if (mounted) _play(res.game);
+    }
   }
 
   /// Applies an IPS/UPS/BPS romhack / translation patch to [game], adding the
@@ -172,7 +188,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
     await _refresh();
     if (!mounted) return;
     _snack(switch (patched.result) {
-      PatchResult.ok => 'Created “${patched.game!.name}” — tap it to play',
+      PatchResult.ok => patched.duplicate
+          ? '“${patched.game!.name}” is already in your library'
+          : 'Created “${patched.game!.name}” — tap it to play',
       PatchResult.mismatch =>
         'This patch is for a different version of the game.',
       PatchResult.failed =>
@@ -369,9 +387,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
       await widget.launchOverride!(game, resume: resume);
       return;
     }
+    final started = DateTime.now();
     await Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => EmulatorScreen(game: game, resume: resume),
     ));
+    // Record the session: last-played = now, add elapsed to play time.
+    await _library?.recordPlay(game, DateTime.now().difference(started));
     await widget.onReturnFromGame(); // pick up in-game setting changes
     await _refresh();
   }
@@ -397,8 +418,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
   void _rowTap(GameFiles game) =>
       game.states.hasAutoSave() ? _resume(game) : _play(game, resume: false);
 
-  // The most recently played/saved time for a game (newest state, else ROM).
+  // The most recently played time: the index's last-played if we have it, else
+  // the newest save-state, else the ROM's mtime.
   DateTime _lastPlayed(GameFiles g) {
+    if (g.lastPlayed != null) return g.lastPlayed!;
     DateTime? at;
     for (final slot in SaveStateManager.slotOrder) {
       final s = g.states.stateFile(slot);

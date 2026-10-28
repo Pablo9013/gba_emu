@@ -6,7 +6,6 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gba_emu/emulator/game_library.dart';
-import 'package:gba_emu/emulator/save_states.dart';
 import 'package:gba_emu/main.dart' show LibraryScreen;
 import 'package:gba_emu/ui/gamepad_layout.dart';
 import 'package:gba_emu/ui/theme.dart';
@@ -30,35 +29,31 @@ void main() {
     if (await docs.exists()) await docs.delete(recursive: true);
   });
 
-  Future<GameFiles> make(String name, {bool auto = false}) async {
-    final rom = File(p.join(docs.path, 'gba', 'roms', '$name.gba'));
-    await rom.writeAsBytes([0]);
-    final g = lib.filesFor(rom);
-    if (auto) await g.states.stateFile(SaveStateManager.autoSlot).writeAsBytes([1]);
-    return g;
-  }
+  Future<GameFiles> make(String name, {bool auto = false}) =>
+      addGame(lib, name, auto: auto);
 
   Future<void> pumpLib(WidgetTester tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    await tester.pumpWidget(MaterialApp(
-      debugShowCheckedModeBanner: false,
-      theme: buildTheme(AppThemeMode.dark, Accent.orange),
-      home: LibraryScreen(
-        settings: LayoutSettings(),
-        repo: LayoutRepository(FileLayoutStore()),
-        onSettingsChanged: () {},
-        onReturnFromGame: () async {},
-        launchOverride: (game, {required bool resume}) async =>
-            launches.add((name: game.name, resume: resume)),
-      ),
-    ));
-    // The library load has several dart:io awaits; pump inside runAsync so each
-    // continuation runs and the file I/O completes before we interact.
+    // The library load is a chain of dart:io awaits (open index, then an
+    // exists() per game). Mount AND pump inside runAsync so each continuation
+    // runs and the file I/O completes before we interact.
     await tester.runAsync(() async {
-      for (var i = 0; i < 8; i++) {
+      await tester.pumpWidget(MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: buildTheme(AppThemeMode.dark, Accent.orange),
+        home: LibraryScreen(
+          settings: LayoutSettings(),
+          repo: LayoutRepository(FileLayoutStore()),
+          onSettingsChanged: () {},
+          onReturnFromGame: () async {},
+          launchOverride: (game, {required bool resume}) async =>
+              launches.add((name: game.name, resume: resume)),
+        ),
+      ));
+      for (var i = 0; i < 20; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 40));
         await tester.pump();
       }

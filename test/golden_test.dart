@@ -10,7 +10,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gba_emu/emulator/game_library.dart';
-import 'package:gba_emu/emulator/save_states.dart';
 import 'package:gba_emu/main.dart' show LibraryScreen;
 import 'package:gba_emu/ui/gamepad.dart';
 import 'package:gba_emu/ui/gamepad_layout.dart';
@@ -19,6 +18,7 @@ import 'package:gba_emu/ui/theme.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
+import 'fake_library.dart';
 import 'test_fonts.dart';
 
 class _FakePaths extends PathProviderPlatform {
@@ -43,19 +43,10 @@ void main() {
     // A small fake library: a plain game, a patched game, and one with a
     // resumable auto state (drives the Jump-back-in card).
     final lib = await GameLibrary.openAt(Directory(p.join(tmp.path, 'gba')));
-    Future<GameFiles> make(String name, {bool patched = false, bool auto = false}) async {
-      final rom = File(p.join(tmp.path, 'gba', 'roms', '$name.gba'));
-      await rom.writeAsBytes([0]);
-      final g = lib.filesFor(rom);
-      if (patched) await g.patchMarker.writeAsString('');
-      if (auto) await g.states.stateFile(SaveStateManager.autoSlot).writeAsBytes([1]);
-      return g;
-    }
-
-    await make('Pocket Monsters Blue', auto: true);
+    await addGame(lib, 'Pocket Monsters Blue', auto: true);
     await Future<void>.delayed(const Duration(milliseconds: 20));
-    await make('Metroid Fusion');
-    await make('Zelda — Rocket Hack', patched: true);
+    final metroid = await addGame(lib, 'Metroid Fusion');
+    await addPatched(lib, metroid, 'Zelda — Rocket Hack');
   });
 
   tearDownAll(() async {

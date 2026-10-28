@@ -4,7 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:gba_emu/emulator/game_library.dart';
 import 'package:gba_emu/emulator/save_states.dart';
 import 'package:gba_emu/ui/relative_time.dart';
-import 'package:path/path.dart' as p;
+
+import 'fake_library.dart';
 
 void main() {
   group('searchGames (case- and accent-insensitive)', () {
@@ -15,8 +16,11 @@ void main() {
     setUp(() async {
       tmp = await Directory.systemTemp.createTemp('gba_search_test');
       lib = await GameLibrary.openAt(tmp);
-      GameFiles g(String name) => lib.filesFor(File(p.join(tmp.path, 'roms', '$name.gba')));
-      games = [g('Pokémon FireRed'), g('Metroid Fusion'), g('Golden Sun')];
+      games = [
+        await addGame(lib, 'Pokémon FireRed'),
+        await addGame(lib, 'Metroid Fusion'),
+        await addGame(lib, 'Golden Sun'),
+      ];
     });
     tearDown(() async => tmp.delete(recursive: true));
 
@@ -48,15 +52,8 @@ void main() {
     });
     tearDown(() async => tmp.delete(recursive: true));
 
-    Future<GameFiles> game(String name, {bool auto = false}) async {
-      final rom = File(p.join(tmp.path, 'roms', '$name.gba'));
-      await rom.writeAsBytes([0]);
-      final g = lib.filesFor(rom);
-      if (auto) {
-        await g.states.stateFile(SaveStateManager.autoSlot).writeAsBytes([1]);
-      }
-      return g;
-    }
+    Future<GameFiles> game(String name, {bool auto = false}) =>
+        addGame(lib, name, auto: auto);
 
     test('null when no game has an auto state', () async {
       final games = [await game('A'), await game('B')];
