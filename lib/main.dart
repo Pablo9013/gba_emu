@@ -311,7 +311,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
       final bytes = await File(path).readAsBytes();
       await game.save.parent.create(recursive: true);
       await game.save.writeAsBytes(bytes, flush: true);
-      if (mounted) _snack('Save imported for “${game.name}”');
+      if (!mounted) return;
+      // Boot the game from the title screen so the freshly imported battery
+      // save takes effect (Resume would load the auto-state instead).
+      _play(game, resume: false);
     } catch (_) {
       if (mounted) _snack('Could not import that save file');
     }
