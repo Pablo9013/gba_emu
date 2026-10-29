@@ -96,7 +96,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   late final CartridgeHardware _hardware =
       GbaCore.hardwareForCode(widget.game.gameCode);
   late final CartridgeSensors _sensors = CartridgeSensors(_core, _hardware);
-  double _solar = 0.6; // manual solar slider (shown only for solar games)
+  int _solarLevel = 8; // manual solar brightness 0..10 (shown for solar games)
 
   // Pending state commands, by request id: (success message, failure message).
   int _nextRequestId = 1;
@@ -120,6 +120,8 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       _sensors.start(
         rumbleEnabled: l.rumble,
         orientation: MediaQuery.maybeOf(context)?.orientation ?? Orientation.portrait,
+        tiltSensitivity: l.tiltSensitivity,
+        gyroSensitivity: l.gyroSensitivity,
       );
     });
     _cheatRepo.load().then((c) {
@@ -400,6 +402,36 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     if (mounted) _core.resume();
   }
 
+  // A motion-sensitivity slider for the in-game menu (0.25x..3x, 1x = base).
+  Widget _sensitivitySlider({
+    required IconData icon,
+    required String label,
+    required double value,
+    required ValueChanged<double> onChanged,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 20, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            Icon(icon),
+            const SizedBox(width: 12),
+            Text('$label  (${value.toStringAsFixed(2)}×)'),
+          ]),
+          Slider(
+            value: value.clamp(0.25, 3.0),
+            min: 0.25,
+            max: 3.0,
+            divisions: 11,
+            label: '${value.toStringAsFixed(2)}×',
+            onChanged: onChanged,
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _openMenu() async {
     _menuOpen = true;
     _core.pause();
@@ -487,6 +519,30 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                   Navigator.pop(context);
                 },
               ),
+            if (_hardware.hasTilt)
+              _sensitivitySlider(
+                icon: Icons.screen_rotation_outlined,
+                label: 'Tilt sensitivity',
+                value: _layout!.tiltSensitivity,
+                onChanged: (v) {
+                  setState(() => _layout!.tiltSensitivity = v);
+                  _layoutRepo.save(_layout!);
+                  _sensors.setTiltSensitivity(v);
+                  setSheet(() {});
+                },
+              ),
+            if (_hardware.hasGyro)
+              _sensitivitySlider(
+                icon: Icons.threesixty,
+                label: 'Gyro sensitivity',
+                value: _layout!.gyroSensitivity,
+                onChanged: (v) {
+                  setState(() => _layout!.gyroSensitivity = v);
+                  _layoutRepo.save(_layout!);
+                  _sensors.setGyroSensitivity(v);
+                  setSheet(() {});
+                },
+              ),
             // Solar sensor: a manual brightness slider (phone light sensors vary).
             if (_hardware.hasSolar)
               Padding(
@@ -500,10 +556,14 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                       Text('Sunlight (manual)'),
                     ]),
                     Slider(
-                      value: _solar,
+                      value: _solarLevel.toDouble(),
+                      min: 0,
+                      max: 10,
+                      divisions: 10,
+                      label: '$_solarLevel',
                       onChanged: (v) {
-                        setState(() => _solar = v);
-                        _sensors.setManualSolar(v);
+                        setState(() => _solarLevel = v.round());
+                        _sensors.setManualSolar(_solarLevel);
                         setSheet(() {});
                       },
                     ),

@@ -502,6 +502,8 @@ class LayoutSettings {
     this.ffSpeedIndex = 1,
     this.showSpeed = false,
     this.rumble = true,
+    this.tiltSensitivity = 1.0,
+    this.gyroSensitivity = 1.0,
   });
 
   GamepadLayout? portraitCustom;
@@ -520,6 +522,11 @@ class LayoutSettings {
 
   /// Drive the phone's vibration motor from cartridge rumble (M3). On by default.
   bool rumble;
+
+  /// Motion-control sensitivity multipliers (1.0 = mGBA's base scaling), tuned
+  /// per-game in the in-game menu for tilt and gyro cartridges.
+  double tiltSensitivity;
+  double gyroSensitivity;
 
   static const int schemaVersion = 4;
 
@@ -563,6 +570,8 @@ class LayoutSettings {
         'ffSpeedIndex': ffSpeedIndex,
         'showSpeed': showSpeed,
         'rumble': rumble,
+        'tiltSensitivity': tiltSensitivity,
+        'gyroSensitivity': gyroSensitivity,
         'portrait': portraitCustom?.toJson(),
         'landscape': landscapeCustom?.toJson(),
       };
@@ -581,6 +590,8 @@ class LayoutSettings {
     final ffSpeedIndex = ((json['ffSpeedIndex'] as num?)?.toInt() ?? 1).clamp(0, 3);
     final showSpeed = json['showSpeed'] as bool? ?? false;
     final rumble = json['rumble'] as bool? ?? true;
+    final tiltSensitivity = (json['tiltSensitivity'] as num?)?.toDouble() ?? 1.0;
+    final gyroSensitivity = (json['gyroSensitivity'] as num?)?.toDouble() ?? 1.0;
 
     GamepadLayout? layoutAt(String key) {
       final v = json[key];
@@ -599,6 +610,8 @@ class LayoutSettings {
         ffSpeedIndex: ffSpeedIndex,
         showSpeed: showSpeed,
         rumble: rumble,
+        tiltSensitivity: tiltSensitivity,
+        gyroSensitivity: gyroSensitivity,
       );
     }
 
@@ -624,6 +637,8 @@ class LayoutSettings {
       ffSpeedIndex: ffSpeedIndex,
       showSpeed: showSpeed,
       rumble: rumble,
+      tiltSensitivity: tiltSensitivity,
+      gyroSensitivity: gyroSensitivity,
     );
   }
 }
