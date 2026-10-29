@@ -163,6 +163,38 @@ GBA_API int gba_audio_ring_frames(GbaEmu* emu);// audio ring capacity, in frames
 GBA_API int gba_audio_underruns(GbaEmu* emu);  // cumulative audio underruns
 GBA_API int gba_frame_micros(GbaEmu* emu);     // avg emulation compute µs / frame
 
+// --- Cartridge hardware (M3) ------------------------------------------------
+// Values are written here from Dart/platform code and read by the emulation
+// thread via mGBA's peripheral sources. Dart does the sensor->fixed-point
+// conversion, so these take already-scaled ints. Lock-free; call any time.
+
+// Cartridge hardware bits (same values as mGBA's HW_*), returned by
+// gba_override_hw() for use in the UI.
+enum {
+	GBA_HW_RTC    = 1,
+	GBA_HW_RUMBLE = 2,
+	GBA_HW_LIGHT  = 4,  // solar sensor
+	GBA_HW_GYRO   = 8,
+	GBA_HW_TILT   = 16,
+};
+
+// Tilt (accelerometer) cartridges: mGBA fixed-point, i.e. accel_g * -0x2000000.
+GBA_API void gba_set_tilt(GbaEmu* emu, int x, int y);
+// Gyro (WarioWare Twisted-style) cartridges: mGBA fixed-point gyro Z.
+GBA_API void gba_set_gyro(GbaEmu* emu, int z);
+// Solar sensor: 0 = full brightness .. 255 = darkness (GBA convention).
+GBA_API void gba_set_luminance(GbaEmu* emu, int lux);
+// RTC source: a Unix time to force, or 0 to use the real device clock.
+GBA_API void gba_set_rtc_override(GbaEmu* emu, int64_t unix_time);
+// Current rumble strength the running game is requesting, 0..255 (drive the
+// phone's vibration motor from this). Integrated from the GBA's on/off pulses.
+GBA_API int gba_rumble_amplitude(GbaEmu* emu);
+
+// The hardware a game's cartridge has, from mGBA's built-in override database,
+// looked up by its 4-char game code (e.g. "BPEE"). Returns a GBA_HW_* bitmask,
+// 0 if the game isn't in the database. Standalone — no emulator needed.
+GBA_API int gba_override_hw(const char* game_code);
+
 #ifdef __cplusplus
 }
 #endif

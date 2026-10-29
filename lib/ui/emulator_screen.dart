@@ -16,6 +16,7 @@ import '../emulator/cheats.dart';
 import '../emulator/game_library.dart';
 import '../emulator/gba_core.dart';
 import '../emulator/save_states.dart';
+import '../input/cartridge_sensors.dart';
 import '../input/controller_mappings.dart';
 import '../input/gamepad_channel.dart';
 import '../input/input_router.dart';
@@ -90,6 +91,13 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       CheatRepository(FileCheatStore(widget.game.id));
   CheatList? _cheats;
 
+  // Cartridge hardware (M3): detected from the game's 4-char code, then driven
+  // by the phone's sensors / vibration via [CartridgeSensors].
+  late final CartridgeHardware _hardware =
+      GbaCore.hardwareForCode(widget.game.gameCode);
+  late final CartridgeSensors _sensors = CartridgeSensors(_core, _hardware);
+  double _solar = 0.6; // manual solar slider (shown only for solar games)
+
   // Pending state commands, by request id: (success message, failure message).
   int _nextRequestId = 1;
   final Map<int, (String, String)> _pending = {};
@@ -109,6 +117,10 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         _ffSpeed = FfSpeed.values[l.ffSpeedIndex.clamp(0, FfSpeed.values.length - 1)];
       });
       _applySystemUi();
+      _sensors.start(
+        rumbleEnabled: l.rumble,
+        orientation: MediaQuery.maybeOf(context)?.orientation ?? Orientation.portrait,
+      );
     });
     _cheatRepo.load().then((c) {
       if (!mounted) return;
@@ -202,6 +214,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   // Display loop: grab the newest frame (if it changed) and drain events.
   void _onTick(Duration _) {
     _drainEvents();
+    _sensors.pollRumble(); // drive the vibration motor from cartridge rumble
     if (_decoding) return; // a previous frame is still decoding
     final frame = _core.nextFrame(_lastSeq);
     if (frame == null) return;
@@ -463,6 +476,40 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                 },
               ),
             ],
+            // Motion control (tilt/gyro): a neutral-pose reset.
+            if (_hardware.hasMotion)
+              ListTile(
+                leading: const Icon(Icons.explore_outlined),
+                title: const Text('Recenter motion'),
+                subtitle: const Text('Set the current tilt as level'),
+                onTap: () {
+                  _sensors.recenter();
+                  Navigator.pop(context);
+                },
+              ),
+            // Solar sensor: a manual brightness slider (phone light sensors vary).
+            if (_hardware.hasSolar)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 20, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(children: [
+                      Icon(Icons.wb_sunny_outlined),
+                      SizedBox(width: 12),
+                      Text('Sunlight (manual)'),
+                    ]),
+                    Slider(
+                      value: _solar,
+                      onChanged: (v) {
+                        setState(() => _solar = v);
+                        _sensors.setManualSolar(v);
+                        setSheet(() {});
+                      },
+                    ),
+                  ],
+                ),
+              ),
             ListTile(
               leading: const Icon(Icons.restart_alt),
               title: const Text('Reset game'),
@@ -521,6 +568,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     WidgetsBinding.instance.removeObserver(this);
     _inputSub?.cancel();
     _gamepad.dispose();
+    _sensors.dispose(); // unsubscribe sensors + stop the vibration motor
     _ticker.dispose();
     _core.dispose(); // stops the thread, drains the queue, flushes the save
     _image?.dispose();
@@ -536,6 +584,8 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     if (settings == null) {
       return const Scaffold(backgroundColor: Colors.black, body: SizedBox.expand());
     }
+    // Keep tilt axis mapping correct as the device rotates.
+    _sensors.setOrientation(MediaQuery.of(context).orientation);
     final mq = MediaQuery.of(context);
     final available = mq.size;
     final orientation = mq.orientation;

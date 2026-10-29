@@ -501,6 +501,7 @@ class LayoutSettings {
     this.accent = Accent.orange,
     this.ffSpeedIndex = 1,
     this.showSpeed = false,
+    this.rumble = true,
   });
 
   GamepadLayout? portraitCustom;
@@ -516,6 +517,9 @@ class LayoutSettings {
 
   /// Show the on-screen emulation performance overlay (FPS / speed / audio).
   bool showSpeed;
+
+  /// Drive the phone's vibration motor from cartridge rumble (M3). On by default.
+  bool rumble;
 
   static const int schemaVersion = 4;
 
@@ -558,6 +562,7 @@ class LayoutSettings {
         'accent': accent.name,
         'ffSpeedIndex': ffSpeedIndex,
         'showSpeed': showSpeed,
+        'rumble': rumble,
         'portrait': portraitCustom?.toJson(),
         'landscape': landscapeCustom?.toJson(),
       };
@@ -575,6 +580,7 @@ class LayoutSettings {
     final accent = Accent.byName(json['accent'] as String?);
     final ffSpeedIndex = ((json['ffSpeedIndex'] as num?)?.toInt() ?? 1).clamp(0, 3);
     final showSpeed = json['showSpeed'] as bool? ?? false;
+    final rumble = json['rumble'] as bool? ?? true;
 
     GamepadLayout? layoutAt(String key) {
       final v = json[key];
@@ -592,6 +598,7 @@ class LayoutSettings {
         accent: accent,
         ffSpeedIndex: ffSpeedIndex,
         showSpeed: showSpeed,
+        rumble: rumble,
       );
     }
 
@@ -616,6 +623,7 @@ class LayoutSettings {
       accent: accent,
       ffSpeedIndex: ffSpeedIndex,
       showSpeed: showSpeed,
+      rumble: rumble,
     );
   }
 }

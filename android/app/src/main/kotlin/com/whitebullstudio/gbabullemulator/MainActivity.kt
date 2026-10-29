@@ -1,21 +1,37 @@
 package com.whitebullstudio.gbabullemulator
 
 import android.app.ActivityManager
+import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodChannel
 
 // Forwards physical controller + keyboard input to Dart over an EventChannel.
 // Flutter's own key handling can't tell devices apart and never delivers analog
 // sticks or hat D-pads, both of which we need, so we intercept at the Activity.
 // The Dart side (lib/input/) maps raw key codes / axes to GBA actions.
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterActivity(), SensorEventListener {
     private val channelName = "gba_emu/input"
     private var sink: EventChannel.EventSink? = null
+
+    // Cartridge-hardware sensors (M3): accelerometer (tilt), gyroscope (gyro)
+    // and ambient light (solar) streamed to Dart; the vibrator drives rumble.
+    private var sensorManager: SensorManager? = null
+    private var sensorSink: EventChannel.EventSink? = null
+    private var vibrator: Vibrator? = null
 
     // Axes we care about: left stick, right stick (Z/RZ), the hat D-pad, and the
     // L2/R2 triggers (controllers vary: LTRIGGER/RTRIGGER on some, GAS/BRAKE on
@@ -34,6 +50,14 @@ class MainActivity : FlutterActivity() {
         // truncate it); use the full name in the recents / task switcher.
         @Suppress("DEPRECATION")
         setTaskDescription(ActivityManager.TaskDescription("GBA Bull Emulator"))
+
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -48,6 +72,89 @@ class MainActivity : FlutterActivity() {
                     sink = null
                 }
             })
+
+        // Motion / light sensors: registered only while Dart is listening (a
+        // game with the relevant cartridge hardware is open), to save battery.
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "gba_emu/sensors")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(args: Any?, events: EventChannel.EventSink?) {
+                    sensorSink = events
+                    val sm = sensorManager ?: return
+                    sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+                        sm.registerListener(this@MainActivity, it, SensorManager.SENSOR_DELAY_GAME)
+                    }
+                    sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+                        sm.registerListener(this@MainActivity, it, SensorManager.SENSOR_DELAY_GAME)
+                    }
+                    sm.getDefaultSensor(Sensor.TYPE_LIGHT)?.let {
+                        sm.registerListener(this@MainActivity, it, SensorManager.SENSOR_DELAY_NORMAL)
+                    }
+                }
+
+                override fun onCancel(args: Any?) {
+                    sensorManager?.unregisterListener(this@MainActivity)
+                    sensorSink = null
+                }
+            })
+
+        // Rumble: Dart sends an amplitude 0..255 (0 cancels).
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "gba_emu/rumble")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "set" -> {
+                        setRumble((call.arguments as? Int) ?: 0)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    override fun onSensorChanged(event: SensorEvent) {
+        val s = sensorSink ?: return
+        when (event.sensor.type) {
+            Sensor.TYPE_ACCELEROMETER -> s.success(hashMapOf(
+                "type" to "accel",
+                "x" to event.values[0].toDouble(),
+                "y" to event.values[1].toDouble(),
+                "z" to event.values[2].toDouble()))
+            Sensor.TYPE_GYROSCOPE -> s.success(hashMapOf(
+                "type" to "gyro",
+                "x" to event.values[0].toDouble(),
+                "y" to event.values[1].toDouble(),
+                "z" to event.values[2].toDouble()))
+            Sensor.TYPE_LIGHT -> s.success(hashMapOf(
+                "type" to "light",
+                "lux" to event.values[0].toDouble()))
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    // Amplitude-controlled vibration where supported. The OS honours the
+    // system vibration setting; the Dart-side rumble toggle gates calls here.
+    private fun setRumble(amplitude: Int) {
+        val v = vibrator ?: return
+        if (!v.hasVibrator()) return
+        if (amplitude <= 0) {
+            v.cancel()
+            return
+        }
+        val amp = amplitude.coerceIn(1, 255)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // Re-sent by Dart (~every 120 ms) while active, so a 220 ms one-shot
+            // sustains without a gap and stops shortly after the game lets go.
+            v.vibrate(VibrationEffect.createOneShot(220L, amp))
+        } else {
+            @Suppress("DEPRECATION")
+            v.vibrate(220L)
+        }
+    }
+
+    override fun onDestroy() {
+        sensorManager?.unregisterListener(this)
+        vibrator?.cancel()
+        super.onDestroy()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

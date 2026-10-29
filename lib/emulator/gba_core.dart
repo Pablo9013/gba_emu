@@ -93,6 +93,15 @@ typedef _TitleC = Pointer<Utf8> Function(Pointer<_GbaEmu>);
 typedef _FrameCountC = Uint32 Function(Pointer<_GbaEmu>);
 typedef _ApplyPatchC = Int32 Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
 typedef _ApplyPatch = int Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+// Cartridge hardware (M3).
+typedef _SetTiltC = Void Function(Pointer<_GbaEmu>, Int32, Int32);
+typedef _SetTilt = void Function(Pointer<_GbaEmu>, int, int);
+typedef _SetVoidIntC = Void Function(Pointer<_GbaEmu>, Int32);
+typedef _SetVoidInt = void Function(Pointer<_GbaEmu>, int);
+typedef _SetRtcC = Void Function(Pointer<_GbaEmu>, Int64);
+typedef _SetRtc = void Function(Pointer<_GbaEmu>, int);
+typedef _OverrideHwC = Int32 Function(Pointer<Utf8>);
+typedef _OverrideHw = int Function(Pointer<Utf8>);
 
 DynamicLibrary _openBridge() {
   if (Platform.isAndroid || Platform.isLinux) {
@@ -129,7 +138,13 @@ class _Bindings {
         audioRingFrames = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_audio_ring_frames'),
         audioUnderruns = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_audio_underruns'),
         frameMicros = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_frame_micros'),
-        applyPatch = lib.lookupFunction<_ApplyPatchC, _ApplyPatch>('gba_apply_patch');
+        applyPatch = lib.lookupFunction<_ApplyPatchC, _ApplyPatch>('gba_apply_patch'),
+        setTilt = lib.lookupFunction<_SetTiltC, _SetTilt>('gba_set_tilt'),
+        setGyro = lib.lookupFunction<_SetVoidIntC, _SetVoidInt>('gba_set_gyro'),
+        setLuminance = lib.lookupFunction<_SetVoidIntC, _SetVoidInt>('gba_set_luminance'),
+        setRtcOverride = lib.lookupFunction<_SetRtcC, _SetRtc>('gba_set_rtc_override'),
+        rumbleAmplitude = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_rumble_amplitude'),
+        overrideHw = lib.lookupFunction<_OverrideHwC, _OverrideHw>('gba_override_hw');
 
   final _CreateC create;
   final _VoidEmu destroy;
@@ -154,6 +169,12 @@ class _Bindings {
   final _IntEmu audioUnderruns;
   final _IntEmu frameMicros;
   final _ApplyPatch applyPatch;
+  final _SetTilt setTilt;
+  final _SetVoidInt setGyro;
+  final _SetVoidInt setLuminance;
+  final _SetRtc setRtcOverride;
+  final _IntEmu rumbleAmplitude;
+  final _OverrideHw overrideHw;
 }
 
 /// A snapshot of emulation performance for the on-screen overlay.
@@ -179,6 +200,29 @@ class PerfStats {
   double get bufferPercent =>
       audioRingFrames > 0 ? audioFill / audioRingFrames * 100 : 0;
   double get frameMillis => frameMicros / 1000.0;
+}
+
+/// Which special cartridge peripherals a game has, from mGBA's override
+/// database (see [GbaCore.hardwareForCode]). Used to show only the relevant
+/// in-game controls (e.g. the solar slider only for solar games).
+class CartridgeHardware {
+  const CartridgeHardware(this.flags);
+
+  /// Raw GBA_HW_* bitmask from the bridge.
+  final int flags;
+
+  static const int _rtc = 1, _rumble = 2, _light = 4, _gyro = 8, _tilt = 16;
+
+  bool get hasRtc => flags & _rtc != 0;
+  bool get hasRumble => flags & _rumble != 0;
+  bool get hasSolar => flags & _light != 0;
+  bool get hasGyro => flags & _gyro != 0;
+  bool get hasTilt => flags & _tilt != 0;
+
+  /// Motion control of either kind (tilt or gyro) — both use the "Recenter"
+  /// action and read device motion sensors.
+  bool get hasMotion => hasTilt || hasGyro;
+  bool get hasAny => flags != 0;
 }
 
 final _Bindings _bindings = _Bindings(_openBridge());
@@ -286,6 +330,36 @@ class GbaCore {
   int get audioRingFrames => _bindings.audioRingFrames(_check());
   int get audioUnderruns => _bindings.audioUnderruns(_check());
   int get frameMicros => _bindings.frameMicros(_check());
+
+  // --- Cartridge hardware (M3) ----------------------------------------------
+  // Setters take values already scaled to mGBA's fixed-point (done in Dart so
+  // the tuning lives here). Lock-free; safe to call every sensor update.
+
+  /// Tilt (accelerometer) cartridges, e.g. Yoshi — Universal Gravitation.
+  void setTilt(int x, int y) => _bindings.setTilt(_check(), x, y);
+
+  /// Gyro cartridges, e.g. WarioWare: Twisted! (rotation about Z).
+  void setGyro(int z) => _bindings.setGyro(_check(), z);
+
+  /// Solar sensor level: 0 = full brightness .. 255 = darkness (GBA convention).
+  void setLuminance(int lux) => _bindings.setLuminance(_check(), lux);
+
+  /// Force the RTC to a Unix time, or pass 0 to track the real device clock.
+  void setRtcOverride(int unixTime) => _bindings.setRtcOverride(_check(), unixTime);
+
+  /// Rumble strength the running game is requesting, 0..255.
+  int get rumbleAmplitude => _bindings.rumbleAmplitude(_check());
+
+  /// Which cartridge peripherals a game has, from mGBA's override database,
+  /// looked up by its 4-char game code. Doesn't need a running core.
+  static CartridgeHardware hardwareForCode(String gameCode) {
+    final c = gameCode.toNativeUtf8();
+    try {
+      return CartridgeHardware(_bindings.overrideHw(c));
+    } finally {
+      malloc.free(c);
+    }
+  }
 
   void dispose() {
     if (_disposed) return;

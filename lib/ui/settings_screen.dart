@@ -224,6 +224,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   List<Widget> _gameplay(AppColors c) => [
         _switchRow(c, 'Hide system bars', s.hideSystemBars,
             (v) => _change(() => s.hideSystemBars = v)),
+        _switchRow(c, 'Rumble', s.rumble, (v) => _change(() => s.rumble = v)),
         _switchRow(c, 'Vibrate on button press', s.haptics,
             (v) => _change(() => s.haptics = v)),
         _switchRow(c, 'Show speed', s.showSpeed,

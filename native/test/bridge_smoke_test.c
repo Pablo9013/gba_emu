@@ -373,6 +373,26 @@ int main(int argc, char** argv) {
 	uint32_t after_resume = wait_frames_past(emu, paused_fc, 2000);
 	CHECK(after_resume > paused_fc, "frames resume after unpause");
 
+	// --- M3: cartridge hardware ---------------------------------------------
+	// Drive every peripheral with a fake source; the game must keep running.
+	gba_set_rtc_override(emu, 1000000000); // a fixed Unix time
+	gba_set_tilt(emu, 0x100000, -0x100000);
+	gba_set_gyro(emu, 0x20000000);
+	gba_set_luminance(emu, 120);
+	uint32_t hwFc = gba_frame_count(emu);
+	sleep_ms(100);
+	CHECK(gba_frame_count(emu) > hwFc, "keeps running with fake sensors set");
+	int amp = gba_rumble_amplitude(emu);
+	CHECK(amp >= 0 && amp <= 255, "rumble amplitude readable (0..255)");
+
+	// Hardware detection via mGBA's override database (by 4-char game code).
+	CHECK(gba_override_hw("U3IE") == (GBA_HW_RTC | GBA_HW_LIGHT), "Boktai: RTC + solar");
+	CHECK(gba_override_hw("RZWE") == (GBA_HW_RUMBLE | GBA_HW_GYRO),
+			"WarioWare Twisted: rumble + gyro");
+	CHECK(gba_override_hw("KYGE") == GBA_HW_TILT, "Yoshi (Universal Gravitation): tilt");
+	CHECK((gba_override_hw("U3IE") & GBA_HW_RTC) != 0, "RTC bit set for an RTC game");
+	CHECK(gba_override_hw("ZZZZ") == 0, "unknown game: no detected hardware");
+
 	CHECK(gba_stop(emu) == GBA_OK, "stop (drain + flush + join)");
 	// After stop we can load again (restartable).
 	CHECK(gba_load_rom(emu, argv[1]) == GBA_OK, "load ROM allowed again after stop");

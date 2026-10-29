@@ -17,6 +17,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h> // offsetof
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,9 +30,11 @@
 
 #include <mgba/core/core.h>
 #include <mgba/core/cheats.h>
+#include <mgba/core/interface.h> // mRTCSource, mRotationSource, mRumbleIntegrator, mPERIPH_*
 #include <mgba/core/log.h>
 #include <mgba/core/serialize.h>
 #include <mgba/gba/core.h>
+#include <mgba/gba/interface.h> // GBALuminanceSource, GBAOverrideFind, HW_* flags
 #include <mgba/internal/gba/cheats.h> // GBA_CHEAT_AUTODETECT
 #include <mgba-util/audio-buffer.h>
 #include <mgba-util/audio-resampler.h>
@@ -102,7 +105,31 @@ struct GbaEmu {
 	AudioBackend* audio;
 	struct mAudioResampler resampler;
 	struct mAudioBuffer resampleDest;
+
+	// --- Cartridge hardware (M3) ------------------------------------------
+	// Values are written from Dart/platform code (atomic) and read by the
+	// emulation thread through the mGBA peripheral sources embedded below.
+	// Dart does the sensor->fixed-point scaling, so the bridge just stores ints.
+	_Atomic int64_t rtcOverride;  // 0 => use the real device clock (time(NULL))
+	_Atomic int tiltX, tiltY;     // mGBA tilt fixed-point (accel_g * -0x2000000)
+	_Atomic int gyroZ;            // mGBA gyro fixed-point
+	_Atomic int luminance;        // solar: 0 (bright) .. 255 (dark), GBA convention
+	_Atomic int rumbleAmplitude;  // 0..255, set by the rumble integrator
+	_Atomic int hwDevices;        // detected HW_* bitmask (set at load)
+
+	struct mRTCSource rtc;
+	struct mRotationSource rotation;
+	struct GBALuminanceSource luminanceSrc;
+	struct mRumbleIntegrator rumble;
 };
+
+// Recover the GbaEmu that embeds a peripheral source from the source pointer.
+#define EMU_FROM(ptr, member) \
+	((struct GbaEmu*) ((char*) (ptr) - offsetof(struct GbaEmu, member)))
+
+// Re-attaches the cartridge peripheral sources (defined below); called after
+// every core reset, including the in-game RESET command handled above it.
+static void attachPeripherals(struct GbaEmu* emu);
 
 // --- logging ---------------------------------------------------------------
 
@@ -279,6 +306,7 @@ static void runCommand(GbaEmu* emu, const Command* c) {
 	}
 	case GBA_CMD_RESET:
 		emu->core->reset(emu->core);
+		attachPeripherals(emu); // reset may drop the peripheral sources
 		ok = 1;
 		break;
 	case GBA_CMD_SET_CHEATS:
@@ -324,6 +352,80 @@ static void publishFrame(GbaEmu* emu) {
 	pthread_mutex_unlock(&emu->videoMtx);
 }
 
+// --- cartridge hardware (M3) ------------------------------------------------
+//
+// The emulation thread reads these sources; Dart writes the backing atomics.
+// Dart already converts raw sensors to mGBA's fixed-point, so the reads are
+// trivial atomic loads.
+
+static void rtcSample(struct mRTCSource* s) { (void) s; }
+static time_t rtcUnixTime(struct mRTCSource* s) {
+	struct GbaEmu* e = EMU_FROM(s, rtc);
+	int64_t o = atomic_load(&e->rtcOverride);
+	return o != 0 ? (time_t) o : time(NULL);
+}
+
+static void rotSample(struct mRotationSource* s) { (void) s; }
+static int32_t rotReadTiltX(struct mRotationSource* s) {
+	return atomic_load(&EMU_FROM(s, rotation)->tiltX);
+}
+static int32_t rotReadTiltY(struct mRotationSource* s) {
+	return atomic_load(&EMU_FROM(s, rotation)->tiltY);
+}
+static int32_t rotReadGyroZ(struct mRotationSource* s) {
+	return atomic_load(&EMU_FROM(s, rotation)->gyroZ);
+}
+
+static void luxSample(struct GBALuminanceSource* s) { (void) s; }
+static uint8_t luxRead(struct GBALuminanceSource* s) {
+	int v = atomic_load(&EMU_FROM(s, luminanceSrc)->luminance);
+	return (uint8_t) (v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+static void rumbleSetAmplitude(struct mRumbleIntegrator* r, float value) {
+	struct GbaEmu* e = EMU_FROM(r, rumble);
+	int amp = (int) (value * 255.0f + 0.5f);
+	atomic_store(&e->rumbleAmplitude, amp < 0 ? 0 : (amp > 255 ? 255 : amp));
+}
+
+// Attach every peripheral source to the core. Called after each core reset.
+static void attachPeripherals(struct GbaEmu* emu) {
+	emu->rtc.sample = rtcSample;
+	emu->rtc.unixTime = rtcUnixTime;
+	emu->rtc.serialize = NULL; // real-time source: nothing to persist in a state
+	emu->rtc.deserialize = NULL;
+	mCoreSetRTC(emu->core, &emu->rtc);
+
+	emu->rotation.sample = rotSample;
+	emu->rotation.readTiltX = rotReadTiltX;
+	emu->rotation.readTiltY = rotReadTiltY;
+	emu->rotation.readGyroZ = rotReadGyroZ;
+	emu->core->setPeripheral(emu->core, mPERIPH_ROTATION, &emu->rotation);
+
+	emu->luminanceSrc.sample = luxSample;
+	emu->luminanceSrc.readLuminance = luxRead;
+	emu->core->setPeripheral(emu->core, mPERIPH_GBA_LUMINANCE, &emu->luminanceSrc);
+
+	mRumbleIntegratorInit(&emu->rumble);
+	emu->rumble.setRumble = rumbleSetAmplitude;
+	emu->core->setPeripheral(emu->core, mPERIPH_RUMBLE, &emu->rumble.d);
+}
+
+// The hardware a game's cartridge has, from mGBA's built-in override database,
+// looked up by its 4-char game code. Returns an HW_* bitmask (0 if unknown).
+static int overrideHwForCode(const char* code) {
+	if (!code) return 0;
+	char id[4] = { 0, 0, 0, 0 };
+	size_t n = strnlen(code, 4);
+	memcpy(id, code, n);
+	struct GBACartridgeOverride ov;
+	memset(&ov, 0, sizeof(ov));
+	memcpy(ov.id, id, 4);
+	if (!GBAOverrideFind(NULL, &ov)) return 0;
+	if (ov.hardware == HW_NO_OVERRIDE || ov.hardware < 0) return 0;
+	return ov.hardware;
+}
+
 // --- audio ------------------------------------------------------------------
 
 // Resamples this frame's core audio to the device rate and pushes it, blocking
@@ -363,6 +465,7 @@ static void* emuThreadMain(void* arg) {
 	// Point mGBA at the single persistent render buffer before resetting.
 	emu->core->setVideoBuffer(emu->core, emu->renderBuf, GBA_SCREEN_WIDTH);
 	emu->core->reset(emu->core);
+	attachPeripherals(emu); // RTC, rumble, tilt/gyro, solar sensor
 	atomic_store(&emu->frameCount, 0);
 
 	// Audio: failure here is non-fatal (clock-timed, silent).
@@ -901,4 +1004,32 @@ int gba_audio_underruns(GbaEmu* emu) {
 
 int gba_frame_micros(GbaEmu* emu) {
 	return emu ? atomic_load(&emu->frameMicros) : 0;
+}
+
+// --- cartridge hardware (M3): Dart writes, the emu thread reads --------------
+
+void gba_set_tilt(GbaEmu* emu, int x, int y) {
+	if (!emu) return;
+	atomic_store(&emu->tiltX, x);
+	atomic_store(&emu->tiltY, y);
+}
+
+void gba_set_gyro(GbaEmu* emu, int z) {
+	if (emu) atomic_store(&emu->gyroZ, z);
+}
+
+void gba_set_luminance(GbaEmu* emu, int lux) {
+	if (emu) atomic_store(&emu->luminance, lux);
+}
+
+void gba_set_rtc_override(GbaEmu* emu, int64_t unix_time) {
+	if (emu) atomic_store(&emu->rtcOverride, unix_time);
+}
+
+int gba_rumble_amplitude(GbaEmu* emu) {
+	return emu ? atomic_load(&emu->rumbleAmplitude) : 0;
+}
+
+int gba_override_hw(const char* game_code) {
+	return overrideHwForCode(game_code);
 }
