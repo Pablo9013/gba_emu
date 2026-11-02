@@ -264,7 +264,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: CustomPaint(
                 painter: GameScreenPainter(
                   image: preview,
-                  scaling: s.videoScaling,
                   filter: s.videoFilter,
                   intensity: s.filterIntensity,
                   colorCorrection: s.colorCorrection,

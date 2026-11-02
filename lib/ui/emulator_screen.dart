@@ -669,6 +669,9 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     );
     final game = GamepadLayout.gameRect(
         available, safe, orientation, GamepadLayout.gbaAspect);
+    // The actual frame rectangle: Fit (snapped to physical pixels) or the
+    // largest integer multiple of 240x160, computed in physical pixels.
+    final drawRect = videoDrawRect(game, mq.devicePixelRatio, settings.videoScaling);
     final layout = settings.resolve(
         orientation, available, safe, GamepadLayout.gbaAspect);
 
@@ -687,7 +690,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       child: Scaffold(
         backgroundColor: Colors.black,
         body: Stack(children: [
-          Positioned.fromRect(rect: game, child: _gameImage(settings)),
+          Positioned.fromRect(rect: drawRect, child: _gameImage(settings)),
           Positioned.fill(child: _controls(orientation, layout, settings, game)),
           if (settings.showSpeed && !_editing)
             Positioned(
@@ -709,7 +712,6 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       size: Size.infinite,
       painter: GameScreenPainter(
         image: img,
-        scaling: s.videoScaling,
         filter: s.videoFilter,
         intensity: s.filterIntensity,
         colorCorrection: s.colorCorrection,

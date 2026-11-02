@@ -52,16 +52,38 @@ const List<double> gbaColorMatrix = <double>[
   0, 0, 0, 1, 0, //
 ];
 
-/// The largest whole-multiple-of-(240x160) rectangle that fits in [region],
-/// centred. Always at least 1x (which may exceed a tiny region — then it clips,
-/// still centred). Pure + synchronous so it's easy to unit-test.
-Rect integerScaleRect(Size region, {int gbaW = _gbaW, int gbaH = _gbaH}) {
-  final nx = region.width ~/ gbaW;
-  final ny = region.height ~/ gbaH;
-  final scale = math.max(1, math.min(nx, ny));
-  final w = (scale * gbaW).toDouble();
-  final h = (scale * gbaH).toDouble();
-  return Rect.fromLTWH((region.width - w) / 2, (region.height - h) / 2, w, h);
+/// The largest whole-multiple-of-(240x160) rectangle that fits in a region of
+/// [regionLogical] logical pixels, measured in **physical** pixels (logical x
+/// [dpr]), centred, returned in logical pixels relative to the region's
+/// top-left. Working in physical pixels is what makes a ~412dp / 1080px phone
+/// pick 4x rather than 1x. Always at least 1x. Pure + synchronous (unit-tested).
+Rect integerScaleRect(Size regionLogical, double dpr,
+    {int gbaW = _gbaW, int gbaH = _gbaH}) {
+  final physW = regionLogical.width * dpr;
+  final physH = regionLogical.height * dpr;
+  final scale = math.max(1, math.min(physW ~/ gbaW, physH ~/ gbaH));
+  final wPhys = (scale * gbaW).toDouble();
+  final hPhys = (scale * gbaH).toDouble();
+  final leftPhys = ((physW - wPhys) / 2).roundToDouble();
+  final topPhys = ((physH - hPhys) / 2).roundToDouble();
+  return Rect.fromLTWH(leftPhys / dpr, topPhys / dpr, wPhys / dpr, hPhys / dpr);
+}
+
+/// Snaps a rectangle's edges to whole physical pixels, so a nearest-neighbour
+/// (Sharp) draw doesn't shimmer along the frame's edges.
+Rect snapRectToPhysical(Rect r, double dpr) {
+  double snap(double v) => (v * dpr).roundToDouble() / dpr;
+  return Rect.fromLTRB(snap(r.left), snap(r.top), snap(r.right), snap(r.bottom));
+}
+
+/// The absolute draw rectangle for the frame inside its [region] for the given
+/// [scaling] and device pixel ratio, aligned to whole physical pixels.
+Rect videoDrawRect(Rect region, double dpr, VideoScaling scaling) {
+  if (scaling != VideoScaling.integer) return snapRectToPhysical(region, dpr);
+  final inner = integerScaleRect(region.size, dpr);
+  final left = ((region.left + inner.left) * dpr).roundToDouble() / dpr;
+  final top = ((region.top + inner.top) * dpr).roundToDouble() / dpr;
+  return Rect.fromLTWH(left, top, inner.width, inner.height);
 }
 
 /// Loads and caches the fragment programs once per process.
@@ -98,7 +120,6 @@ class VideoShaders {
 class GameScreenPainter extends CustomPainter {
   GameScreenPainter({
     required this.image,
-    required this.scaling,
     required this.filter,
     required this.intensity,
     required this.colorCorrection,
@@ -106,7 +127,6 @@ class GameScreenPainter extends CustomPainter {
   });
 
   final ui.Image image;
-  final VideoScaling scaling;
   final VideoFilter filter;
   final double intensity;
   final bool colorCorrection;
@@ -114,10 +134,9 @@ class GameScreenPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    canvas.drawRect(Offset.zero & size, Paint()..color = const Color(0xFF000000));
-    final dst = scaling == VideoScaling.integer
-        ? integerScaleRect(size)
-        : (Offset.zero & size);
+    // The widget is already sized/placed at whole physical pixels (see
+    // videoDrawRect); the painter just fills its bounds with the frame.
+    final dst = Offset.zero & size;
     final src =
         Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble());
     final cf = colorCorrection ? const ColorFilter.matrix(gbaColorMatrix) : null;
@@ -127,8 +146,8 @@ class GameScreenPainter extends CustomPainter {
       final sh = program.fragmentShader()
         ..setFloat(0, dst.width)
         ..setFloat(1, dst.height)
-        ..setFloat(2, dst.left)
-        ..setFloat(3, dst.top)
+        ..setFloat(2, 0) // the shader's fragcoord origin is this widget's origin
+        ..setFloat(3, 0)
         ..setFloat(4, intensity)
         ..setImageSampler(0, image);
       canvas.drawRect(dst, Paint()
@@ -147,7 +166,6 @@ class GameScreenPainter extends CustomPainter {
   @override
   bool shouldRepaint(GameScreenPainter old) =>
       !identical(old.image, image) ||
-      old.scaling != scaling ||
       old.filter != filter ||
       old.intensity != intensity ||
       old.colorCorrection != colorCorrection ||
