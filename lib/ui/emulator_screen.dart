@@ -26,6 +26,7 @@ import 'gamepad_editor.dart';
 import 'gamepad_layout.dart';
 import 'perf_overlay.dart';
 import 'state_slots_sheet.dart';
+import 'video.dart';
 
 class EmulatorScreen extends StatefulWidget {
   const EmulatorScreen({super.key, required this.game, this.resume = false});
@@ -57,6 +58,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   late final GbaCore _core;
   late final Ticker _ticker;
   ui.Image? _image;
+  VideoShaders? _videoShaders; // null until the fragment programs finish loading
   int _lastSeq = -1;
   bool _decoding = false;
   bool _paused = false;
@@ -128,6 +130,12 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       if (!mounted) return;
       _cheats = c;
       _applyCheats(); // push the saved enabled codes to the running core
+    });
+    // Load the filter shaders (cached across games); until ready, filters that
+    // need a shader fall back to a sharp draw.
+    _videoShaders = VideoShaders.instance;
+    VideoShaders.load().then((s) {
+      if (mounted) setState(() => _videoShaders = s);
     });
     _applySystemUi();
   }
@@ -679,7 +687,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       child: Scaffold(
         backgroundColor: Colors.black,
         body: Stack(children: [
-          Positioned.fromRect(rect: game, child: _gameImage()),
+          Positioned.fromRect(rect: game, child: _gameImage(settings)),
           Positioned.fill(child: _controls(orientation, layout, settings, game)),
           if (settings.showSpeed && !_editing)
             Positioned(
@@ -692,11 +700,23 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     );
   }
 
-  // Plain rectangle, square corners, no border — so every pixel of the 240x160
-  // frame is visible. Nearest-neighbour scaling keeps pixel art sharp.
-  Widget _gameImage() => _image == null
-      ? const ColoredBox(color: Colors.black)
-      : RawImage(image: _image, fit: BoxFit.contain, filterQuality: FilterQuality.none);
+  // The game frame, rendered through the video options (scaling + filter +
+  // colour correction). Painting is UI-side only, so it never slows emulation.
+  Widget _gameImage(LayoutSettings s) {
+    final img = _image;
+    if (img == null) return const ColoredBox(color: Colors.black);
+    return CustomPaint(
+      size: Size.infinite,
+      painter: GameScreenPainter(
+        image: img,
+        scaling: s.videoScaling,
+        filter: s.videoFilter,
+        intensity: s.filterIntensity,
+        colorCorrection: s.colorCorrection,
+        shaders: _videoShaders,
+      ),
+    );
+  }
 
   Widget _controls(
       Orientation orientation, GamepadLayout layout, LayoutSettings settings, Rect game) {

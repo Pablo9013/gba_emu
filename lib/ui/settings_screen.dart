@@ -3,6 +3,8 @@
 // About). All settings persist through the shared [LayoutSettings]; theme
 // changes apply live because [onChanged] rebuilds the app's MaterialApp.
 
+import 'dart:ui' as ui;
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
@@ -10,6 +12,7 @@ import '../emulator/game_library.dart';
 import 'emulator_screen.dart' show FfSpeed;
 import 'gamepad_layout.dart';
 import 'theme.dart';
+import 'video.dart';
 import 'widgets.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -37,6 +40,29 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   LayoutSettings get s => widget.settings;
 
+  // Video preview: a synthetic 240x160 frame rendered through the same painter
+  // the game uses, so the preview matches the real thing.
+  ui.Image? _previewImage;
+  VideoShaders? _videoShaders;
+
+  @override
+  void initState() {
+    super.initState();
+    buildVideoTestPattern().then((img) {
+      if (mounted) setState(() => _previewImage = img);
+    });
+    _videoShaders = VideoShaders.instance;
+    VideoShaders.load().then((sh) {
+      if (mounted) setState(() => _videoShaders = sh);
+    });
+  }
+
+  @override
+  void dispose() {
+    _previewImage?.dispose();
+    super.dispose();
+  }
+
   // Mutate a setting, persist and re-theme live.
   void _change(VoidCallback mutate) {
     setState(mutate);
@@ -63,6 +89,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             const SizedBox(height: 20),
             _card(c, 'Appearance', [_appearance(c)]),
+            const SizedBox(height: 16),
+            _card(c, 'Video', _video(c)),
             const SizedBox(height: 16),
             _card(c, 'Gameplay', _gameplay(c)),
             const SizedBox(height: 16),
@@ -220,6 +248,83 @@ class _SettingsScreenState extends State<SettingsScreen> {
       );
 
   // --- Gameplay -------------------------------------------------------------
+
+  // --- Video ----------------------------------------------------------------
+
+  List<Widget> _video(AppColors c) {
+    final preview = _previewImage;
+    return [
+      if (preview != null)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 14),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(12),
+            child: AspectRatio(
+              aspectRatio: 3 / 2,
+              child: CustomPaint(
+                painter: GameScreenPainter(
+                  image: preview,
+                  scaling: s.videoScaling,
+                  filter: s.videoFilter,
+                  intensity: s.filterIntensity,
+                  colorCorrection: s.colorCorrection,
+                  shaders: _videoShaders,
+                ),
+              ),
+            ),
+          ),
+        ),
+      _sectionLabel(c, 'Scaling'),
+      _chips<VideoScaling>(c, VideoScaling.values, s.videoScaling,
+          (v) => v.label, (v) => _change(() => s.videoScaling = v)),
+      const SizedBox(height: 14),
+      _sectionLabel(c, 'Filter'),
+      _chips<VideoFilter>(c, VideoFilter.values, s.videoFilter,
+          (v) => v.label, (v) => _change(() => s.videoFilter = v)),
+      if (s.videoFilter.usesIntensity)
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Row(children: [
+            Text('Intensity', style: nunito(14, FontWeight.w700, c.secondary)),
+            Expanded(
+              child: Slider(
+                value: s.filterIntensity,
+                onChanged: (v) => _change(() => s.filterIntensity = v),
+              ),
+            ),
+          ]),
+        ),
+      const SizedBox(height: 4),
+      _switchRow(c, 'GBA colour correction', s.colorCorrection,
+          (v) => _change(() => s.colorCorrection = v)),
+    ];
+  }
+
+  Widget _sectionLabel(AppColors c, String text) => Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Text(text, style: nunito(14, FontWeight.w800, c.secondary)),
+      );
+
+  Widget _chips<T>(AppColors c, List<T> values, T selected,
+          String Function(T) label, ValueChanged<T> onPick) =>
+      Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          for (final v in values)
+            ChoiceChip(
+              label: Text(label(v)),
+              selected: v == selected,
+              onSelected: (_) => onPick(v),
+              showCheckmark: false,
+              labelStyle:
+                  nunito(14, FontWeight.w700, v == selected ? Colors.black : c.text),
+              selectedColor: c.accent,
+              backgroundColor: c.surface2,
+              side: BorderSide.none,
+            ),
+        ],
+      );
 
   List<Widget> _gameplay(AppColors c) => [
         _switchRow(c, 'Hide system bars', s.hideSystemBars,

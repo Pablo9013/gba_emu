@@ -21,6 +21,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../emulator/gba_core.dart';
 import 'theme.dart';
+import 'video.dart';
 
 enum ControlShape { dpad, round, pill }
 
@@ -504,6 +505,10 @@ class LayoutSettings {
     this.rumble = true,
     this.tiltSensitivity = 1.0,
     this.gyroSensitivity = 1.0,
+    this.videoScaling = VideoScaling.fit,
+    this.videoFilter = VideoFilter.sharp,
+    this.filterIntensity = 0.5,
+    this.colorCorrection = false,
   });
 
   GamepadLayout? portraitCustom;
@@ -527,6 +532,13 @@ class LayoutSettings {
   /// per-game in the in-game menu for tilt and gyro cartridges.
   double tiltSensitivity;
   double gyroSensitivity;
+
+  /// Video options (M4): how the frame scales, the pixel filter, that filter's
+  /// strength, and GBA colour correction.
+  VideoScaling videoScaling;
+  VideoFilter videoFilter;
+  double filterIntensity;
+  bool colorCorrection;
 
   static const int schemaVersion = 4;
 
@@ -572,6 +584,10 @@ class LayoutSettings {
         'rumble': rumble,
         'tiltSensitivity': tiltSensitivity,
         'gyroSensitivity': gyroSensitivity,
+        'videoScaling': videoScaling.name,
+        'videoFilter': videoFilter.name,
+        'filterIntensity': filterIntensity,
+        'colorCorrection': colorCorrection,
         'portrait': portraitCustom?.toJson(),
         'landscape': landscapeCustom?.toJson(),
       };
@@ -592,6 +608,10 @@ class LayoutSettings {
     final rumble = json['rumble'] as bool? ?? true;
     final tiltSensitivity = (json['tiltSensitivity'] as num?)?.toDouble() ?? 1.0;
     final gyroSensitivity = (json['gyroSensitivity'] as num?)?.toDouble() ?? 1.0;
+    final videoScaling = VideoScaling.byName(json['videoScaling'] as String?);
+    final videoFilter = VideoFilter.byName(json['videoFilter'] as String?);
+    final filterIntensity = (json['filterIntensity'] as num?)?.toDouble() ?? 0.5;
+    final colorCorrection = json['colorCorrection'] as bool? ?? false;
 
     GamepadLayout? layoutAt(String key) {
       final v = json[key];
@@ -612,6 +632,10 @@ class LayoutSettings {
         rumble: rumble,
         tiltSensitivity: tiltSensitivity,
         gyroSensitivity: gyroSensitivity,
+        videoScaling: videoScaling,
+        videoFilter: videoFilter,
+        filterIntensity: filterIntensity,
+        colorCorrection: colorCorrection,
       );
     }
 
@@ -639,6 +663,10 @@ class LayoutSettings {
       rumble: rumble,
       tiltSensitivity: tiltSensitivity,
       gyroSensitivity: gyroSensitivity,
+      videoScaling: videoScaling,
+      videoFilter: videoFilter,
+      filterIntensity: filterIntensity,
+      colorCorrection: colorCorrection,
     );
   }
 }

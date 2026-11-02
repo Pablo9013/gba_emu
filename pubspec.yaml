@@ -26,6 +26,10 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  # Video filters (M4): GPU fragment shaders applied on the UI side.
+  shaders:
+    - shaders/scanlines.frag
+    - shaders/lcd_grid.frag
   assets:
     # mGBA's licence text, surfaced on the About / licences page (MPL-2.0).
     - native/third_party/mgba/LICENSE
