@@ -11,6 +11,7 @@ import 'package:gba_emu/ui/gamepad_layout.dart';
 import 'package:gba_emu/ui/theme.dart';
 import 'package:path/path.dart' as p;
 
+import 'fake_cloud_store.dart';
 import 'fake_library.dart';
 import 'test_fonts.dart';
 
@@ -47,6 +48,7 @@ void main() {
         home: LibraryScreen(
           settings: LayoutSettings(),
           repo: LayoutRepository(FileLayoutStore()),
+          cloud: testCloudManager(),
           onSettingsChanged: () {},
           onReturnFromGame: () async {},
           launchOverride: (game, {required bool resume}) async =>

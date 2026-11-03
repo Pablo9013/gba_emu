@@ -18,6 +18,7 @@ import 'package:gba_emu/ui/theme.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
+import 'fake_cloud_store.dart';
 import 'fake_library.dart';
 import 'test_fonts.dart';
 
@@ -85,6 +86,7 @@ void main() {
         home: LibraryScreen(
           settings: LayoutSettings(themeMode: mode, accent: accent),
           repo: LayoutRepository(FileLayoutStore()),
+          cloud: testCloudManager(),
           onSettingsChanged: () {},
           onReturnFromGame: () async {},
         ),
@@ -99,6 +101,7 @@ void main() {
             builder: (context, snap) => snap.hasData
                 ? SettingsScreen(
                     library: snap.data!,
+                    cloud: testCloudManager(),
                     settings: LayoutSettings(themeMode: mode, accent: accent),
                     onChanged: () {},
                     onAbout: () {},

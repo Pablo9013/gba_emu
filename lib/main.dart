@@ -6,10 +6,13 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 
+import 'cloud/cloud_manager.dart';
+import 'cloud/cloud_sync.dart' show ConflictChoice;
 import 'emulator/game_library.dart';
 import 'emulator/gba_core.dart';
 import 'emulator/save_states.dart';
 import 'input/controller_mappings.dart';
+import 'ui/cloud_dialogs.dart';
 import 'ui/controller_mapping_screen.dart';
 import 'ui/emulator_screen.dart';
 import 'ui/gamepad_layout.dart';
@@ -53,11 +56,24 @@ class _GbaAppState extends State<GbaApp> {
   final LayoutRepository _repo = LayoutRepository(FileLayoutStore());
   LayoutSettings _settings = LayoutSettings.defaults();
 
+  // Cloud saves (M5): off until the user signs in. Conflicts are resolved via a
+  // dialog shown through the app's navigator.
+  final CloudManager _cloud = CloudManager();
+  final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
+
   @override
   void initState() {
     super.initState();
     _repo.load().then((s) {
       if (mounted) setState(() => _settings = s);
+    });
+    _cloud.conflictResolver = (c) {
+      final ctx = _navKey.currentContext;
+      return ctx != null ? showCloudConflict(ctx, c) : Future.value(ConflictChoice.keepDevice);
+    };
+    // Restore a prior session and sync on launch (no-op if signed out/offline).
+    _cloud.restore().then((_) {
+      if (_cloud.isSignedIn) _cloud.syncNow();
     });
   }
 
@@ -72,18 +88,22 @@ class _GbaAppState extends State<GbaApp> {
   Future<void> _reloadSettings() async {
     final s = await _repo.load();
     if (mounted) setState(() => _settings = s);
+    // Sync when leaving a game (queued/ignored if signed out or offline).
+    if (_cloud.isSignedIn) _cloud.syncNow();
   }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: appName,
+      navigatorKey: _navKey,
       theme: buildTheme(AppThemeMode.light, _settings.accent),
       darkTheme: buildTheme(AppThemeMode.dark, _settings.accent),
       themeMode: _settings.themeMode.isDark ? ThemeMode.dark : ThemeMode.light,
       home: LibraryScreen(
         settings: _settings,
         repo: _repo,
+        cloud: _cloud,
         onSettingsChanged: _saveSettings,
         onReturnFromGame: _reloadSettings,
       ),
@@ -96,6 +116,7 @@ class LibraryScreen extends StatefulWidget {
     super.key,
     required this.settings,
     required this.repo,
+    required this.cloud,
     required this.onSettingsChanged,
     required this.onReturnFromGame,
     this.launchOverride,
@@ -103,6 +124,7 @@ class LibraryScreen extends StatefulWidget {
 
   final LayoutSettings settings;
   final LayoutRepository repo;
+  final CloudManager cloud;
   final VoidCallback onSettingsChanged;
   final Future<void> Function() onReturnFromGame;
 
@@ -344,6 +366,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     await Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => SettingsScreen(
         library: _library!,
+        cloud: widget.cloud,
         settings: widget.settings,
         onChanged: widget.onSettingsChanged,
         onAbout: _showAbout,

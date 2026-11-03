@@ -8,6 +8,8 @@ import 'dart:ui' as ui;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
+import '../cloud/cloud_manager.dart';
+import '../cloud/cloud_sync.dart' show SyncStatus;
 import '../emulator/game_library.dart';
 import 'emulator_screen.dart' show FfSpeed;
 import 'gamepad_layout.dart';
@@ -24,9 +26,11 @@ class SettingsScreen extends StatefulWidget {
     required this.onAbout,
     required this.onControls,
     required this.version,
+    required this.cloud,
   });
 
   final GameLibrary library;
+  final CloudManager cloud;
   final LayoutSettings settings;
   final VoidCallback onChanged; // persist + rebuild the themed app
   final VoidCallback onAbout;
@@ -44,6 +48,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // the game uses, so the preview matches the real thing.
   ui.Image? _previewImage;
   VideoShaders? _videoShaders;
+
+  // Cloud saves UI state.
+  bool _cloudBusy = false;
+  String? _cloudStatus;
 
   @override
   void initState() {
@@ -93,6 +101,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             _card(c, 'Video', _video(c)),
             const SizedBox(height: 16),
             _card(c, 'Gameplay', _gameplay(c)),
+            const SizedBox(height: 16),
+            _card(c, 'Cloud saves', _cloudSaves(c)),
             const SizedBox(height: 16),
             _card(c, 'System', _system(c)),
           ],
@@ -340,6 +350,104 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
         ],
       );
+
+  // --- Cloud saves ----------------------------------------------------------
+
+  List<Widget> _cloudSaves(AppColors c) {
+    final cloud = widget.cloud;
+    if (!cloud.isSignedIn) {
+      return [
+        Text(
+          'Off — your saves stay on this device. Sign in to back up saves, '
+          'states and cheats to a private folder in your Google Drive (never '
+          'your ROMs), and restore them on another device.',
+          style: nunito(14, FontWeight.w600, c.secondary),
+        ),
+        const SizedBox(height: 12),
+        FilledButton.icon(
+          onPressed: _cloudBusy ? null : _cloudSignIn,
+          icon: const Icon(Icons.cloud_outlined),
+          label: const Text('Sign in with Google'),
+        ),
+        if (_cloudStatus != null) ...[const SizedBox(height: 8), _cloudStatusText(c)],
+      ];
+    }
+    return [
+      Text('Signed in as ${cloud.accountLabel ?? ''}',
+          style: nunito(15, FontWeight.w700, c.text)),
+      const SizedBox(height: 4),
+      _tapRow(c, 'Sync now', _cloudBusy ? 'Syncing…' : 'Back up + restore',
+          _cloudBusy ? () {} : _cloudSync),
+      _tapRow(c, 'Sign out', 'Keeps local data', _cloudBusy ? () {} : _cloudSignOut),
+      _tapRow(c, 'Delete cloud data', 'Remove the Drive backup',
+          _cloudBusy ? () {} : _cloudDelete),
+      if (_cloudStatus != null) ...[const SizedBox(height: 4), _cloudStatusText(c)],
+    ];
+  }
+
+  Widget _cloudStatusText(AppColors c) =>
+      Text(_cloudStatus!, style: nunito(13, FontWeight.w600, c.secondary));
+
+  Future<void> _runSync() async {
+    final r = await widget.cloud.syncNow();
+    _cloudStatus = switch (r.status) {
+      SyncStatus.ok => 'Synced — ${r.uploaded} up, ${r.downloaded} down'
+          '${r.conflicts > 0 ? ', ${r.conflicts} conflict(s)' : ''}',
+      SyncStatus.offline => 'Offline — will sync when you’re back online',
+      SyncStatus.notSignedIn => 'Not signed in',
+    };
+  }
+
+  Future<void> _cloudSignIn() async {
+    setState(() => _cloudBusy = true);
+    try {
+      await widget.cloud.signIn();
+      await _runSync();
+    } catch (_) {
+      _cloudStatus = 'Sign-in failed or cancelled';
+    } finally {
+      if (mounted) setState(() => _cloudBusy = false);
+    }
+  }
+
+  Future<void> _cloudSync() async {
+    setState(() => _cloudBusy = true);
+    try {
+      await _runSync();
+    } finally {
+      if (mounted) setState(() => _cloudBusy = false);
+    }
+  }
+
+  Future<void> _cloudSignOut() async {
+    await widget.cloud.signOut();
+    if (mounted) setState(() => _cloudStatus = null);
+  }
+
+  Future<void> _cloudDelete() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete cloud data?'),
+        content: const Text('Removes the backup from your Google Drive. Your '
+            'local saves stay on this device.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    setState(() => _cloudBusy = true);
+    try {
+      await widget.cloud.deleteCloudData();
+      _cloudStatus = 'Cloud data deleted';
+    } catch (_) {
+      _cloudStatus = 'Could not delete cloud data';
+    } finally {
+      if (mounted) setState(() => _cloudBusy = false);
+    }
+  }
 
   List<Widget> _gameplay(AppColors c) => [
         _switchRow(c, 'Hide system bars', s.hideSystemBars,
