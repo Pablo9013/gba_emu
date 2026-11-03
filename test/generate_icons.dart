@@ -34,13 +34,14 @@ class _IconPainter extends CustomPainter {
     if (mode == _Mode.full) {
       canvas.scale(k);
     } else {
-      // Face bbox is ~204 wide centred in 320 (~64%); nudge to ~60% to stay
-      // safely inside the 66% adaptive safe zone.
-      const face = 0.62;
-      final s = size.width * face / 204.0;
+      // Bull head (face + horns) bbox is ~236 wide x ~218 tall, centred at
+      // ~(160,141). Scale it to ~60% so the horns stay inside the 66% adaptive
+      // safe zone.
+      const bull = 0.60;
+      final s = size.width * bull / 244.0;
       canvas.translate(size.width / 2, size.height / 2);
       canvas.scale(s);
-      canvas.translate(-160, -160); // 204-wide face is centred at (160,160)
+      canvas.translate(-160, -144); // centre the bull bbox
     }
 
     if (mode == _Mode.monochrome) {
@@ -51,13 +52,36 @@ class _IconPainter extends CustomPainter {
     if (mode == _Mode.full) {
       canvas.drawRect(const Rect.fromLTWH(0, 0, 320, 320), Paint()..color = _orange);
     }
-    // Black rounded face.
+    // Bull horns, then the black rounded face on top (so the horn bases tuck in).
+    _drawHorns(canvas, Paint()..color = Colors.black);
     canvas.drawRRect(
         RRect.fromRectAndRadius(
             const Rect.fromLTWH(58, 70, 204, 180), const Radius.circular(56)),
         Paint()..color = Colors.black);
     _paintFeatures(canvas);
   }
+
+  // Two curved horns sweeping up-and-out from the top of the head; drawn in the
+  // same colour as the face so the whole shape reads as a bull's head.
+  void _drawHorns(Canvas canvas, Paint paint) {
+    canvas.drawPath(_hornLeft(), paint);
+    canvas.drawPath(_hornRight(), paint);
+  }
+
+  // A big horn that covers the whole top shoulder of the head and sweeps to a
+  // point — so the head silhouette has two pointed top corners (no gap over the
+  // rounded shoulders), with a small valley between them at the centre.
+  Path _hornLeft() => Path()
+    ..moveTo(58, 112) // base, down the face's left side
+    ..cubicTo(42, 74, 38, 52, 40, 38) // outer edge up to the tip
+    ..cubicTo(80, 46, 126, 60, 152, 72) // inner edge across to the centre top
+    ..close();
+
+  Path _hornRight() => Path()
+    ..moveTo(262, 112)
+    ..cubicTo(278, 74, 282, 52, 280, 38)
+    ..cubicTo(240, 46, 194, 60, 168, 72)
+    ..close();
 
   void _paintFeatures(Canvas canvas) {
     // D-pad (peach plus with a rounded stroke).
@@ -87,6 +111,7 @@ class _IconPainter extends CustomPainter {
   // the launcher can tint it for themed icons.
   void _paintMonochrome(Canvas canvas) {
     canvas.saveLayer(const Rect.fromLTWH(0, 0, 320, 320), Paint());
+    _drawHorns(canvas, Paint()..color = Colors.white);
     canvas.drawRRect(
         RRect.fromRectAndRadius(
             const Rect.fromLTWH(58, 70, 204, 180), const Radius.circular(56)),
@@ -155,6 +180,8 @@ void main() {
       await _writePng('$dir/ic_launcher_foreground.png', adaptive, _Mode.foreground);
       await _writePng('$dir/ic_launcher_monochrome.png', adaptive, _Mode.monochrome);
     }
+    // 512x512 hi-res icon for the Play Store listing (full square mark).
+    await _writePng('docs/store-assets/play_icon_512.png', 512, _Mode.full);
     expect(File('$res/mipmap-xxxhdpi/ic_launcher.png').existsSync(), isTrue);
   });
 }
