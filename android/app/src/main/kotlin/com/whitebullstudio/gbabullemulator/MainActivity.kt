@@ -46,9 +46,9 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Name shown in the recents / task switcher.
+        // Launcher label is the short "Pocket"; use the full name in recents.
         @Suppress("DEPRECATION")
-        setTaskDescription(ActivityManager.TaskDescription("Super GBA"))
+        setTaskDescription(ActivityManager.TaskDescription("Pocket — GBA Emulator"))
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

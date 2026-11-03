@@ -1,8 +1,8 @@
-# Privacy Policy — Super GBA
+# Privacy Policy: Pocket — GBA Emulator
 
 **Last updated:** November 2026
 
-Super GBA ("the app") is developed by **White Bull Studio**, an
+Pocket — GBA Emulator ("the app") is developed by **White Bull Studio**, an
 individual developer based in **Costa Rica**. This policy explains what the app
 does and does not do with your information.
 

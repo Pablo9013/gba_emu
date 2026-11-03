@@ -21,9 +21,9 @@ import 'ui/settings_screen.dart';
 import 'ui/theme.dart';
 import 'ui/widgets.dart';
 
-/// Product name. Shown in the header, the task switcher and the About page,
-/// and used as the Android launcher label (see AndroidManifest).
-const String appName = 'Super GBA';
+/// Product name. Shown in the header, the task switcher and the About page.
+/// The Android launcher icon uses the shorter "Pocket" (see AndroidManifest).
+const String appName = 'Pocket — GBA Emulator';
 
 /// Keep in sync with pubspec `version`.
 const String appVersion = 'v0.6.1';

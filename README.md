@@ -1,4 +1,4 @@
-# Super GBA — v1.0 (closed testing)
+# Pocket — GBA Emulator (v1.0, closed testing)
 
 By White Bull Studio. A GBA emulator for Android, built in Flutter on top of the
 mGBA core. Package `com.whitebullstudio.gbabullemulator`. No games are included —
@@ -213,9 +213,10 @@ Use `--release` (or `--profile`) when judging speed. Debug builds of Dart are mu
   Kotlin package matches it. (The Dart package stays `gba_emu`; the input
   EventChannel name `gba_emu/input` is an internal Dart↔Kotlin contract and is
   intentionally left as-is.)
-- **Names:** the product name **Super GBA** is used as the launcher icon label
-  and in the library header, the About page, and the recents / task switcher
-  (set via `setTaskDescription` in `MainActivity`). The Android package id stays
+- **Names:** launcher icon label **Pocket** (short, so Android doesn't truncate
+  it under the icon); the full product name **Pocket — GBA Emulator** is used in
+  the library header, the About page, and the recents / task switcher (set via
+  `setTaskDescription` in `MainActivity`). The Android package id stays
   `com.whitebullstudio.gbabullemulator` (permanent) and the developer is
   **White Bull Studio**.
 

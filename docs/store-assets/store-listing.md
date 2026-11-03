@@ -1,18 +1,18 @@
-# Google Play store listing — Super GBA
+# Google Play store listing: Pocket — GBA Emulator
 
-All copy below uses only the descriptive abbreviation **"GBA"**. No console
-trademarks, no game titles, no bundled games. Users supply their own, legally
-obtained game files.
+All copy below uses only the descriptive abbreviation **"GBA"** (plus the plain
+word "Emulator"). No console trademarks, no game titles, no bundled games. Users
+supply their own, legally obtained game files.
 
 ---
 
 ## App name (≤ 30 chars)
 
 ```
-Super GBA
+Pocket — GBA Emulator
 ```
 
-(9 characters.)
+(21 characters.)
 
 ## Short description (≤ 80 chars)
 
@@ -25,10 +25,9 @@ Play your GBA games with saves, cheats, cloud backup and crisp video.
 ## Full description (≤ 4000 chars)
 
 ```
-Super GBA is a fast, modern emulator for 32-bit handheld games, built on the
-trusted mGBA core. Bring your own legally obtained game files and play them the
-way you want — with real saves, cheats, and optional cloud backup to your own
-Google Drive.
+Pocket is a fast, modern GBA emulator built on the trusted mGBA core. Bring
+your own legally obtained game files and play them the way you want — with real
+saves, cheats, and optional cloud backup to your own Google Drive.
 
 No games are included. You must supply your own game files, which you legally
 own.
@@ -71,7 +70,7 @@ own.
 
 ── PRIVACY ──
 
-Super GBA collects no personal data. Everything stays on your device unless you
+Pocket collects no personal data. Everything stays on your device unless you
 choose to enable cloud saves, in which case your data goes only to your own
 Google Drive. There are no ads and no analytics in this version. Full privacy
 policy is linked below.
@@ -79,9 +78,9 @@ policy is linked below.
 ── IMPORTANT ──
 
 This app does not include any games, and we cannot provide them. You must use
-your own game files that you legally own. Super GBA is an independent project
-and is not affiliated with, endorsed by, or associated with any hardware or
-game publisher.
+your own game files that you legally own. Pocket is an independent project and
+is not affiliated with, endorsed by, or associated with any hardware or game
+publisher.
 
 Made with care by White Bull Studio.
 ```
