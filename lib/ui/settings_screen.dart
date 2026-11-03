@@ -261,15 +261,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
             borderRadius: BorderRadius.circular(12),
             child: AspectRatio(
               aspectRatio: 3 / 2,
-              child: CustomPaint(
-                painter: GameScreenPainter(
-                  image: preview,
-                  filter: s.videoFilter,
-                  intensity: s.filterIntensity,
-                  colorCorrection: s.colorCorrection,
-                  shaders: _videoShaders,
-                ),
-              ),
+              child: LayoutBuilder(builder: (ctx, cons) {
+                // Place the frame exactly like the game does, so toggling
+                // Fit/Integer shows the real difference (Integer = exact
+                // multiple, centred with black bars).
+                final box = Size(cons.maxWidth, cons.maxHeight);
+                final dpr = MediaQuery.of(ctx).devicePixelRatio;
+                final dst = videoDrawRect(Offset.zero & box, dpr, s.videoScaling);
+                return ColoredBox(
+                  color: Colors.black,
+                  child: Stack(children: [
+                    Positioned.fromRect(
+                      rect: dst,
+                      child: CustomPaint(
+                        painter: GameScreenPainter(
+                          image: preview,
+                          filter: s.videoFilter,
+                          intensity: s.filterIntensity,
+                          colorCorrection: s.colorCorrection,
+                          shaders: _videoShaders,
+                        ),
+                      ),
+                    ),
+                  ]),
+                );
+              }),
             ),
           ),
         ),
