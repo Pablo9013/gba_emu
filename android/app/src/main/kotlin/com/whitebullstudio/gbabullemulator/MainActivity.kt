@@ -46,10 +46,9 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // The launcher icon is labelled "GBA Bull" (short, so Android doesn't
-        // truncate it); use the full name in the recents / task switcher.
+        // Name shown in the recents / task switcher.
         @Suppress("DEPRECATION")
-        setTaskDescription(ActivityManager.TaskDescription("GBA Bull Emulator"))
+        setTaskDescription(ActivityManager.TaskDescription("Super GBA"))
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

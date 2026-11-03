@@ -1,4 +1,4 @@
-# Google Play store listing — GBA Bull Emulator
+# Google Play store listing — Super GBA
 
 All copy below uses only the descriptive abbreviation **"GBA"**. No console
 trademarks, no game titles, no bundled games. Users supply their own, legally
@@ -9,10 +9,10 @@ obtained game files.
 ## App name (≤ 30 chars)
 
 ```
-GBA Bull Emulator
+Super GBA
 ```
 
-(17 characters.)
+(9 characters.)
 
 ## Short description (≤ 80 chars)
 
@@ -25,10 +25,10 @@ Play your GBA games with saves, cheats, cloud backup and crisp video.
 ## Full description (≤ 4000 chars)
 
 ```
-GBA Bull Emulator is a fast, modern emulator for 32-bit handheld games,
-built on the trusted mGBA core. Bring your own legally obtained game files
-and play them the way you want — with real saves, cheats, and optional cloud
-backup to your own Google Drive.
+Super GBA is a fast, modern emulator for 32-bit handheld games, built on the
+trusted mGBA core. Bring your own legally obtained game files and play them the
+way you want — with real saves, cheats, and optional cloud backup to your own
+Google Drive.
 
 No games are included. You must supply your own game files, which you legally
 own.
@@ -71,17 +71,17 @@ own.
 
 ── PRIVACY ──
 
-GBA Bull Emulator collects no personal data. Everything stays on your device
-unless you choose to enable cloud saves, in which case your data goes only to
-your own Google Drive. There are no ads and no analytics in this version.
-Full privacy policy is linked below.
+Super GBA collects no personal data. Everything stays on your device unless you
+choose to enable cloud saves, in which case your data goes only to your own
+Google Drive. There are no ads and no analytics in this version. Full privacy
+policy is linked below.
 
 ── IMPORTANT ──
 
 This app does not include any games, and we cannot provide them. You must use
-your own game files that you legally own. GBA Bull Emulator is an independent
-project and is not affiliated with, endorsed by, or associated with any
-hardware or game publisher.
+your own game files that you legally own. Super GBA is an independent project
+and is not affiliated with, endorsed by, or associated with any hardware or
+game publisher.
 
 Made with care by White Bull Studio.
 ```
@@ -95,6 +95,6 @@ Made with care by White Bull Studio.
 - **Privacy policy URL:** host `docs/privacy-policy.html` (e.g. GitHub Pages) and
   paste the public URL.
 - **Feature graphic:** `docs/store-assets/feature_graphic_1024x500.png`.
-- **App icon:** 512×512 — export from the launcher icon (orange horned-head mark).
+- **App icon:** 512×512 — `docs/store-assets/play_icon_512.png` (orange gamepad-face mark).
 - **Screenshots:** capture on-device (library, in-game, settings/video options,
   cloud saves) — min. 2 phone screenshots required.

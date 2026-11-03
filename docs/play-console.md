@@ -1,4 +1,4 @@
-# Play Console & Google Cloud setup — GBA Bull Emulator
+# Play Console & Google Cloud setup — Super GBA
 
 Guidance for configuring the Play Console listing/compliance and the Google Cloud
 OAuth client that Cloud saves (M5) needs. You do the Console/Cloud steps; this
@@ -86,11 +86,11 @@ Cloud saves won't sign in until you configure an OAuth client for this app. On
 Android, google_sign_in matches by **package name + signing-certificate SHA-1**
 — no client ID is embedded in the app.
 
-1. **Google Cloud Console** → create a project (e.g. "GBA Bull Emulator").
+1. **Google Cloud Console** → create a project (e.g. "Super GBA").
 2. **APIs & Services → Library →** enable the **Google Drive API**.
 3. **OAuth consent screen:**
    - User type **External**.
-   - App name **GBA Bull Emulator**, your support email, developer contact email.
+   - App name **Super GBA**, your support email, developer contact email.
    - **Scopes:** add **only** `.../auth/drive.appdata`. Do **not** add broader
      Drive scopes (keeps you out of Google's restricted-scope verification).
    - While in testing, add your testers under **Test users** (the same people as
