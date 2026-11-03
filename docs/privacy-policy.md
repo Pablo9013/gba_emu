@@ -6,7 +6,7 @@ GBA Bull Emulator ("the app") is developed by **White Bull Studio**, an
 individual developer based in **Costa Rica**. This policy explains what the app
 does and does not do with your information.
 
-Contact: **<CONTACT_EMAIL_PLACEHOLDER>** *(replace before publishing)*
+Contact: **jpduartewhitebullstudio@gmail.com**
 
 ## Summary
 
