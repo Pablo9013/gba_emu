@@ -135,6 +135,105 @@ def _pack_rom(code: list, title: bytes, game_code: bytes) -> bytes:
     return bytes(rom)
 
 
+# Normal (32-bit) mode is master/slave: in real hardware only the clock owner
+# writes the start bit; the slave just receives on the owner's clock. mGBA's
+# lockstep implements it one-directionally (the child receives the owner's word;
+# the owner reads back 0xFFFFFFFF). There is no readable role bit in Normal mode,
+# so — unlike the symmetric Multiplayer ROM — we build two ROMs and the harness
+# loads the owner one into player 0 and the child one into player 1.
+_N32_MAGIC = 0xAB  # owner sends 0xABABABAB; the child lights green on receiving it.
+
+
+def _build_n32_owner() -> bytes:
+    """Normal-32 clock owner (player 0): send 0xABABABAB, start, confirm the
+    transfer by reading back 0xFFFF (mGBA gives the owner no received data)."""
+    GREEN, RED, N32, START = 0x03E0, 0x001F, 0x1000, 0x80
+    code = [
+        dp_imm(MOV, 0, 0, 0x04000000),      # 0
+        dp_imm(ADD, 1, 0, 0x100),           # 1
+        dp_imm(MOV, 2, 0, 0x400),           # 2
+        dp_imm(ORR, 2, 2, 0x3),             # 3
+        strh_imm(2, 0, 0x00),               # 4: DISPCNT
+        dp_imm(MOV, 2, 0, 0x00),            # 5
+        strh_imm(2, 1, 0x34),               # 6: RCNT = 0
+        dp_imm(MOV, 14, 0, 0x00),           # 7: latch
+        dp_imm(MOV, 6, 0, _N32_MAGIC),      # 8
+        dp_reg(ORR, 6, 6, 6, LSL, 8),       # 9: r6 = 0xABAB
+        dp_imm(MOV, 2, 0, N32),             # 10
+        strh_imm(2, 1, 0x28),               # 11: SIOCNT = Normal-32
+        # loop: (12)
+        strh_imm(6, 1, 0x20),               # 12: SIODATA32 lo
+        strh_imm(6, 1, 0x22),               # 13: SIODATA32 hi
+        dp_imm(MOV, 5, 0, N32 | START),     # 14
+        strh_imm(5, 1, 0x28),               # 15: start
+        # wait: (16)
+        ldrh_imm(2, 1, 0x28),               # 16
+        dp_imm(TST, 0, 2, START, s=1),      # 17: busy?
+        0,                                  # 18: bne wait
+        ldrh_imm(4, 1, 0x20),               # 19: read lo (owner gets 0xFFFF)
+        dp_imm(MOV, 2, 0, 0xFF),            # 20
+        dp_reg(ORR, 2, 2, 2, LSL, 8),       # 21: r2 = 0xFFFF
+        dp_reg(CMP, 0, 4, 2, s=1),          # 22
+        dp_imm(MOV, 14, 0, 0x1, cond=EQ),   # 23: latch on confirmed transfer
+        dp_imm(CMP, 0, 14, 0x0, s=1),       # 24
+        dp_imm(MOV, 10, 0, GREEN, cond=NE), # 25
+        dp_imm(MOV, 10, 0, RED, cond=EQ),   # 26
+        dp_reg(ORR, 10, 10, 10, LSL, 16),   # 27
+        dp_imm(MOV, 11, 0, 0x06000000),     # 28
+        dp_imm(MOV, 12, 0, 0x12C00),        # 29
+        # fill: (30)
+        str_post(10, 11, 4),                # 30
+        dp_imm(SUB, 12, 12, 0x4, s=1),      # 31
+        0,                                  # 32: bne fill
+        0,                                  # 33: b loop
+    ]
+    code[18] = branch(NE, CODE + 18 * 4, CODE + 16 * 4)
+    code[32] = branch(NE, CODE + 32 * 4, CODE + 30 * 4)
+    code[33] = branch(AL, CODE + 33 * 4, CODE + 12 * 4)
+    return _pack_rom(code, b"N32 OWNER\0", b"ZN3O")
+
+
+def _build_n32_child() -> bytes:
+    """Normal-32 slave (player 1): external clock, never starts a transfer — just
+    polls SIODATA32 and lights green once it holds the owner's 0xABABABAB."""
+    GREEN, RED, N32 = 0x03E0, 0x001F, 0x1000
+    code = [
+        dp_imm(MOV, 0, 0, 0x04000000),      # 0
+        dp_imm(ADD, 1, 0, 0x100),           # 1
+        dp_imm(MOV, 2, 0, 0x400),           # 2
+        dp_imm(ORR, 2, 2, 0x3),             # 3
+        strh_imm(2, 0, 0x00),               # 4: DISPCNT
+        dp_imm(MOV, 2, 0, 0x00),            # 5
+        strh_imm(2, 1, 0x34),               # 6: RCNT = 0
+        dp_imm(MOV, 14, 0, 0x00),           # 7: latch
+        dp_imm(MOV, 6, 0, _N32_MAGIC),      # 8
+        dp_reg(ORR, 6, 6, 6, LSL, 8),       # 9: r6 = 0xABAB (expected)
+        dp_imm(MOV, 2, 0, N32),             # 10: r2 = Normal-32 (kept in r2)
+        strh_imm(2, 1, 0x28),               # 11: SIOCNT = Normal-32 (slave, no start)
+        # loop: (12) re-assert the mode each pass so the owner always sees us
+        # "ready" (SIOCNT role/ready bits only update on a write) — exactly what
+        # keeps the Multiplayer ROM's handshake from racing at startup.
+        strh_imm(2, 1, 0x28),               # 12: SIOCNT = Normal-32 (re-assert)
+        ldrh_imm(4, 1, 0x20),               # 13: read SIODATA32 lo
+        dp_reg(CMP, 0, 4, 6, s=1),          # 14: == 0xABAB (owner's word)?
+        dp_imm(MOV, 14, 0, 0x1, cond=EQ),   # 15: latch
+        dp_imm(CMP, 0, 14, 0x0, s=1),       # 16
+        dp_imm(MOV, 10, 0, GREEN, cond=NE), # 17
+        dp_imm(MOV, 10, 0, RED, cond=EQ),   # 18
+        dp_reg(ORR, 10, 10, 10, LSL, 16),   # 19
+        dp_imm(MOV, 11, 0, 0x06000000),     # 20
+        dp_imm(MOV, 12, 0, 0x12C00),        # 21
+        # fill: (22)
+        str_post(10, 11, 4),                # 22
+        dp_imm(SUB, 12, 12, 0x4, s=1),      # 23
+        0,                                  # 24: bne fill
+        0,                                  # 25: b loop
+    ]
+    code[24] = branch(NE, CODE + 24 * 4, CODE + 22 * 4)
+    code[25] = branch(AL, CODE + 25 * 4, CODE + 12 * 4)
+    return _pack_rom(code, b"N32 CHILD\0", b"ZN3C")
+
+
 def build_link(mode: str = "multi") -> bytes:
     """A link-cable test ROM.
 
@@ -148,8 +247,12 @@ def build_link(mode: str = "multi") -> bytes:
     I/O: base r0 = 0x04000000; r1 = 0x04000100 so the SIO registers (0x120..)
     fit the 8-bit halfword offset limit.
     """
+    if mode == "n32owner":
+        return _build_n32_owner()
+    if mode == "n32child":
+        return _build_n32_child()
     if mode != "multi":
-        raise ValueError(f"unsupported link mode {mode!r}")  # Normal-32: TODO
+        raise ValueError(f"unsupported link mode {mode!r}")
     MULTI = 0x2000            # SIOCNT multiplayer mode
     START = 0x80             # SIOCNT start/busy bit
     SLAVE = 0x04             # SIOCNT bit2: 0 = clock owner once connected
@@ -223,9 +326,20 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     soundbias = "--soundbias" in args
     link = "--link" in args
-    args = [a for a in args if a not in ("--soundbias", "--link")]
-    out = args[0] if args else ("link.gba" if link else "test.gba")
+    n32_owner = "--link-n32-owner" in args
+    n32_child = "--link-n32-child" in args
+    flags = ("--soundbias", "--link", "--link-n32-owner", "--link-n32-child")
+    args = [a for a in args if a not in flags]
+    if n32_owner:
+        data, kind, default = build_link("n32owner"), " (link cable, normal-32 owner)", "link_n32_owner.gba"
+    elif n32_child:
+        data, kind, default = build_link("n32child"), " (link cable, normal-32 child)", "link_n32_child.gba"
+    elif link:
+        data, kind, default = build_link("multi"), " (link cable, multiplayer)", "link.gba"
+    else:
+        data = build(soundbias=soundbias)
+        kind, default = (" (SOUNDBIAS 65536 Hz)" if soundbias else ""), "test.gba"
+    out = args[0] if args else default
     with open(out, "wb") as f:
-        f.write(build_link() if link else build(soundbias=soundbias))
-    kind = " (link cable, multiplayer)" if link else (" (SOUNDBIAS 65536 Hz)" if soundbias else "")
+        f.write(data)
     print(f"wrote {out}{kind}")
