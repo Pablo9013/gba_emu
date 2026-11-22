@@ -59,6 +59,8 @@ class GbaEvent {
 
 final class _GbaEmu extends Opaque {}
 
+final class _GbaLink extends Opaque {}
+
 final class _NativeEvent extends Struct {
   @Uint32()
   external int id;
@@ -102,6 +104,13 @@ typedef _SetRtcC = Void Function(Pointer<_GbaEmu>, Int64);
 typedef _SetRtc = void Function(Pointer<_GbaEmu>, int);
 typedef _OverrideHwC = Int32 Function(Pointer<Utf8>);
 typedef _OverrideHw = int Function(Pointer<Utf8>);
+// Link cable (v2.0 M1).
+typedef _LinkCreateC = Pointer<_GbaLink> Function(Pointer<_GbaEmu>, Pointer<_GbaEmu>);
+typedef _LinkCreate = Pointer<_GbaLink> Function(Pointer<_GbaEmu>, Pointer<_GbaEmu>);
+typedef _LinkDestroyC = Void Function(Pointer<_GbaLink>);
+typedef _LinkDestroy = void Function(Pointer<_GbaLink>);
+typedef _LinkPlayersC = Int32 Function(Pointer<_GbaLink>);
+typedef _LinkPlayers = int Function(Pointer<_GbaLink>);
 
 DynamicLibrary _openBridge() {
   if (Platform.isAndroid || Platform.isLinux) {
@@ -144,7 +153,13 @@ class _Bindings {
         setLuminance = lib.lookupFunction<_SetVoidIntC, _SetVoidInt>('gba_set_luminance'),
         setRtcOverride = lib.lookupFunction<_SetRtcC, _SetRtc>('gba_set_rtc_override'),
         rumbleAmplitude = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_rumble_amplitude'),
-        overrideHw = lib.lookupFunction<_OverrideHwC, _OverrideHw>('gba_override_hw');
+        overrideHw = lib.lookupFunction<_OverrideHwC, _OverrideHw>('gba_override_hw'),
+        linkLocalCreate = lib.lookupFunction<_LinkCreateC, _LinkCreate>('gba_link_local_create'),
+        linkDestroy = lib.lookupFunction<_LinkDestroyC, _LinkDestroy>('gba_link_destroy'),
+        linkPlayers = lib.lookupFunction<_LinkPlayersC, _LinkPlayers>('gba_link_players'),
+        linkPlayerId = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_player_id'),
+        linkWaiting = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_waiting'),
+        setAudioMuted = lib.lookupFunction<_SetVoidIntC, _SetVoidInt>('gba_set_audio_muted');
 
   final _CreateC create;
   final _VoidEmu destroy;
@@ -175,6 +190,12 @@ class _Bindings {
   final _SetRtc setRtcOverride;
   final _IntEmu rumbleAmplitude;
   final _OverrideHw overrideHw;
+  final _LinkCreate linkLocalCreate;
+  final _LinkDestroy linkDestroy;
+  final _LinkPlayers linkPlayers;
+  final _IntEmu linkPlayerId;
+  final _IntEmu linkWaiting;
+  final _SetVoidInt setAudioMuted;
 }
 
 /// A snapshot of emulation performance for the on-screen overlay.
@@ -350,6 +371,28 @@ class GbaCore {
   /// Rumble strength the running game is requesting, 0..255.
   int get rumbleAmplitude => _bindings.rumbleAmplitude(_check());
 
+  // --- Link cable (v2.0 M1) -------------------------------------------------
+
+  /// Links this core (becomes player 0, the clock owner) with [other] (player 1)
+  /// for local link-cable play. Both cores must be running. Returns a [GbaLink]
+  /// to control the session, or null if they can't be linked. Call
+  /// [GbaLink.dispose] to end the session (both cores then run solo again).
+  GbaLink? linkLocal(GbaCore other) {
+    final link = _bindings.linkLocalCreate(_check(), other._check());
+    return link == nullptr ? null : GbaLink._(link, this, other);
+  }
+
+  /// This core's assigned link player id (0 = clock owner, 1 = guest), or -1
+  /// when not linked.
+  int get linkPlayerId => _bindings.linkPlayerId(_check());
+
+  /// True while this core is parked waiting for its link partner (overlay hint).
+  bool get linkWaiting => _bindings.linkWaiting(_check()) != 0;
+
+  /// Mutes/unmutes this core's audio. While linked, only the active game's sound
+  /// plays, so the inactive one is muted (it then runs clock-timed at 1.0x).
+  void setAudioMuted(bool muted) => _bindings.setAudioMuted(_check(), muted ? 1 : 0);
+
   /// Which cartridge peripherals a game has, from mGBA's override database,
   /// looked up by its 4-char game code. Doesn't need a running core.
   static CartridgeHardware hardwareForCode(String gameCode) {
@@ -381,5 +424,32 @@ class GbaCore {
     } finally {
       malloc.free(native);
     }
+  }
+}
+
+/// A local link-cable session between two running [GbaCore]s (v2.0 M1). The
+/// cores keep their own emulation threads; the native bridge keeps them in
+/// cycle-lockstep. Create via [GbaCore.linkLocal]; call [dispose] to end it.
+class GbaLink {
+  GbaLink._(this._link, this.owner, this.guest);
+
+  final Pointer<_GbaLink> _link;
+
+  /// The clock owner (player 0) and the guest (player 1).
+  final GbaCore owner;
+  final GbaCore guest;
+  bool _disposed = false;
+
+  /// Players currently attached to the link (2 once both sides are up).
+  int get players => _disposed ? 0 : _bindings.linkPlayers(_link);
+
+  /// Both cores attached and exchanging.
+  bool get isReady => players >= 2;
+
+  /// Ends the session and frees it; [owner] and [guest] keep running, now solo.
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _bindings.linkDestroy(_link);
   }
 }
