@@ -195,6 +195,35 @@ GBA_API int gba_rumble_amplitude(GbaEmu* emu);
 // 0 if the game isn't in the database. Standalone — no emulator needed.
 GBA_API int gba_override_hw(const char* game_code);
 
+// --- Link cable (v2.0 M1: two games linked in one process) ------------------
+// Links two running emulators through mGBA's SIO lockstep coordinator, so their
+// games can trade/battle over a (virtual) link cable. Both `a` and `b` must be
+// RUNNING. `a` becomes the clock owner (player 0), `b` player 1. Each core keeps
+// its own emulation thread; the coordinator keeps them in cycle-lockstep.
+//
+// The attach happens on each emulation thread (queued like a command), so this
+// returns once the link object exists; use gba_link_players() to see when both
+// sides have actually attached. While linked the UI must disable save states,
+// fast-forward and rewind (they desync a session). Call gba_link_destroy()
+// before stopping or destroying either emu.
+typedef struct GbaLink GbaLink;
+
+GBA_API GbaLink* gba_link_local_create(GbaEmu* a, GbaEmu* b);
+// Detaches both cores (on their own threads) and frees the link. Safe to call
+// while the emus keep running; they return to solo play.
+GBA_API void gba_link_destroy(GbaLink* link);
+
+// Players currently attached to the coordinator (2 once both sides are up).
+GBA_API int gba_link_players(GbaLink* link);
+// This emu's assigned player id on its link (0 = clock owner), or -1 if solo.
+GBA_API int gba_link_player_id(GbaEmu* emu);
+// 1 while this emu is parked waiting for its link partner (for the overlay).
+GBA_API int gba_link_waiting(GbaEmu* emu);
+
+// Only the active game's sound should play; mute the other. 1 = mute. A muted
+// emu runs clock-timed at 1.0x instead of audio-paced. Safe to call any time.
+GBA_API void gba_set_audio_muted(GbaEmu* emu, int muted);
+
 #ifdef __cplusplus
 }
 #endif

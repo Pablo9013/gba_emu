@@ -1,0 +1,20 @@
+# ThreadSanitizer suppressions for the desktop tests.
+#
+# Run with: TSAN_OPTIONS=suppressions=native/test/tsan.supp ./link_test ...
+#
+# --- mGBA SIO lockstep: partner cycle-counter read during link teardown -------
+# When a core detaches from a link session (gba_link_destroy), mGBA's
+# _reconfigPlayers() reads the *remaining* core's mTimingCurrentTime() — a single
+# 4-byte, naturally-aligned cycle counter — while that core is still advancing
+# its own timing in runLoop on another thread. TSan flags the unsynchronised
+# access, but it is benign for us:
+#   * the access is a lone aligned 32-bit load/store (atomic on ARM/x86-64, no
+#     tearing), and
+#   * mGBA's lockstep is explicitly designed to tolerate small cycle drift
+#     between cores (that is the whole point of cycleOffset / hard-sync), and
+#   * it only happens at teardown, after which both cores run solo and the value
+#     is irrelevant.
+# It lives entirely in vendored mGBA code (native/third_party/mgba), which we do
+# not modify. The steady state (attach + transfers + sleep/wake) is race-free.
+race:mTimingCurrentTime
+race:_reconfigPlayers

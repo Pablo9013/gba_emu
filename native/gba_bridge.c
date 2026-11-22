@@ -36,6 +36,8 @@
 #include <mgba/gba/core.h>
 #include <mgba/gba/interface.h> // GBALuminanceSource, GBAOverrideFind, HW_* flags
 #include <mgba/internal/gba/cheats.h> // GBA_CHEAT_AUTODETECT
+#include <mgba/core/lockstep.h> // mLockstepUser
+#include <mgba/internal/gba/sio/lockstep.h> // GBASIOLockstep* (link cable)
 #include <mgba-util/audio-buffer.h>
 #include <mgba-util/audio-resampler.h>
 #include <mgba-util/crc32.h>
@@ -121,6 +123,25 @@ struct GbaEmu {
 	struct mRotationSource rotation;
 	struct GBALuminanceSource luminanceSrc;
 	struct mRumbleIntegrator rumble;
+
+	// --- Link cable (v2.0 M1) ---------------------------------------------
+	// Set up from Dart (gba_link_local_create); the attach/detach itself runs
+	// on this emu's own thread (linkOp), since it touches core/SIO state.
+	struct GBASIOLockstepCoordinator* linkCoord; // shared; owned by GbaLink (NULL = solo)
+	struct GBASIOLockstepDriver linkDriver;
+	struct mLockstepUser linkUser;
+	int linkRequestedId;           // 0 for player A (clock owner), 1 for player B
+	_Atomic int linkOp;            // 0 none, 1 attach requested, 2 detach requested
+	_Atomic int linkAttached;      // 1 once attached on the emu thread
+	_Atomic int linkPlayerId;      // assigned player id, -1 until known / solo
+	_Atomic int audioMuted;        // 1 => inactive linked game: clock-timed, silent
+	// Parking: the lockstep's sleep/wake park this thread between syncs instead
+	// of busy-spinning. sleep() (self, under the coordinator mutex) sets the
+	// flag; wake() (often the partner's thread) clears it and signals the cv.
+	_Atomic int linkAsleep;        // 1 => should park
+	_Atomic int linkParked;        // 1 => actually blocked in the park wait (overlay)
+	pthread_mutex_t linkMtx;
+	pthread_cond_t linkCv;
 };
 
 // Recover the GbaEmu that embeds a peripheral source from the source pointer.
@@ -149,6 +170,12 @@ static void bridgeLog(struct mLogger* logger, int category, enum mLogLevel level
 }
 
 static struct mLogger bridgeLogger = { .log = bridgeLog, .filter = NULL };
+
+// mGBA's default logger is a process-global. Set it exactly once so creating a
+// second core (for a link session) doesn't write it while the first core's
+// emulation thread is reading it through mLog (a benign-but-real data race).
+static pthread_once_t loggerOnce = PTHREAD_ONCE_INIT;
+static void installLogger(void) { mLogSetDefaultLogger(&bridgeLogger); }
 
 // --- small helpers ---------------------------------------------------------
 
@@ -426,6 +453,134 @@ static int overrideHwForCode(const char* code) {
 	return ov.hardware;
 }
 
+// --- link cable (v2.0 M1) ---------------------------------------------------
+//
+// Two emulators share one GBASIOLockstepCoordinator. Each core gets its own
+// GBASIOLockstepDriver + mLockstepUser. The coordinator keeps the two cores in
+// cycle-lockstep through one mutex; when a core must wait for its partner it
+// calls our sleep() (a non-blocking flag set), and the emulation thread then
+// parks on linkCv until a wake() from the partner's thread.
+
+struct GbaLink {
+	struct GBASIOLockstepCoordinator coord;
+	GbaEmu* a;
+	GbaEmu* b;
+};
+
+// sleep() is always called on this emu's own thread, under the coordinator
+// mutex (self-sleep). We only raise a flag; the thread loop parks when it sees
+// it, so we never block while holding the coordinator mutex.
+static void linkSleep(struct mLockstepUser* u) {
+	struct GbaEmu* e = EMU_FROM(u, linkUser);
+	atomic_store(&e->linkAsleep, 1);
+}
+
+// wake() may come from the PARTNER's thread (under the coordinator mutex). Clear
+// the flag and signal, taking linkMtx so a concurrently-parking thread can't
+// miss the wakeup.
+static void linkWake(struct mLockstepUser* u) {
+	struct GbaEmu* e = EMU_FROM(u, linkUser);
+	pthread_mutex_lock(&e->linkMtx);
+	atomic_store(&e->linkAsleep, 0);
+	pthread_cond_signal(&e->linkCv);
+	pthread_mutex_unlock(&e->linkMtx);
+}
+
+static int linkRequestedId(struct mLockstepUser* u) {
+	return EMU_FROM(u, linkUser)->linkRequestedId;
+}
+
+static void linkPlayerIdChanged(struct mLockstepUser* u, int id) {
+	atomic_store(&EMU_FROM(u, linkUser)->linkPlayerId, id);
+}
+
+// Runs on the emu thread: attach this core to the shared coordinator and set its
+// lockstep driver as the SIO peripheral (which inits + registers the player).
+static void linkAttachOnThread(GbaEmu* emu) {
+	emu->linkUser.sleep = linkSleep;
+	emu->linkUser.wake = linkWake;
+	emu->linkUser.requestedId = linkRequestedId;
+	emu->linkUser.playerIdChanged = linkPlayerIdChanged;
+	GBASIOLockstepDriverCreate(&emu->linkDriver, &emu->linkUser);
+	GBASIOLockstepCoordinatorAttach(emu->linkCoord, &emu->linkDriver);
+	emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, &emu->linkDriver.d);
+	atomic_store(&emu->linkAttached, 1);
+}
+
+// Runs on the emu thread: drop the SIO driver (deinit removes the player from
+// the coordinator) and return to solo play.
+static void linkDetachOnThread(GbaEmu* emu) {
+	emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, NULL);
+	if (emu->linkCoord) {
+		GBASIOLockstepCoordinatorDetach(emu->linkCoord, &emu->linkDriver);
+	}
+	emu->linkCoord = NULL;
+	atomic_store(&emu->linkPlayerId, -1);
+	atomic_store(&emu->linkAttached, 0);
+	// Never leave the thread parked once we're solo again.
+	pthread_mutex_lock(&emu->linkMtx);
+	atomic_store(&emu->linkAsleep, 0);
+	pthread_cond_signal(&emu->linkCv);
+	pthread_mutex_unlock(&emu->linkMtx);
+}
+
+// Parks the emulation thread while the lockstep has this core asleep (waiting
+// for its link partner). Returns when a wake() clears the flag, or on stop.
+static void parkOnLink(GbaEmu* emu) {
+	pthread_mutex_lock(&emu->linkMtx);
+	atomic_store(&emu->linkParked, 1);
+	while (atomic_load(&emu->linkAsleep) && atomic_load(&emu->runState) == RS_RUNNING) {
+		pthread_cond_wait(&emu->linkCv, &emu->linkMtx);
+	}
+	atomic_store(&emu->linkParked, 0);
+	pthread_mutex_unlock(&emu->linkMtx);
+}
+
+// Performs any requested attach/detach on this (the emu's own) thread.
+static void linkService(GbaEmu* emu) {
+	int op = atomic_load(&emu->linkOp);
+	if (!op) {
+		return;
+	}
+	atomic_store(&emu->linkOp, 0);
+	if (op == 1) {
+		linkAttachOnThread(emu);
+	} else {
+		linkDetachOnThread(emu);
+	}
+}
+
+// Runs exactly one video frame. When linked, drives the core one runLoop slice
+// at a time instead of a whole runFrame, so mGBA's SIO lockstep can pause this
+// core MID-frame: each time it puts us to sleep we park until the partner wakes
+// us. This is what keeps the two cores in cycle-lockstep (mGBA's own threaded
+// frontend does the same — it steps core->runLoop and checks for a pause after
+// every slice). Returns true if we parked at least once (so the caller resyncs
+// its pacing clock).
+static bool runOneFrame(GbaEmu* emu) {
+	if (!atomic_load(&emu->linkAttached)) {
+		emu->core->runFrame(emu->core);
+		return false;
+	}
+	bool parked = false;
+	uint32_t frame = emu->core->frameCounter(emu->core);
+	int guard = 0;
+	while (emu->core->frameCounter(emu->core) == frame) {
+		if (atomic_load(&emu->linkAsleep)) {
+			parkOnLink(emu);
+			parked = true;
+			if (atomic_load(&emu->runState) != RS_RUNNING) {
+				break;
+			}
+		}
+		emu->core->runLoop(emu->core);
+		if (++guard > 400000) {
+			break; // never hang a whole frame, even if the partner vanishes
+		}
+	}
+	return parked;
+}
+
 // --- audio ------------------------------------------------------------------
 
 // Resamples this frame's core audio to the device rate and pushes it, blocking
@@ -527,22 +682,36 @@ static void* emuThreadMain(void* arg) {
 			continue;
 		}
 
+		// Link cable: attach/detach on this thread (never from Dart's thread).
+		linkService(emu);
+
 		drainCommands(emu);
 
 		emu->core->setKeys(emu->core, atomic_load(&emu->keys) & 0x3FF);
 		int64_t frameStart = nowNanos();
-		emu->core->runFrame(emu->core);
+		// Run one frame. When linked this steps the core in slices and may park
+		// mid-frame to stay in lockstep with the partner.
+		bool linkParked = runOneFrame(emu);
+		if (atomic_load(&emu->runState) != RS_RUNNING) {
+			continue; // stop/pause/detach requested while slicing or parked
+		}
 		publishFrame(emu);
 		// Rolling average of the actual compute time per frame (µs). If this
-		// exceeds ~16700 the device is CPU-bound and can't hit full speed.
-		int computeUs = (int) ((nowNanos() - frameStart) / 1000);
-		int prevUs = atomic_load(&emu->frameMicros);
-		atomic_store(&emu->frameMicros, prevUs == 0 ? computeUs : (prevUs * 7 + computeUs) / 8);
+		// exceeds ~16700 the device is CPU-bound and can't hit full speed. Skip
+		// frames where we parked for the link partner — that wall time is wait,
+		// not compute, and would make the overlay read falsely high.
+		if (!linkParked) {
+			int computeUs = (int) ((nowNanos() - frameStart) / 1000);
+			int prevUs = atomic_load(&emu->frameMicros);
+			atomic_store(&emu->frameMicros, prevUs == 0 ? computeUs : (prevUs * 7 + computeUs) / 8);
+		}
 		atomic_store(&emu->frameCount, emu->core->frameCounter(emu->core));
 
 		float speed = atomic_load(&emu->speed);
 		bool unthrottled = atomic_load(&emu->unthrottled) != 0;
-		bool audioDriven = audioOk && !unthrottled && speed == 1.0f;
+		// A muted (inactive) linked game runs clock-timed at 1.0x, never audio-paced.
+		bool audioDriven = audioOk && !unthrottled && speed == 1.0f &&
+				!atomic_load(&emu->audioMuted);
 
 		if (audioDriven) {
 			if (!prevAudioDriven) {
@@ -610,7 +779,7 @@ static int loadRomInternal(GbaEmu* emu) {
 }
 
 GbaEmu* gba_create(void) {
-	mLogSetDefaultLogger(&bridgeLogger);
+	pthread_once(&loggerOnce, installLogger);
 	GbaEmu* emu = calloc(1, sizeof(*emu));
 	if (!emu) {
 		return NULL;
@@ -633,6 +802,9 @@ GbaEmu* gba_create(void) {
 	pthread_cond_init(&emu->stateCv, NULL);
 	pthread_mutex_init(&emu->videoMtx, NULL);
 	pthread_mutex_init(&emu->queueMtx, NULL);
+	pthread_mutex_init(&emu->linkMtx, NULL);
+	pthread_cond_init(&emu->linkCv, NULL);
+	atomic_store(&emu->linkPlayerId, -1);
 	return emu;
 }
 
@@ -767,6 +939,14 @@ void gba_destroy(GbaEmu* emu) {
 		return;
 	}
 	gba_stop(emu);
+	// Safety net if gba_link_destroy wasn't called: the thread is joined now, so
+	// drop the SIO driver on this thread before the core is torn down. (The
+	// coordinator belongs to GbaLink; callers must still free that themselves.)
+	if (emu->linkCoord) {
+		emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, NULL);
+		GBASIOLockstepCoordinatorDetach(emu->linkCoord, &emu->linkDriver);
+		emu->linkCoord = NULL;
+	}
 	// Drop any commands left unprocessed (e.g. never started).
 	Command c;
 	while (popCommand(emu, &c)) {
@@ -783,6 +963,8 @@ void gba_destroy(GbaEmu* emu) {
 	pthread_cond_destroy(&emu->stateCv);
 	pthread_mutex_destroy(&emu->videoMtx);
 	pthread_mutex_destroy(&emu->queueMtx);
+	pthread_mutex_destroy(&emu->linkMtx);
+	pthread_cond_destroy(&emu->linkCv);
 	free(emu->romPath);
 	free(emu->savePath);
 	free(emu->biosPath);
@@ -1032,4 +1214,86 @@ int gba_rumble_amplitude(GbaEmu* emu) {
 
 int gba_override_hw(const char* game_code) {
 	return overrideHwForCode(game_code);
+}
+
+// --- link cable (v2.0 M1): Dart requests, the emu threads attach/detach -------
+
+static void linkRequestAttach(GbaEmu* e, struct GBASIOLockstepCoordinator* coord, int reqId) {
+	e->linkCoord = coord;
+	e->linkRequestedId = reqId;
+	atomic_store(&e->linkPlayerId, -1);
+	atomic_store(&e->linkAttached, 0);
+	atomic_store(&e->linkAsleep, 0);
+	atomic_store(&e->audioMuted, 0);
+	atomic_store(&e->linkOp, 1); // release: the emu thread picks this up next loop
+}
+
+GbaLink* gba_link_local_create(GbaEmu* a, GbaEmu* b) {
+	if (!a || !b || a == b) {
+		return NULL;
+	}
+	if (atomic_load(&a->runState) != RS_RUNNING || atomic_load(&b->runState) != RS_RUNNING) {
+		return NULL;
+	}
+	GbaLink* link = calloc(1, sizeof(*link));
+	if (!link) {
+		return NULL;
+	}
+	GBASIOLockstepCoordinatorInit(&link->coord);
+	link->a = a;
+	link->b = b;
+	linkRequestAttach(a, &link->coord, 0); // player 0 = clock owner
+	linkRequestAttach(b, &link->coord, 1);
+	return link;
+}
+
+// Ask an emu thread to detach, waking it if it's parked for its partner.
+static void linkRequestDetach(GbaEmu* e) {
+	atomic_store(&e->linkOp, 2);
+	pthread_mutex_lock(&e->linkMtx);
+	atomic_store(&e->linkAsleep, 0);
+	pthread_cond_signal(&e->linkCv);
+	pthread_mutex_unlock(&e->linkMtx);
+}
+
+// Wait (bounded) until an emu thread has finished detaching, so freeing the
+// shared coordinator is safe. Doesn't hang if the emu's thread isn't running.
+static void linkWaitDetached(GbaEmu* e) {
+	for (int i = 0; i < 400; ++i) { // up to ~2s
+		if (!atomic_load(&e->linkAttached) || atomic_load(&e->runState) != RS_RUNNING) {
+			return;
+		}
+		struct timespec ts = { 0, 5 * 1000000L };
+		nanosleep(&ts, NULL);
+	}
+}
+
+void gba_link_destroy(GbaLink* link) {
+	if (!link) {
+		return;
+	}
+	linkRequestDetach(link->a);
+	linkRequestDetach(link->b);
+	linkWaitDetached(link->a);
+	linkWaitDetached(link->b);
+	GBASIOLockstepCoordinatorDeinit(&link->coord);
+	free(link);
+}
+
+int gba_link_players(GbaLink* link) {
+	return link ? (int) GBASIOLockstepCoordinatorAttached(&link->coord) : 0;
+}
+
+int gba_link_player_id(GbaEmu* emu) {
+	return emu ? atomic_load(&emu->linkPlayerId) : -1;
+}
+
+int gba_link_waiting(GbaEmu* emu) {
+	return emu ? atomic_load(&emu->linkParked) : 0;
+}
+
+void gba_set_audio_muted(GbaEmu* emu, int muted) {
+	if (emu) {
+		atomic_store(&emu->audioMuted, muted ? 1 : 0);
+	}
 }

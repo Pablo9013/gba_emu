@@ -60,6 +60,22 @@ target_link_libraries(gbabridge PRIVATE Threads::Threads)
 # feature defines the library was built with, so the bridge reuses them.
 get_target_property(MGBA_DEFINES mgba COMPILE_DEFINITIONS)
 target_compile_definitions(gbabridge PRIVATE ${MGBA_DEFINES})
+# mGBA enables threading with add_definitions(-DUSE_PTHREADS) (see its
+# CMakeLists.txt) — a DIRECTORY-scoped define that the get_target_property above
+# does NOT capture. Without it, <mgba-util/threading.h> falls back to
+# DISABLE_THREADING here, so `Mutex` is `void*` (8B) in the bridge but
+# `pthread_mutex_t` (40B) inside libmgba. Any mGBA struct holding a Mutex (e.g.
+# the SIO lockstep coordinator) then has a different sizeof on each side — an ABI
+# mismatch that corrupts the heap. Match mGBA on every pthreads platform we ship.
+if(NOT WIN32)
+	target_compile_definitions(gbabridge PRIVATE USE_PTHREADS)
+endif()
+# On Linux mGBA also adds -D_GNU_SOURCE (needed so <pthread.h> declares
+# pthread_setname_np, which posix/threading.h uses). It does NOT on Android
+# (bionic declares it unconditionally), so scope this to Linux to match exactly.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	target_compile_definitions(gbabridge PRIVATE _GNU_SOURCE)
+endif()
 # A missing declaration silently truncates 64-bit pointers in C; make it fatal.
 # (C-only flags — guard so they are not passed to the C++ backend.)
 target_compile_options(gbabridge PRIVATE
@@ -87,4 +103,6 @@ if(GBA_BRIDGE_TESTS)
 	target_link_libraries(bridge_smoke_test PRIVATE gbabridge Threads::Threads)
 	add_executable(bridge_timing_test test/timing_test.c)
 	target_link_libraries(bridge_timing_test PRIVATE gbabridge Threads::Threads)
+	add_executable(link_test test/link_test.c)
+	target_link_libraries(link_test PRIVATE gbabridge Threads::Threads)
 endif()
