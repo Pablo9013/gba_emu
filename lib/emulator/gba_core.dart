@@ -248,9 +248,55 @@ class CartridgeHardware {
 
 final _Bindings _bindings = _Bindings(_openBridge());
 
+/// The narrow slice of a running GBA core that the emulator UI depends on: the
+/// [EmulatorScreen], the [GameSession] that drives it, and the collaborators it
+/// hands the core to ([PerfOverlay], [CartridgeSensors]). [GbaCore] is the real
+/// implementation over the native bridge; tests supply a fake so the screen and
+/// session logic can be exercised without `libgbabridge`.
+abstract interface class EmuCore {
+  // Loading (while stopped). True on success.
+  bool loadRom(String path);
+  bool loadSave(String path);
+  bool loadBios(String path);
+
+  // Emulation-thread control. True on success.
+  bool start();
+  bool pause();
+  bool resume();
+
+  // Input + speed.
+  void setKeys(int buttons);
+  void setSpeed(double multiplier);
+  void setUnthrottled(bool on);
+
+  // Commands (save/load state, reset, cheats) and their results.
+  bool request(int cmd, {String? path, required int id});
+  bool setCheats(String payload, {required int id});
+  GbaEvent? pollEvent();
+
+  // The newest frame if it changed since [sinceSeq], else null.
+  ({int seq, Uint8List pixels})? nextFrame(int sinceSeq);
+
+  // Info + performance stats (for the overlay).
+  String get title;
+  int get frameCount;
+  int get audioFill;
+  int get audioRingFrames;
+  int get audioUnderruns;
+  int get frameMicros;
+
+  // Cartridge hardware, written from CartridgeSensors.
+  void setTilt(int x, int y);
+  void setGyro(int z);
+  void setLuminance(int lux);
+  int get rumbleAmplitude;
+
+  void dispose();
+}
+
 /// One emulated Game Boy Advance running on a native thread. Call [dispose]
 /// when done (it stops the thread and frees everything).
-class GbaCore {
+class GbaCore implements EmuCore {
   GbaCore() : _emu = _bindings.create() {
     if (_emu == nullptr) {
       throw StateError('gba_create failed');
@@ -293,21 +339,31 @@ class GbaCore {
   bool _disposed = false;
 
   // Loading (call while stopped). True on success (native GBA_OK == 0).
+  @override
   bool loadRom(String path) => _withPath(path, _bindings.loadRom);
+  @override
   bool loadSave(String path) => _withPath(path, _bindings.loadSave);
+  @override
   bool loadBios(String path) => _withPath(path, _bindings.loadBios);
 
   // Emulation-thread control. True on success.
+  @override
   bool start() => _bindings.start(_check()) == 0;
+  @override
   bool pause() => _bindings.pause(_check()) == 0;
+  @override
   bool resume() => _bindings.resume(_check()) == 0;
   bool stop() => _bindings.stop(_check()) == 0;
 
+  @override
   void setKeys(int buttons) => _bindings.setKeys(_check(), buttons);
+  @override
   void setSpeed(double multiplier) => _bindings.setSpeed(_check(), multiplier);
+  @override
   void setUnthrottled(bool on) => _bindings.setUnthrottled(_check(), on ? 1 : 0);
 
   /// Queues a [GbaCmd]; the result arrives via [pollEvent] with the same [id].
+  @override
   bool request(int cmd, {String? path, required int id}) {
     final native = (path ?? '').toNativeUtf8();
     try {
@@ -318,6 +374,7 @@ class GbaCore {
   }
 
   /// Returns one completed command result, or null if none are pending.
+  @override
   GbaEvent? pollEvent() {
     if (_bindings.pollEvent(_check(), _event) != 1) {
       return null;
@@ -329,11 +386,13 @@ class GbaCore {
   /// Replaces the active cheats with [payload] (see GBA_CMD_SET_CHEATS: one set
   /// per cheat, sets separated by a blank line). An empty payload clears them.
   /// Fire-and-forget; the ack arrives via [pollEvent] with [id].
+  @override
   bool setCheats(String payload, {required int id}) =>
       request(GbaCmd.setCheats, path: payload, id: id);
 
   /// The newest frame if it changed since [sinceSeq], else null. The returned
   /// pixels are a fresh copy (RGBA8888), safe to hand to async decoders.
+  @override
   ({int seq, Uint8List pixels})? nextFrame(int sinceSeq) {
     final p = _bindings.acquireFrame(_check(), _seqOut);
     final seq = _seqOut.value;
@@ -344,12 +403,18 @@ class GbaCore {
     return (seq: seq, pixels: Uint8List.fromList(view));
   }
 
+  @override
   String get title => _bindings.gameTitle(_check()).toDartString();
+  @override
   int get frameCount => _bindings.frameCount(_check());
   int get audioSampleRate => _bindings.audioSampleRate(_check());
+  @override
   int get audioFill => _bindings.audioFill(_check());
+  @override
   int get audioRingFrames => _bindings.audioRingFrames(_check());
+  @override
   int get audioUnderruns => _bindings.audioUnderruns(_check());
+  @override
   int get frameMicros => _bindings.frameMicros(_check());
 
   // --- Cartridge hardware (M3) ----------------------------------------------
@@ -357,18 +422,22 @@ class GbaCore {
   // the tuning lives here). Lock-free; safe to call every sensor update.
 
   /// Tilt (accelerometer) cartridges, e.g. Yoshi — Universal Gravitation.
+  @override
   void setTilt(int x, int y) => _bindings.setTilt(_check(), x, y);
 
   /// Gyro cartridges, e.g. WarioWare: Twisted! (rotation about Z).
+  @override
   void setGyro(int z) => _bindings.setGyro(_check(), z);
 
   /// Solar sensor level: 0 = full brightness .. 255 = darkness (GBA convention).
+  @override
   void setLuminance(int lux) => _bindings.setLuminance(_check(), lux);
 
   /// Force the RTC to a Unix time, or pass 0 to track the real device clock.
   void setRtcOverride(int unixTime) => _bindings.setRtcOverride(_check(), unixTime);
 
   /// Rumble strength the running game is requesting, 0..255.
+  @override
   int get rumbleAmplitude => _bindings.rumbleAmplitude(_check());
 
   // --- Link cable (v2.0 M1) -------------------------------------------------
@@ -404,6 +473,7 @@ class GbaCore {
     }
   }
 
+  @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;

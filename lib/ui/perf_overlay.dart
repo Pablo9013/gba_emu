@@ -13,7 +13,7 @@ import 'theme.dart';
 class PerfOverlay extends StatefulWidget {
   const PerfOverlay({super.key, required this.core});
 
-  final GbaCore core;
+  final EmuCore core;
 
   @override
   State<PerfOverlay> createState() => _PerfOverlayState();

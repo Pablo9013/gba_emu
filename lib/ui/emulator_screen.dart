@@ -29,12 +29,21 @@ import 'state_slots_sheet.dart';
 import 'video.dart';
 
 class EmulatorScreen extends StatefulWidget {
-  const EmulatorScreen({super.key, required this.game, this.resume = false});
+  const EmulatorScreen({
+    super.key,
+    required this.game,
+    this.resume = false,
+    this.coreFactory = GbaCore.new,
+  });
 
   final GameFiles game;
 
   /// Load the auto-save slot right after starting (library "Resume").
   final bool resume;
+
+  /// Builds the emulation core. Defaults to the real native-backed [GbaCore];
+  /// tests inject a fake so the screen can run without `libgbabridge`.
+  final EmuCore Function() coreFactory;
 
   @override
   State<EmulatorScreen> createState() => _EmulatorScreenState();
@@ -55,7 +64,7 @@ enum FfSpeed {
 
 class _EmulatorScreenState extends State<EmulatorScreen>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  late final GbaCore _core;
+  late final EmuCore _core;
   late final Ticker _ticker;
   ui.Image? _image;
   VideoShaders? _videoShaders; // null until the fragment programs finish loading
@@ -108,7 +117,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _core = GbaCore();
+    _core = widget.coreFactory();
     _ticker = createTicker(_onTick);
     _start();
     _initInput();

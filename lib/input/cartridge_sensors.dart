@@ -53,7 +53,7 @@ int tiltUnits(double deltaMetersPerSecSq, double sensitivity) {
 class CartridgeSensors {
   CartridgeSensors(this._core, this.hardware);
 
-  final GbaCore _core;
+  final EmuCore _core;
   final CartridgeHardware hardware;
 
   static const EventChannel _sensorChannel = EventChannel('gba_emu/sensors');
