@@ -34,6 +34,7 @@ class EmulatorScreen extends StatefulWidget {
     required this.game,
     this.resume = false,
     this.coreFactory = GbaCore.new,
+    this.hardware,
   });
 
   final GameFiles game;
@@ -44,6 +45,10 @@ class EmulatorScreen extends StatefulWidget {
   /// Builds the emulation core. Defaults to the real native-backed [GbaCore];
   /// tests inject a fake so the screen can run without `libgbabridge`.
   final EmuCore Function() coreFactory;
+
+  /// The game's cartridge hardware. Defaults to looking it up from the game code
+  /// via the native override DB; tests pass it in (that lookup needs the bridge).
+  final CartridgeHardware? hardware;
 
   @override
   State<EmulatorScreen> createState() => _EmulatorScreenState();
@@ -105,7 +110,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   // Cartridge hardware (M3): detected from the game's 4-char code, then driven
   // by the phone's sensors / vibration via [CartridgeSensors].
   late final CartridgeHardware _hardware =
-      GbaCore.hardwareForCode(widget.game.gameCode);
+      widget.hardware ?? GbaCore.hardwareForCode(widget.game.gameCode);
   late final CartridgeSensors _sensors = CartridgeSensors(_core, _hardware);
   int _solarLevel = 8; // manual solar brightness 0..10 (shown for solar games)
 
