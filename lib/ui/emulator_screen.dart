@@ -4,9 +4,7 @@
 // for state-save/load results. Input and commands go straight to the thread.
 
 import 'dart:async';
-import 'dart:io';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
@@ -14,8 +12,8 @@ import 'package:flutter/services.dart';
 
 import '../emulator/cheats.dart';
 import '../emulator/game_library.dart';
+import '../emulator/game_session.dart';
 import '../emulator/gba_core.dart';
-import '../emulator/save_states.dart';
 import '../input/cartridge_sensors.dart';
 import '../input/controller_mappings.dart';
 import '../input/gamepad_channel.dart';
@@ -69,14 +67,10 @@ enum FfSpeed {
 
 class _EmulatorScreenState extends State<EmulatorScreen>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  late final EmuCore _core;
+  late final GameSession _session;
+  EmuCore get _core => _session.core;
   late final Ticker _ticker;
-  ui.Image? _image;
   VideoShaders? _videoShaders; // null until the fragment programs finish loading
-  int _lastSeq = -1;
-  bool _decoding = false;
-  bool _paused = false;
-  String? _error;
 
   // Fast-forward: a selected speed, a top-bar toggle, and a controller hold
   // (hold-to-fast-forward lives on physical controllers — on touch both thumbs
@@ -90,8 +84,6 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   final GamepadChannel _gamepad = GamepadChannel();
   InputRouter? _router;
   StreamSubscription<RawInputEvent>? _inputSub;
-  int _touchKeys = 0;
-  int _controllerKeys = 0;
   bool _controllerActive = false; // hides the on-screen pad while true
   bool _menuOpen = false;
   bool _leaving = false; // leaving the game: don't re-assert immersive bars
@@ -114,17 +106,16 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   late final CartridgeSensors _sensors = CartridgeSensors(_core, _hardware);
   int _solarLevel = 8; // manual solar brightness 0..10 (shown for solar games)
 
-  // Pending state commands, by request id: (success message, failure message).
-  int _nextRequestId = 1;
-  final Map<int, (String, String)> _pending = {};
-
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _core = widget.coreFactory();
+    _session = GameSession(widget.game,
+        resume: widget.resume, coreFactory: widget.coreFactory, onToast: _toast)
+      ..addListener(_onSessionChanged)
+      ..start();
     _ticker = createTicker(_onTick);
-    _start();
+    if (_session.error == null) _ticker.start();
     _initInput();
     _layoutRepo.load().then((l) {
       if (!mounted) return;
@@ -177,10 +168,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     if (!mounted) return;
     _router = InputRouter(
       mappings,
-      onKeys: (mask) {
-        _controllerKeys = mask;
-        _pushKeys();
-      },
+      onKeys: _session.setControllerKeys,
       onFastForward: (held) {
         _ffControllerHold = held;
         _applyFastForward();
@@ -197,80 +185,15 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _gamepad.start();
   }
 
-  void _pushKeys() {
-    if (_error != null) return;
-    _core.setKeys(_touchKeys | _controllerKeys);
+  // The session decoded a new frame (or changed): repaint.
+  void _onSessionChanged() {
+    if (mounted) setState(() {});
   }
 
-  void _onTouchKeys(int mask) {
-    _touchKeys = mask;
-    _pushKeys();
-  }
-
-  void _start() {
-    final game = widget.game;
-    // Per-game state dir (gba/states/<id>/) must exist before the core writes
-    // the auto slot or we load one on Resume.
-    game.states.stateDir.createSync(recursive: true);
-    if (!_core.loadRom(game.rom.path)) {
-      _error = 'Could not load ${game.name}. Is it a valid .gba file?';
-      return;
-    }
-    if (!_core.loadSave(game.save.path)) {
-      _error = 'Could not open the save file for ${game.name}.';
-      return;
-    }
-    // Use the user-provided official BIOS if one is installed; otherwise mGBA's
-    // built-in HLE BIOS is used.
-    if (game.bios.existsSync()) _core.loadBios(game.bios.path);
-    if (!_core.start()) {
-      _error = 'Could not start ${game.name}.';
-      return;
-    }
-    if (widget.resume && game.states.hasAutoSave()) {
-      _core.request(GbaCmd.loadState,
-          path: game.states.stateFile(SaveStateManager.autoSlot).path,
-          id: _nextRequestId++); // result ignored: resuming silently
-    }
-    _ticker.start();
-  }
-
-  // Display loop: grab the newest frame (if it changed) and drain events.
+  // Display loop: advance the session (frame + events), then drive rumble.
   void _onTick(Duration _) {
-    _drainEvents();
+    _session.tick();
     _sensors.pollRumble(); // drive the vibration motor from cartridge rumble
-    if (_decoding) return; // a previous frame is still decoding
-    final frame = _core.nextFrame(_lastSeq);
-    if (frame == null) return;
-    _lastSeq = frame.seq;
-    _present(frame.pixels);
-  }
-
-  void _present(Uint8List pixels) {
-    _decoding = true;
-    ui.decodeImageFromPixels(
-      pixels,
-      GbaCore.screenWidth,
-      GbaCore.screenHeight,
-      ui.PixelFormat.rgba8888,
-      (image) {
-        _decoding = false;
-        if (!mounted) {
-          image.dispose();
-          return;
-        }
-        final old = _image;
-        setState(() => _image = image);
-        old?.dispose();
-      },
-    );
-  }
-
-  void _drainEvents() {
-    for (GbaEvent? e = _core.pollEvent(); e != null; e = _core.pollEvent()) {
-      final msgs = _pending.remove(e.id);
-      if (msgs != null) _toast(e.ok ? msgs.$1 : msgs.$2);
-    }
   }
 
   @override
@@ -279,66 +202,17 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     // kills us while backgrounded. Battery data is already safe.
     final active = state == AppLifecycleState.resumed;
     if (active) _applySystemUi(); // Android restores bars across background
-    if (active == !_paused) return;
-    _paused = !active;
-    if (_error != null) return;
-    if (_paused) {
-      _autoSave(); // queued; the emulation thread flushes it before idling
-      _core.pause();
+    if (active) {
+      _session.onForeground();
     } else {
-      _core.resume();
+      _session.onBackground();
     }
-  }
-
-  // --- save states ----------------------------------------------------------
-
-  /// Encodes the current frame to a PNG thumbnail beside the state file.
-  Future<void> _writeThumbnail(File dest) async {
-    final img = _image;
-    if (img == null) return;
-    try {
-      final data = await img.toByteData(format: ui.ImageByteFormat.png);
-      if (data != null) {
-        await dest.writeAsBytes(data.buffer.asUint8List(), flush: true);
-      }
-    } catch (_) {
-      // Best-effort: a missing thumbnail just shows a placeholder.
-    }
-  }
-
-  void _saveState(int slot) {
-    final states = widget.game.states;
-    final id = _nextRequestId++;
-    final where = slot == SaveStateManager.autoSlot ? 'auto slot' : 'slot $slot';
-    _pending[id] = ('Saved to $where', 'Could not save to $where');
-    _core.request(GbaCmd.saveState, path: states.stateFile(slot).path, id: id);
-    _writeThumbnail(states.thumbnailFile(slot)); // fire-and-forget
-  }
-
-  void _loadState(int slot) {
-    final states = widget.game.states;
-    final id = _nextRequestId++;
-    final where = slot == SaveStateManager.autoSlot ? 'auto slot' : 'slot $slot';
-    _pending[id] = ('Loaded $where', 'Could not load $where');
-    _core.request(GbaCmd.loadState, path: states.stateFile(slot).path, id: id);
-  }
-
-  /// Auto-save to the auto slot (no toast). [awaitThumbnail] when leaving, so
-  /// the PNG is written while the frame image is still alive.
-  Future<void> _autoSave({bool awaitThumbnail = false}) async {
-    if (_error != null) return;
-    final states = widget.game.states;
-    _core.request(GbaCmd.saveState,
-        path: states.stateFile(SaveStateManager.autoSlot).path,
-        id: _nextRequestId++);
-    final thumb = _writeThumbnail(states.thumbnailFile(SaveStateManager.autoSlot));
-    if (awaitThumbnail) await thumb;
   }
 
   Future<void> _leave() async {
     _leaving = true; // stop didChangeMetrics from re-hiding the bars
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge); // restore bars
-    if (_error == null) await _autoSave(awaitThumbnail: true);
+    if (_session.error == null) await _session.autoSave(awaitThumbnail: true);
     if (mounted) Navigator.of(context).pop();
   }
 
@@ -391,8 +265,8 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       context,
       states: widget.game.states,
       title: _core.title.isEmpty ? widget.game.name : _core.title,
-      onSave: _saveState,
-      onLoad: _loadState,
+      onSave: _session.saveState,
+      onLoad: _session.loadState,
     );
     if (mounted) _core.resume();
   }
@@ -401,10 +275,10 @@ class _EmulatorScreenState extends State<EmulatorScreen>
 
   /// Pushes the currently enabled codes to the core (replacing any previous).
   void _applyCheats() {
-    if (_error != null) return;
+    if (_session.error != null) return;
     final cheats = _cheats;
     if (cheats == null) return;
-    _core.setCheats(cheats.toPayload(), id: _nextRequestId++);
+    _core.setCheats(cheats.toPayload(), id: _session.newRequestId());
   }
 
   Future<void> _openCheats() async {
@@ -597,7 +471,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
               title: const Text('Reset game'),
               onTap: () {
                 Navigator.pop(context);
-                _core.request(GbaCmd.reset, id: _nextRequestId++);
+                _core.request(GbaCmd.reset, id: _session.newRequestId());
               },
             ),
             ListTile(
@@ -652,15 +526,16 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _gamepad.dispose();
     _sensors.dispose(); // unsubscribe sensors + stop the vibration motor
     _ticker.dispose();
-    _core.dispose(); // stops the thread, drains the queue, flushes the save
-    _image?.dispose();
+    _session.removeListener(_onSessionChanged);
+    _session.dispose(); // stops the thread, flushes the save, frees the frame
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_error != null) {
-      return Scaffold(appBar: AppBar(), body: Center(child: Text(_error!)));
+    final error = _session.error;
+    if (error != null) {
+      return Scaffold(appBar: AppBar(), body: Center(child: Text(error)));
     }
     final settings = _layout;
     if (settings == null) {
@@ -720,7 +595,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   // The game frame, rendered through the video options (scaling + filter +
   // colour correction). Painting is UI-side only, so it never slows emulation.
   Widget _gameImage(LayoutSettings s) {
-    final img = _image;
+    final img = _session.image;
     if (img == null) return const ColoredBox(color: Colors.black);
     return CustomPaint(
       size: Size.infinite,
@@ -767,7 +642,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       opacity: settings.opacity,
       haptics: settings.haptics,
       gameRect: game,
-      onKeysChanged: _onTouchKeys,
+      onKeysChanged: _session.setTouchKeys,
       onFastForward: _toggleFastForward,
       onMenu: _openMenu,
     );
