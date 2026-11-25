@@ -291,6 +291,32 @@ abstract interface class EmuCore {
   void setLuminance(int lux);
   int get rumbleAmplitude;
 
+  // --- link cable (v2.0 M1) ---
+  /// Links this core (player 0) with [other] (player 1); null if they can't be
+  /// linked. See [GbaCore.linkLocal].
+  EmuLink? linkLocal(covariant EmuCore other);
+
+  /// This core's assigned link player id (0 = clock owner), or -1 when solo.
+  int get linkPlayerId;
+
+  /// True while parked waiting for the link partner.
+  bool get linkWaiting;
+
+  /// Mute/unmute this core's audio (the inactive linked game is muted).
+  void setAudioMuted(bool muted);
+
+  void dispose();
+}
+
+/// A live link-cable session between two [EmuCore]s. [GbaLink] is the real one.
+abstract interface class EmuLink {
+  /// Players currently attached (2 once both sides are up).
+  int get players;
+
+  /// Both cores attached and exchanging.
+  bool get isReady;
+
+  /// Ends the session; the cores keep running, now solo.
   void dispose();
 }
 
@@ -446,20 +472,24 @@ class GbaCore implements EmuCore {
   /// for local link-cable play. Both cores must be running. Returns a [GbaLink]
   /// to control the session, or null if they can't be linked. Call
   /// [GbaLink.dispose] to end the session (both cores then run solo again).
-  GbaLink? linkLocal(GbaCore other) {
+  @override
+  GbaLink? linkLocal(covariant GbaCore other) {
     final link = _bindings.linkLocalCreate(_check(), other._check());
     return link == nullptr ? null : GbaLink._(link, this, other);
   }
 
   /// This core's assigned link player id (0 = clock owner, 1 = guest), or -1
   /// when not linked.
+  @override
   int get linkPlayerId => _bindings.linkPlayerId(_check());
 
   /// True while this core is parked waiting for its link partner (overlay hint).
+  @override
   bool get linkWaiting => _bindings.linkWaiting(_check()) != 0;
 
   /// Mutes/unmutes this core's audio. While linked, only the active game's sound
   /// plays, so the inactive one is muted (it then runs clock-timed at 1.0x).
+  @override
   void setAudioMuted(bool muted) => _bindings.setAudioMuted(_check(), muted ? 1 : 0);
 
   /// Which cartridge peripherals a game has, from mGBA's override database,
@@ -500,7 +530,7 @@ class GbaCore implements EmuCore {
 /// A local link-cable session between two running [GbaCore]s (v2.0 M1). The
 /// cores keep their own emulation threads; the native bridge keeps them in
 /// cycle-lockstep. Create via [GbaCore.linkLocal]; call [dispose] to end it.
-class GbaLink {
+class GbaLink implements EmuLink {
   GbaLink._(this._link, this.owner, this.guest);
 
   final Pointer<_GbaLink> _link;
@@ -511,12 +541,15 @@ class GbaLink {
   bool _disposed = false;
 
   /// Players currently attached to the link (2 once both sides are up).
+  @override
   int get players => _disposed ? 0 : _bindings.linkPlayers(_link);
 
   /// Both cores attached and exchanging.
+  @override
   bool get isReady => players >= 2;
 
   /// Ends the session and frees it; [owner] and [guest] keep running, now solo.
+  @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;

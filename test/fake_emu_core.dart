@@ -128,6 +128,25 @@ class FakeEmuCore implements EmuCore {
   @override
   int get rumbleAmplitude => 0;
 
+  // --- link cable -----------------------------------------------------------
+  int playerId = -1;
+  bool audioMuted = false;
+  FakeEmuLink? link;
+
+  @override
+  EmuLink? linkLocal(covariant EmuCore other) {
+    playerId = 0; // this core is the clock owner
+    if (other is FakeEmuCore) other.playerId = 1;
+    return link = FakeEmuLink();
+  }
+
+  @override
+  int get linkPlayerId => playerId;
+  @override
+  bool get linkWaiting => false;
+  @override
+  void setAudioMuted(bool muted) => audioMuted = muted;
+
   @override
   void dispose() => disposed = true;
 
@@ -135,4 +154,15 @@ class FakeEmuCore implements EmuCore {
 
   /// Requests matching [cmd] (e.g. GbaCmd.saveState).
   Iterable<FakeRequest> requestsOf(int cmd) => requests.where((r) => r.cmd == cmd);
+}
+
+/// A fake [EmuLink] for the two-game linked-screen tests.
+class FakeEmuLink implements EmuLink {
+  bool disposed = false;
+  @override
+  int get players => disposed ? 0 : 2;
+  @override
+  bool get isReady => !disposed;
+  @override
+  void dispose() => disposed = true;
 }
