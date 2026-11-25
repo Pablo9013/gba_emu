@@ -16,6 +16,7 @@ import 'ui/cloud_dialogs.dart';
 import 'ui/controller_mapping_screen.dart';
 import 'ui/emulator_screen.dart';
 import 'ui/gamepad_layout.dart';
+import 'ui/linked_emulator_screen.dart';
 import 'ui/relative_time.dart';
 import 'ui/settings_screen.dart';
 import 'ui/theme.dart';
@@ -120,6 +121,7 @@ class LibraryScreen extends StatefulWidget {
     required this.onSettingsChanged,
     required this.onReturnFromGame,
     this.launchOverride,
+    this.linkLaunchOverride,
   });
 
   final LayoutSettings settings;
@@ -130,6 +132,10 @@ class LibraryScreen extends StatefulWidget {
 
   /// Test seam: when set, launches call this instead of opening the emulator.
   final Future<void> Function(GameFiles game, {required bool resume})? launchOverride;
+
+  /// Test seam: when set, a link session calls this instead of opening the
+  /// linked emulator screen.
+  final Future<void> Function(GameFiles a, GameFiles b)? linkLaunchOverride;
 
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
@@ -423,6 +429,90 @@ class _LibraryScreenState extends State<LibraryScreen> {
     await _refresh();
   }
 
+  // --- link cable (v2.0 M1) --------------------------------------------------
+
+  Future<void> _playLinked(GameFiles a, GameFiles b) async {
+    if (widget.linkLaunchOverride != null) {
+      await widget.linkLaunchOverride!(a, b);
+      return;
+    }
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => LinkedEmulatorScreen(gameA: a, gameB: b),
+    ));
+    await widget.onReturnFromGame();
+    await _refresh();
+  }
+
+  /// Picks two different games to link. [first] pre-seeds game 1 (from a row's
+  /// "Link with another game…"); otherwise the user picks both. The two must be
+  /// different library entries — two instances can't share one battery save.
+  Future<void> _linkTwoGames({GameFiles? first}) async {
+    if (_games.length < 2) {
+      _snack('Add a second game to link two together.');
+      return;
+    }
+    final a = first ?? await _pickGame(title: 'Link — choose the first game');
+    if (a == null || !mounted) return;
+    final b = await _pickGame(
+      title: 'Link “${a.name}” with…',
+      exclude: a,
+      note: 'Pick a different game — two copies of the same game can’t link '
+          '(they would share one battery save).',
+    );
+    if (b == null || !mounted) return;
+    if (b.id == a.id) {
+      _snack('Those are the same game — pick two different games to link.');
+      return;
+    }
+    await _playLinked(a, b);
+  }
+
+  /// A modal list of library games to choose from, excluding [exclude] (by id).
+  /// Returns the chosen game, or null if dismissed.
+  Future<GameFiles?> _pickGame(
+      {required String title, GameFiles? exclude, String? note}) {
+    final c = context.c;
+    final choices = [for (final g in _games) if (g.id != exclude?.id) g];
+    return showModalBottomSheet<GameFiles>(
+      context: context,
+      backgroundColor: c.surface,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+            child: Row(children: [
+              Icon(Icons.cable, color: c.accent),
+              const SizedBox(width: 10),
+              Expanded(
+                  child: Text(title, style: fredoka(18, FontWeight.w700, c.text))),
+            ]),
+          ),
+          if (note != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Text(note, style: nunito(13, FontWeight.w600, c.secondary)),
+            ),
+          Flexible(
+            child: ListView(
+              shrinkWrap: true,
+              children: [
+                for (final g in choices)
+                  ListTile(
+                    leading:
+                        Icon(Icons.videogame_asset_outlined, color: c.secondary),
+                    title: Text(g.name, style: nunito(15, FontWeight.w700, c.text)),
+                    onTap: () => Navigator.pop(context, g),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+        ]),
+      ),
+    );
+  }
+
   // Resume loads the auto-save state; Start boots from the title screen (no
   // state; the battery .sav still carries in-game progress).
   Future<void> _resume(GameFiles game) => _play(game, resume: true);
@@ -528,6 +618,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
               ],
             ),
           ),
+          if (_games.length >= 2)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: CircleButton(
+                  key: const Key('linkTwoGames'),
+                  icon: Icons.cable,
+                  tooltip: 'Link two games',
+                  onPressed: () => _linkTwoGames()),
+            ),
           CircleButton(
               icon: Icons.settings_outlined, tooltip: 'Settings', onPressed: _openSettings),
         ],
@@ -783,6 +882,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 _resume(game);
               case 'start':
                 _start(game);
+              case 'link':
+                _linkTwoGames(first: game);
               case 'rename':
                 _renameGame(game);
               case 'export':
@@ -801,6 +902,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   value: 'resume', child: _MenuRow(Icons.play_arrow_rounded, 'Resume')),
             const PopupMenuItem(
                 value: 'start', child: _MenuRow(Icons.flag_outlined, 'Start from title screen')),
+            if (_games.any((g) => g.id != game.id))
+              const PopupMenuItem(
+                  value: 'link', child: _MenuRow(Icons.cable, 'Link with another game…')),
             const PopupMenuDivider(),
             const PopupMenuItem(value: 'rename', child: _MenuRow(Icons.drive_file_rename_outline, 'Rename')),
             const PopupMenuItem(value: 'export', child: _MenuRow(Icons.upload_file_outlined, 'Export save')),
