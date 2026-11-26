@@ -72,9 +72,9 @@ type (u8) | payload…
 | 0x01 | HELLO         | protocolVersion(u16), appVersion(u32), playerId(u8), nameLen(u8), name[nameLen] (device+game, UTF-8) | both, first |
 | 0x02 | HELLO_OK      | — | both, after a valid HELLO |
 | 0x03 | HELLO_REJECT  | reason(u8) | either |
-| 0x10 | TRANSFER      | seq(u32), mode(u8), data(u32) | host → guest |
-| 0x11 | TRANSFER_ACK  | seq(u32), data(u32) | guest → host |
-| 0x20 | KEEPALIVE     | — | both |
+| 0x10 | TRANSFER      | seq(u32), mode(u8), data(u32), frame(u32) | host → guest |
+| 0x11 | TRANSFER_ACK  | seq(u32), data(u32), frame(u32) | guest → host |
+| 0x20 | KEEPALIVE     | frame(u32) | both |
 | 0x2F | BYE           | reason(u8) | either |
 
 - `mode` ∈ {MULTI=1, NORMAL8=2, NORMAL32=3} (mirrors `enum GBASIOMode`). It tells
@@ -82,6 +82,8 @@ type (u8) | payload…
   and Normal sessions use the same wire format.
 - `data` is the sender's outgoing shift-register value for that transfer
   (`SIOMLT_SEND` for MULTI, `SIODATA8/32` for NORMAL), right-aligned in the u32.
+- `frame` is the sender's current video frame counter, piggybacked for the
+  drift bound (§5a). KEEPALIVE carries it too so the bound still holds while idle.
 
 ### Protocol version
 
@@ -171,6 +173,37 @@ desktop test asserts over thousands of transfers under injected delay + jitter.
 A `seq` is also the guard against a stale ACK after a mode change / reset: the
 driver drops any `TRANSFER_ACK` whose `seq` isn't the one it's waiting on.
 
+### 5a. Frame-drift bound (positive back-pressure)
+
+Transfer ordering (§5) only bounds drift *while the games are transferring*. Two
+cases it does not cover: long idle stretches with no transfers, and one phone
+simply running the emulator faster/slower than the other (CPU, thermal throttling,
+battery saver). Left unchecked, the fast side runs arbitrarily far ahead; when the
+next transfer comes it stalls hard, and a game with an SIO timeout could give up.
+
+So — like mGBA's in-process lockstep, which bounds the two cores by **cycles** —
+we bound them by **frames** across the network:
+
+- Each side piggybacks its current `frame` on every `TRANSFER`, `TRANSFER_ACK`
+  and `KEEPALIVE`, so each always knows the peer's recent frame (staleness ≤ one
+  message, i.e. ≤ RTT during play, ≤ 500 ms while idle thanks to keep-alives).
+- **Rule:** before the emulation thread starts a new video frame, if
+  `myFrame − peerFrame > AHEAD_LIMIT`, it **parks** (same cv it parks on for an
+  ACK) until a newer peer `frame` lands that brings it back inside the limit.
+- `AHEAD_LIMIT ≈ 2` frames (≈ 33 ms): one frame of genuine lead plus one frame to
+  absorb the ≤ RTT staleness of the peer's reported `frame`. Small enough that a
+  stalled transfer never waits more than ~2 frames for the partner; large enough
+  not to throttle at ≤ 20 ms RTT.
+
+This is **symmetric** and distinct from §4's ACK wait: §4 blocks a single transfer
+on its reply; §5a throttles the whole emulation so neither core can outrun the
+other by more than `AHEAD_LIMIT` frames even between transfers. It is the
+mechanism that keeps the artificially-slowed-peer test (one side sleeping per
+frame) from ever letting the fast side time a transfer out: the fast side simply
+paces itself to the slow side's frame rate. The wake path is the same as §6's
+`linkError` wake, so a disconnect can never leave a frame-throttled thread parked
+forever.
+
 ---
 
 ## 6. Keep-alives & detecting a broken connection
@@ -227,26 +260,91 @@ const char* gba_link_net_partner(GbaNetLink* link); // device+game name, or ""
 
 ---
 
-## 8. Performance strategy & targets
+## 8. Measurement & performance
 
-Targets (measured on the desktop test with a **delay-injecting loopback** between
-the two cores' sockets), to report at **0 / 5 / 10 / 20 / 50 ms RTT**:
+One synchronous round-trip per transfer means effective speed during a
+transferring phase is bounded by how often the game transfers:
 
-- **≤ 10 ms RTT: full speed (59.7 fps) during normal play.** Between transfers
-  there is zero network interaction, so the only cost is the per-transfer stall.
-  Games that transfer rarely (menus, walking around) stay at full speed; the stall
-  only bites while actively trading/battling.
-- **Up to 50 ms RTT: transfers still complete correctly**, with a *temporary*
-  slowdown while transferring (accepted by the plan). Desync is never acceptable.
+```
+fps ≈ min(59.7, 1000 / (16.7 + transfers_per_frame × RTT_ms))
+```
 
-Why a per-transfer stall exists: a GBA multiplayer transfer is only a few hundred
-µs of emulated time, far less than one RTT, so the host must wait ~1 RTT for the
-guest's reply before the game's transfer completes. We do **not** try to hide this
-with rollback/prediction in M2 (that's a large, separate design and risks
-desync); we accept the stall and keep correctness absolute. If a game transfers
-every frame, effective speed during that phase is ≈ `frameTime / (frameTime +
-RTT)` — acceptable for trading, and the common case (idle between trades) is full
-speed.
+(16.7 ms = one 59.7 Hz frame; each transfer adds ~one RTT of stall, amortised
+over the frame.) So the whole question is **transfers_per_frame (tpf)** for real
+games, which we measure rather than guess.
+
+### 8a. The instrument
+
+The M1 local-link path counts completed SIO transfers by mode (it wraps the
+lockstep driver's `finish*` pointers — no mGBA edit) and logs transfers-per-frame
+roughly once a second under logcat tag **`gba.link`**. To read real rates:
+
+```
+adb logcat -s gba.link
+```
+
+then start a local link session and watch the number while **idle in a link
+room**, **during a trade**, and **during a link battle**.
+
+**Mechanism check:** the synthetic Multiplayer test ROM (which just spins on the
+busy bit) logs **≈ 0.37 transfers/frame** — a sanity check that the counter works,
+*not* a real-game rate. Real games are measured on-device (below).
+
+### 8b. Projected fps by transfer rate (fps = min(59.7, 1000/(16.7 + tpf·RTT)))
+
+| tpf | 2 ms | 5 ms | 10 ms | 20 ms |
+|-----|------|------|-------|-------|
+| 0.5 | 56.5 | 52.1 | 46.1 | 37.5 |
+| 1.0 | 53.5 | 46.1 | 37.5 | 27.2 |
+| 2.0 | 48.3 | 37.5 | 27.2 | 17.6 |
+| 3.0 | 44.1 | 31.5 | 21.4 | 13.0 |
+
+**Measured real-game rates (to fill in from the on-device run):**
+
+| scenario        | tpf (measured) | mode  |
+|-----------------|----------------|-------|
+| idle link room  | _TBD_          | multi |
+| during a trade  | _TBD_          | multi |
+| during a battle | _TBD_          | multi |
+
+**Decision rule (from the plan):** if the link room measures **≤ ~1 tpf**, the
+synchronous design holds ~46 fps at 5 ms — acceptable, implement as designed. If a
+common phase measures **≥ 2 tpf** and drops below ~45 fps at the target RTT, the
+plain per-transfer stall is **not** acceptable as "temporary" and we take an
+option from §8c first.
+
+### 8c. Latency-hiding options (only if §8b says we need them)
+
+Both trade correctness guarantees for latency, so they're opt-in and gated on the
+measurement, not the default:
+
+- **Guest send-register push-ahead.** The guest streams its current `SIOMLT_SEND`
+  (versioned) to the host between transfers; the host completes a transfer with the
+  latest value it holds instead of waiting for a fresh ACK — near full speed.
+  *Correctness:* safe **only** when the guest's send value is settled before the
+  transfer (the common "write SEND, then the parent clocks" pattern). If the guest
+  computes its value *in response to* the transfer it's receiving, the host used a
+  stale value → the two apply different data → **desync**. The version lets both
+  sides *detect* the mismatch, but without rollback it can't be *repaired* — so the
+  only safe reaction is to disconnect, which is worse than a slowdown. Verdict:
+  **violates correctness-first for an unknown game**; adopt only for a specific
+  game whose protocol is proven stable-value, as an explicit opt-in.
+- **Batching / coalescing transfers.** GBA link is lockstep — the game reads
+  `SIOMULTI` and *then* decides the next `SIOMLT_SEND`, so transfer N+1 depends on
+  N's result and can't be sent early. Inapplicable to the general case.
+
+**Recommendation:** keep the synchronous round-trip (correctness-first) unless a
+measured real phase is both high-rate and unplayable at the target RTT; only then
+add push-ahead behind the version-check, documented as a per-game opt-in.
+
+### 8d. Targets to report (desktop delay/jitter test)
+
+- **≤ 10 ms RTT:** full speed (59.7 fps) during normal play (between transfers
+  there is zero network interaction).
+- **Up to 50 ms RTT:** transfers still complete correctly; a temporary slowdown
+  while transferring is accepted — desync is not.
+- Report the test ROM's fps at **0 / 5 / 10 / 20 / 50 ms RTT**, plus the projected
+  fps for the measured real-game tpf from §8b.
 
 ---
 
@@ -258,6 +356,10 @@ speed.
   transfers** at several RTTs with **zero mismatches** (every `seq` applies the
   same data both sides).
 - Measure and print fps at 0/5/10/20/50 ms RTT.
+- **Drift bound (§5a):** artificially slow one core (inject a per-frame sleep);
+  assert `|frameA − frameB|` stays within a few frames of `AHEAD_LIMIT` for the
+  whole run and the link test ROM never hits a timeout — the fast side must pace
+  itself to the slow side.
 - Kill the connection mid-session; assert **both** sides report loss **within 2 s**
   and neither hangs.
 

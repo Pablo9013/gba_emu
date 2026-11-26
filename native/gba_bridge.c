@@ -142,6 +142,12 @@ struct GbaEmu {
 	_Atomic int linkParked;        // 1 => actually blocked in the park wait (overlay)
 	pthread_mutex_t linkMtx;
 	pthread_cond_t linkCv;
+	// Transfer-rate instrumentation (M2 measurement): count completed SIO
+	// transfers by mode so we can log transfers-per-frame for a real session.
+	_Atomic uint32_t linkXfersMulti;
+	_Atomic uint32_t linkXfersNormal;
+	uint32_t linkLogFrame;         // emu-thread only: frame of the last rate log
+	uint32_t linkLogXfers;         // emu-thread only: total xfers at the last log
 };
 
 // Recover the GbaEmu that embeds a peripheral source from the source pointer.
@@ -494,6 +500,32 @@ static void linkPlayerIdChanged(struct mLockstepUser* u, int id) {
 	atomic_store(&EMU_FROM(u, linkUser)->linkPlayerId, id);
 }
 
+// --- transfer-rate instrumentation (M2 measurement) -------------------------
+// Wrap the lockstep driver's finish* function pointers to count each completed
+// SIO transfer by mode, then delegate to the real implementation. finishMulti/
+// Normal fire once per transfer on each core, so a core's counter == the number
+// of transfers it took part in. (A thin wrapper on pointers we own — no mGBA
+// edit.) The originals are the same for every driver, captured once.
+typedef void (*FinishMultiFn)(struct GBASIODriver*, uint16_t[4]);
+typedef uint8_t (*FinishN8Fn)(struct GBASIODriver*);
+typedef uint32_t (*FinishN32Fn)(struct GBASIODriver*);
+static FinishMultiFn origFinishMulti;
+static FinishN8Fn origFinishN8;
+static FinishN32Fn origFinishN32;
+
+static void countFinishMulti(struct GBASIODriver* d, uint16_t data[4]) {
+	atomic_fetch_add(&EMU_FROM(d, linkDriver)->linkXfersMulti, 1);
+	origFinishMulti(d, data);
+}
+static uint8_t countFinishN8(struct GBASIODriver* d) {
+	atomic_fetch_add(&EMU_FROM(d, linkDriver)->linkXfersNormal, 1);
+	return origFinishN8(d);
+}
+static uint32_t countFinishN32(struct GBASIODriver* d) {
+	atomic_fetch_add(&EMU_FROM(d, linkDriver)->linkXfersNormal, 1);
+	return origFinishN32(d);
+}
+
 // Runs on the emu thread: attach this core to the shared coordinator and set its
 // lockstep driver as the SIO peripheral (which inits + registers the player).
 static void linkAttachOnThread(GbaEmu* emu) {
@@ -502,6 +534,19 @@ static void linkAttachOnThread(GbaEmu* emu) {
 	emu->linkUser.requestedId = linkRequestedId;
 	emu->linkUser.playerIdChanged = linkPlayerIdChanged;
 	GBASIOLockstepDriverCreate(&emu->linkDriver, &emu->linkUser);
+	// Insert the transfer counters (after Create set the real pointers).
+	if (!origFinishMulti) {
+		origFinishMulti = emu->linkDriver.d.finishMultiplayer;
+		origFinishN8 = emu->linkDriver.d.finishNormal8;
+		origFinishN32 = emu->linkDriver.d.finishNormal32;
+	}
+	emu->linkDriver.d.finishMultiplayer = countFinishMulti;
+	emu->linkDriver.d.finishNormal8 = countFinishN8;
+	emu->linkDriver.d.finishNormal32 = countFinishN32;
+	atomic_store(&emu->linkXfersMulti, 0);
+	atomic_store(&emu->linkXfersNormal, 0);
+	emu->linkLogFrame = 0;
+	emu->linkLogXfers = 0;
 	GBASIOLockstepCoordinatorAttach(emu->linkCoord, &emu->linkDriver);
 	emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, &emu->linkDriver.d);
 	atomic_store(&emu->linkAttached, 1);
@@ -522,6 +567,35 @@ static void linkDetachOnThread(GbaEmu* emu) {
 	atomic_store(&emu->linkAsleep, 0);
 	pthread_cond_signal(&emu->linkCv);
 	pthread_mutex_unlock(&emu->linkMtx);
+}
+
+// Logs transfers-per-frame about once a second while linked (M2 measurement:
+// run `adb logcat -s gba.link` during idle / a trade / a battle to read the rate
+// that drives the per-transfer stall math in docs/link-protocol.md).
+static void linkRateLog(GbaEmu* emu) {
+	if (!atomic_load(&emu->linkAttached)) {
+		return;
+	}
+	uint32_t frame = emu->core->frameCounter(emu->core);
+	if (frame - emu->linkLogFrame < 60) {
+		return;
+	}
+	uint32_t multi = atomic_load(&emu->linkXfersMulti);
+	uint32_t normal = atomic_load(&emu->linkXfersNormal);
+	uint32_t total = multi + normal;
+	uint32_t df = frame - emu->linkLogFrame;
+	uint32_t dx = total - emu->linkLogXfers;
+	unsigned tpf100 = df ? (dx * 100u + df / 2) / df : 0; // transfers/frame x100
+#ifdef __ANDROID__
+	__android_log_print(ANDROID_LOG_INFO, "gba.link",
+			"transfers/frame=%u.%02u (%uf window); cumulative multi=%u normal=%u",
+			tpf100 / 100, tpf100 % 100, df, multi, normal);
+#else
+	fprintf(stderr, "gba.link: transfers/frame=%u.%02u (%uf); multi=%u normal=%u\n",
+			tpf100 / 100, tpf100 % 100, df, multi, normal);
+#endif
+	emu->linkLogFrame = frame;
+	emu->linkLogXfers = total;
 }
 
 // Parks the emulation thread while the lockstep has this core asleep (waiting
@@ -706,6 +780,7 @@ static void* emuThreadMain(void* arg) {
 			atomic_store(&emu->frameMicros, prevUs == 0 ? computeUs : (prevUs * 7 + computeUs) / 8);
 		}
 		atomic_store(&emu->frameCount, emu->core->frameCounter(emu->core));
+		linkRateLog(emu); // M2 measurement: transfers/frame while linked
 
 		float speed = atomic_load(&emu->speed);
 		bool unthrottled = atomic_load(&emu->unthrottled) != 0;
