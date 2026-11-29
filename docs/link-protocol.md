@@ -331,29 +331,61 @@ does **not** save us: the game is effectively always transferring. The synchrono
 design therefore needs a latency-hiding measure (§8c) before it is shippable on a
 network; this is a gating input to the driver, exactly as the plan required.
 
-### 8c. Latency-hiding options (only if §8b says we need them)
+### 8c. Latency-hiding options (deferred — decided with real RTT numbers)
 
-Both trade correctness guarantees for latency, so they're opt-in and gated on the
-measurement, not the default:
+**Locked direction:** ship the **synchronous** driver first — one round-trip per
+transfer, fully correct at any RTT, slow only in proportion to RTT·tpf. At 9 tpf
+that is unplayable above ~1–2 ms RTT, so a latency-hiding measure *will* be needed
+for real Wi-Fi. We implement **neither** option below yet: first get real RTT
+distributions from the on-device Link-test screen (§11), then pick with evidence.
 
-- **Guest send-register push-ahead.** The guest streams its current `SIOMLT_SEND`
-  (versioned) to the host between transfers; the host completes a transfer with the
-  latest value it holds instead of waiting for a fresh ACK — near full speed.
-  *Correctness:* safe **only** when the guest's send value is settled before the
-  transfer (the common "write SEND, then the parent clocks" pattern). If the guest
-  computes its value *in response to* the transfer it's receiving, the host used a
-  stale value → the two apply different data → **desync**. The version lets both
-  sides *detect* the mismatch, but without rollback it can't be *repaired* — so the
-  only safe reaction is to disconnect, which is worse than a slowdown. Verdict:
-  **violates correctness-first for an unknown game**; adopt only for a specific
-  game whose protocol is proven stable-value, as an explicit opt-in.
-- **Batching / coalescing transfers.** GBA link is lockstep — the game reads
-  `SIOMULTI` and *then* decides the next `SIOMLT_SEND`, so transfer N+1 depends on
-  N's result and can't be sent early. Inapplicable to the general case.
+**Transport-level latency cuts (do regardless — zero correctness risk):**
+- **`TCP_NODELAY`** (§2): Nagle off; every SIO message ships immediately.
+- **Wi-Fi low-latency lock:** hold a `WifiManager.WifiLock` in
+  `WIFI_MODE_FULL_LOW_LATENCY` (API 29+, falling back to `WIFI_MODE_FULL_HIGH_PERF`)
+  for the duration of a link session, released on teardown. Keeps the radio out of
+  power-save, which otherwise adds 10–200 ms bursts to Wi-Fi RTT. Pure RTT
+  reduction; it changes *when* bytes arrive, never *what* a transfer resolves to.
 
-**Recommendation:** keep the synchronous round-trip (correctness-first) unless a
-measured real phase is both high-rate and unplayable at the target RTT; only then
-add push-ahead behind the version-check, documented as a per-game opt-in.
+**Option A — generic partner-send push-ahead (with the drift bound).** The guest
+continuously streams its current `SIOMLT_SEND` (versioned) to the host; the host
+completes a transfer with the latest value it already holds instead of stalling for
+a fresh ACK. Near full speed.
+*Correctness:* safe **only** when the partner's send value is *settled before* the
+transfer it is used for (the common "write SEND, then wait to be clocked" pattern).
+If a game computes its send value *in reaction to* the very transfer being clocked,
+the host used a stale value → the two sides apply different data → **desync**. The
+version number lets both sides *detect* a mismatch and the frame-drift bound (§5a)
+keeps the stale window to ≤ AHEAD_LIMIT frames — but **without rollback a detected
+mismatch can only be reported, not repaired** (the only safe reaction is to
+disconnect). So push-ahead is a heuristic: correct for stable-value protocols,
+unsafe in general. It stays an explicit **per-game opt-in**, never the default.
+
+**Option B — GGPO-style rollback.** Predict the partner's next word (repeat-last),
+run the local core forward without stalling, snapshot every frame, and when the
+real word arrives and differs from the prediction, roll back to the snapshot and
+re-simulate the intervening frames with the correct value. Full speed with **no
+correctness loss** — mispredictions are repaired, not tolerated.
+*Feasibility here:* mGBA is deterministic; a GBA snapshot is small and fast.
+Measured compute is **~4.8 ms/frame on the A35**, leaving ~11.9 ms of the 16.7 ms
+budget — room to resimulate ~2 rollback frames within budget, which covers
+single-digit-ms RTT. Needs: a fast in-memory snapshot ring (not the file
+save-state path), and the SIO transfer expressed as a per-frame input so it can be
+replayed. It *wraps* the synchronous driver's resolved data with speculative
+execution — it never changes what a transfer resolves to, only when the local core
+runs relative to the network — so it keeps the "no silent desync" guarantee. Most
+code of the three, but the only full-speed option that stays correctness-first.
+
+**Not an option — batching/coalescing.** GBA link is strictly serial: the game
+reads `SIOMULTI` and *then* decides the next `SIOMLT_SEND`, so transfer N+1 depends
+on N's result and cannot be sent early.
+
+**Decision procedure:** implement neither until §11's Link-test screen reports
+median / p95 / max RTT on both paths (same-router and phone-hotspot). If p95 keeps
+the synchronous driver ≥ ~45 fps (≈ sub-0.5 ms — unlikely on Wi-Fi), ship
+synchronous alone. Otherwise prefer **rollback** (Option B — no correctness
+compromise) if the resimulation budget holds at the measured p95 RTT; fall back to
+**push-ahead** (Option A) only as a documented per-game opt-in.
 
 ### 8d. Targets to report (desktop delay/jitter test)
 
@@ -388,5 +420,24 @@ add push-ahead behind the version-check, documented as a per-game opt-in.
 - Discovery + host/join UI, 4-digit code, mDNS/NSD → **M3**.
 - Pause propagation, reconnect-within-30 s, restore-from-backup UI, cheats-desync
   warning → **M4**.
-- Rollback/prediction netcode, internet play via a relay, >2 players → out of
-  scope for all of v2.0.
+- Internet play via a relay, >2 players → out of scope for all of v2.0.
+- Latency-hiding (push-ahead / rollback) → **deferred, not categorically out**:
+  the synchronous driver ships first; a §8c option is added within v2.0 only if
+  §11's measured RTT makes it necessary, chosen with evidence.
+
+---
+
+## 11. On-device Link-test screen (RTT measurement)
+
+A debug-menu screen (behind the existing debug entry — not user-facing) that
+connects two phones with the **real** net driver + transport and reports the live
+network quality that drives the §8c decision.
+
+- Connects host/guest exactly like a real session (same transport, `TCP_NODELAY`,
+  Wi-Fi low-latency lock), then runs a **synthetic load that mimics the measured
+  9 tpf Pokémon profile**: 9 request/response round-trips per 16.7 ms frame.
+- Reports over a rolling **30 s** window: **median, p95, max RTT**, and the
+  **resulting fps** the synchronous driver sustains at that RTT and load
+  (`1000/(16.7 + 9·RTT)`).
+- Test matrix (run by hand, recorded back into §8b/§8c): **(a)** both phones on the
+  same Wi-Fi via the router, **(b)** one phone as a hotspot for the other.
