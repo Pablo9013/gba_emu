@@ -298,20 +298,38 @@ busy bit) logs **≈ 0.37 transfers/frame** — a sanity check that the counter 
 | 1.0 | 53.5 | 46.1 | 37.5 | 27.2 |
 | 2.0 | 48.3 | 37.5 | 27.2 | 17.6 |
 | 3.0 | 44.1 | 31.5 | 21.4 | 13.0 |
+| **9.0** (measured) | **28.8** | **16.2** | **9.4** | **5.1** |
 
-**Measured real-game rates (to fill in from the on-device run):**
+**Measured real-game rates (Pokémon FireRed × LeafGreen, Cable Club → Trade
+Center, on-device A35, 2026-11-29):**
 
-| scenario        | tpf (measured) | mode  |
-|-----------------|----------------|-------|
-| idle link room  | _TBD_          | multi |
-| during a trade  | _TBD_          | multi |
-| during a battle | _TBD_          | multi |
+| scenario              | tpf (measured) | mode  |
+|-----------------------|----------------|-------|
+| handshake / standby   | **9.00**       | multi |
+| idle in trade room    | **9.00**       | multi |
+| during a trade        | **9.00**       | multi |
+| during a battle       | not measured (expected ~9; same cadence) | multi |
+
+The rate was a **constant 9.00 tpf** across every connected phase — handshake,
+idle, and the completed trade were indistinguishable. Verified from the raw
+cumulative counts: core 0 went `245 695 → 261 355` multi transfers over 29.15 s =
+537 transfers/s ÷ 59.7 fps = **9.0 tpf**. `normal`-mode transfers were flat
+(boot-time noise only); a connected Cable-Club session is **100% Multiplayer
+mode**. The synthetic test ROM's 0.37 tpf was nowhere near representative.
 
 **Decision rule (from the plan):** if the link room measures **≤ ~1 tpf**, the
 synchronous design holds ~46 fps at 5 ms — acceptable, implement as designed. If a
 common phase measures **≥ 2 tpf** and drops below ~45 fps at the target RTT, the
 plain per-transfer stall is **not** acceptable as "temporary" and we take an
 option from §8c first.
+
+**Outcome: 9 tpf — far above the 2 tpf threshold.** A naïve one-round-trip-per-
+transfer driver would deliver ~29 fps even on a 2 ms LAN and ~16 fps at 5 ms —
+unplayable on real Wi-Fi (typ. 2–10 ms, with jitter). Pokémon holds the link open
+and polls it continuously, so the "slowdown only *while* transferring" assumption
+does **not** save us: the game is effectively always transferring. The synchronous
+design therefore needs a latency-hiding measure (§8c) before it is shippable on a
+network; this is a gating input to the driver, exactly as the plan required.
 
 ### 8c. Latency-hiding options (only if §8b says we need them)
 
