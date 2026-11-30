@@ -111,6 +111,10 @@ typedef _LinkDestroyC = Void Function(Pointer<_GbaLink>);
 typedef _LinkDestroy = void Function(Pointer<_GbaLink>);
 typedef _LinkPlayersC = Int32 Function(Pointer<_GbaLink>);
 typedef _LinkPlayers = int Function(Pointer<_GbaLink>);
+// Network link (v2.0 M2): per-emu, over TCP.
+typedef _NetCreateC = Int32 Function(Pointer<_GbaEmu>, Int32, Pointer<Utf8>, Int32);
+typedef _NetCreate = int Function(Pointer<_GbaEmu>, int, Pointer<Utf8>, int);
+typedef _NetPartnerC = Pointer<Utf8> Function(Pointer<_GbaEmu>);
 
 DynamicLibrary _openBridge() {
   if (Platform.isAndroid || Platform.isLinux) {
@@ -159,7 +163,12 @@ class _Bindings {
         linkPlayers = lib.lookupFunction<_LinkPlayersC, _LinkPlayers>('gba_link_players'),
         linkPlayerId = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_player_id'),
         linkWaiting = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_waiting'),
-        setAudioMuted = lib.lookupFunction<_SetVoidIntC, _SetVoidInt>('gba_set_audio_muted');
+        setAudioMuted = lib.lookupFunction<_SetVoidIntC, _SetVoidInt>('gba_set_audio_muted'),
+        linkNetCreate = lib.lookupFunction<_NetCreateC, _NetCreate>('gba_link_net_create'),
+        linkNetDestroy = lib.lookupFunction<_VoidEmuC, _VoidEmu>('gba_link_net_destroy'),
+        linkNetState = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_state'),
+        linkNetRtt = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_rtt'),
+        linkNetPartner = lib.lookupFunction<_NetPartnerC, _NetPartnerC>('gba_link_net_partner');
 
   final _CreateC create;
   final _VoidEmu destroy;
@@ -196,6 +205,11 @@ class _Bindings {
   final _IntEmu linkPlayerId;
   final _IntEmu linkWaiting;
   final _SetVoidInt setAudioMuted;
+  final _NetCreate linkNetCreate;
+  final _VoidEmu linkNetDestroy;
+  final _IntEmu linkNetState;
+  final _IntEmu linkNetRtt;
+  final _NetPartnerC linkNetPartner;
 }
 
 /// A snapshot of emulation performance for the on-screen overlay.
@@ -306,6 +320,24 @@ abstract interface class EmuCore {
   void setAudioMuted(bool muted);
 
   void dispose();
+}
+
+/// State of a network link session (v2.0 M2), matching enum GbaNetState in the
+/// bridge (native -1 "no link" maps to [none]).
+enum NetLinkState {
+  none,
+  connecting,
+  ready,
+  rejected,
+  lost;
+
+  static NetLinkState fromCode(int code) => switch (code) {
+        0 => NetLinkState.connecting,
+        1 => NetLinkState.ready,
+        2 => NetLinkState.rejected,
+        3 => NetLinkState.lost,
+        _ => NetLinkState.none,
+      };
 }
 
 /// A live link-cable session between two [EmuCore]s. [GbaLink] is the real one.
@@ -491,6 +523,36 @@ class GbaCore implements EmuCore {
   /// plays, so the inactive one is muted (it then runs clock-timed at 1.0x).
   @override
   void setAudioMuted(bool muted) => _bindings.setAudioMuted(_check(), muted ? 1 : 0);
+
+  // --- Network link (v2.0 M2) -----------------------------------------------
+  // Per-core TCP link to a peer on another device (see docs/link-protocol.md).
+  // Non-blocking: start it, then poll [netState]. M3 wires this into the link UI;
+  // for M2 the debug Link-test screen uses it directly.
+
+  /// Starts a network link on this (running) core. [isHost] listens on [port] as
+  /// player 0 (clock owner); otherwise connects to [host]:[port] as player 1.
+  /// Returns true if the socket thread started. Poll [netState] for progress.
+  bool linkNet(String host, int port, {required bool isHost}) {
+    final h = host.toNativeUtf8();
+    try {
+      return _bindings.linkNetCreate(_check(), isHost ? 1 : 0, h, port) == 0; // GBA_OK
+    } finally {
+      malloc.free(h);
+    }
+  }
+
+  /// Ends the network link (sends BYE, detaches the driver, joins the socket
+  /// thread). Safe to call if there is no link.
+  void linkNetDestroy() => _bindings.linkNetDestroy(_check());
+
+  /// Current network link state (connecting / ready / rejected / lost / none).
+  NetLinkState get netState => NetLinkState.fromCode(_bindings.linkNetState(_check()));
+
+  /// Smoothed round-trip time in ms for the overlay, or -1 before the first ACK.
+  int get netRtt => _bindings.linkNetRtt(_check());
+
+  /// The partner's HELLO name (device + game), or "" until connected.
+  String get netPartner => _bindings.linkNetPartner(_check()).toDartString();
 
   /// Which cartridge peripherals a game has, from mGBA's override database,
   /// looked up by its 4-char game code. Doesn't need a running core.

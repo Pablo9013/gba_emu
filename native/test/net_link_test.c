@@ -1,0 +1,352 @@
+// Desktop test for the NETWORK link cable (v2.0 M2).
+//
+// Runs two cores in one process — a host (player 0) and a guest (player 1) —
+// each with its own net SIO driver, connected over localhost through a proxy
+// that injects configurable one-way delay + jitter. Verifies the games exchange
+// data correctly (both screens turn green) and stay in sync over thousands of
+// transfers at several RTTs, then exercises the frame-drift bound and the
+// 2-second disconnect detection. This is the correctness oracle for the
+// synchronous driver (docs/link-protocol.md §9).
+//
+// Uses the same Multiplayer link ROM as link_test.c: each unit sends (id + 1)
+// and paints the screen GREEN once it has received the partner's value.
+//
+// Build: cmake -S native -B build -DGBA_BRIDGE_TESTS=ON
+// Run:   net_link_test multi.gba workdir
+
+#include "../gba_bridge.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failures = 0;
+
+#define CHECK(cond, msg) do { \
+	if (cond) { printf("  ok   %s\n", msg); } \
+	else { printf("  FAIL %s\n", msg); ++failures; } \
+} while (0)
+
+#define HOST_PORT 47821
+#define PROXY_PORT 47822
+
+static void sleep_ms(long ms) {
+	struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+	nanosleep(&ts, NULL);
+}
+
+static int64_t now_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// Center pixel (RGBA8888): 1 green, 0 not, -1 no frame yet.
+static int center_is_green(GbaEmu* emu) {
+	uint32_t seq = 0;
+	const uint32_t* fb = gba_acquire_frame(emu, &seq);
+	if (!fb) {
+		return -1;
+	}
+	const uint8_t* p = (const uint8_t*) &fb[80 * GBA_SCREEN_WIDTH + 120];
+	return p[1] > 200 && p[0] < 40 && p[2] < 40;
+}
+
+static int wait_both_green(GbaEmu* a, GbaEmu* b, int timeout_ms) {
+	for (int i = 0; i < timeout_ms / 10; ++i) {
+		if (center_is_green(a) == 1 && center_is_green(b) == 1) {
+			return 1;
+		}
+		sleep_ms(10);
+	}
+	return 0;
+}
+
+static GbaEmu* start_rom(const char* rom, const char* save) {
+	GbaEmu* emu = gba_create();
+	if (!emu || gba_load_rom(emu, rom) != GBA_OK ||
+			gba_load_save(emu, save) != GBA_OK || gba_start(emu) != GBA_OK) {
+		return NULL;
+	}
+	return emu;
+}
+
+// --- latency proxy ----------------------------------------------------------
+// guest --connect--> proxy(PROXY_PORT) --connect--> host(HOST_PORT). Each
+// direction forwards bytes after sleeping one-way `delayMs` (+ up to `jitterMs`).
+
+struct Proxy {
+	int guestFd, hostFd;
+	_Atomic int delayMs, jitterMs;
+	_Atomic int running;
+	_Atomic int cut; // set to drop the connection mid-session
+	pthread_t accThread, fwdGH, fwdHG;
+};
+
+struct Fwd { struct Proxy* px; int from, to; };
+
+static int connect_retry(int port, int attempts) {
+	for (int i = 0; i < attempts; ++i) {
+		int fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (fd < 0) return -1;
+		struct sockaddr_in addr = { .sin_family = AF_INET };
+		addr.sin_port = htons((uint16_t) port);
+		inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+		if (connect(fd, (struct sockaddr*) &addr, sizeof(addr)) == 0) {
+			int one = 1;
+			setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+			return fd;
+		}
+		close(fd);
+		sleep_ms(50);
+	}
+	return -1;
+}
+
+static void* fwd_main(void* arg) {
+	struct Fwd* f = arg;
+	struct Proxy* px = f->px;
+	uint8_t buf[2048];
+	while (atomic_load(&px->running) && !atomic_load(&px->cut)) {
+		ssize_t n = recv(f->from, buf, sizeof(buf), 0);
+		if (n <= 0) break;
+		int d = atomic_load(&px->delayMs);
+		int j = atomic_load(&px->jitterMs);
+		if (d || j) {
+			sleep_ms(d + (j ? rand() % (j + 1) : 0));
+		}
+		if (atomic_load(&px->cut)) break;
+		ssize_t off = 0;
+		while (off < n) {
+			ssize_t w = send(f->to, buf + off, n - off, MSG_NOSIGNAL);
+			if (w <= 0) { off = -1; break; }
+			off += w;
+		}
+		if (off < 0) break;
+	}
+	free(f);
+	return NULL;
+}
+
+static void* proxy_accept_main(void* arg) {
+	struct Proxy* px = arg;
+	int ls = socket(AF_INET, SOCK_STREAM, 0);
+	int one = 1;
+	setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = INADDR_ANY };
+	addr.sin_port = htons(PROXY_PORT);
+	if (bind(ls, (struct sockaddr*) &addr, sizeof(addr)) != 0 || listen(ls, 1) != 0) {
+		close(ls);
+		atomic_store(&px->running, 0);
+		return NULL;
+	}
+	int gfd = accept(ls, NULL, NULL);
+	close(ls);
+	if (gfd < 0) { atomic_store(&px->running, 0); return NULL; }
+	setsockopt(gfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	int hfd = connect_retry(HOST_PORT, 40);
+	if (hfd < 0) { close(gfd); atomic_store(&px->running, 0); return NULL; }
+	px->guestFd = gfd;
+	px->hostFd = hfd;
+	struct Fwd* gh = malloc(sizeof(*gh));
+	*gh = (struct Fwd) { px, gfd, hfd };
+	struct Fwd* hg = malloc(sizeof(*hg));
+	*hg = (struct Fwd) { px, hfd, gfd };
+	pthread_create(&px->fwdGH, NULL, fwd_main, gh);
+	pthread_create(&px->fwdHG, NULL, fwd_main, hg);
+	return NULL;
+}
+
+static void proxy_start(struct Proxy* px, int delayMs, int jitterMs) {
+	memset(px, 0, sizeof(*px));
+	px->guestFd = px->hostFd = -1;
+	atomic_store(&px->delayMs, delayMs);
+	atomic_store(&px->jitterMs, jitterMs);
+	atomic_store(&px->running, 1);
+	pthread_create(&px->accThread, NULL, proxy_accept_main, px);
+}
+
+static void proxy_cut(struct Proxy* px) {
+	atomic_store(&px->cut, 1);
+	if (px->guestFd >= 0) shutdown(px->guestFd, SHUT_RDWR);
+	if (px->hostFd >= 0) shutdown(px->hostFd, SHUT_RDWR);
+}
+
+static void proxy_stop(struct Proxy* px) {
+	atomic_store(&px->running, 0);
+	proxy_cut(px);
+	pthread_join(px->accThread, NULL);
+	if (px->fwdGH) pthread_join(px->fwdGH, NULL);
+	if (px->fwdHG) pthread_join(px->fwdHG, NULL);
+	if (px->guestFd >= 0) close(px->guestFd);
+	if (px->hostFd >= 0) close(px->hostFd);
+}
+
+static int wait_both_ready(GbaEmu* a, GbaEmu* b, int timeout_ms) {
+	for (int i = 0; i < timeout_ms / 10; ++i) {
+		if (gba_link_net_state(a) == 1 && gba_link_net_state(b) == 1) {
+			return 1;
+		}
+		if (gba_link_net_state(a) == 2 || gba_link_net_state(b) == 2) {
+			return 0; // rejected
+		}
+		sleep_ms(10);
+	}
+	return 0;
+}
+
+// --- shared setup: two linked cores through a proxy, run to "both green" ------
+
+// Brings up host A (player 0) + guest B (player 1), links them through a proxy at
+// the given one-way delay/jitter, and waits for both to go green. Returns 1 on
+// success (fills *pa, *pb, *px — caller tears them down), 0 on any failure.
+static int setup_linked(const char* rom, const char* workdir, int delayMs, int jitterMs,
+		GbaEmu** pa, GbaEmu** pb, struct Proxy* px) {
+	char saveA[1024], saveB[1024];
+	snprintf(saveA, sizeof(saveA), "%s/net_A.sav", workdir);
+	snprintf(saveB, sizeof(saveB), "%s/net_B.sav", workdir);
+	GbaEmu* a = start_rom(rom, saveA);
+	GbaEmu* b = start_rom(rom, saveB);
+	*pa = a;
+	*pb = b;
+	if (!a || !b) { CHECK(0, "create + start two cores"); return 0; }
+	if (gba_link_net_create(a, 1, "127.0.0.1", HOST_PORT) != GBA_OK) { CHECK(0, "host link"); return 0; }
+	proxy_start(px, delayMs, jitterMs);
+	sleep_ms(50); // let the host bind/listen and the proxy start
+	if (gba_link_net_create(b, 0, "127.0.0.1", PROXY_PORT) != GBA_OK) { CHECK(0, "guest link"); return 0; }
+	if (!wait_both_ready(a, b, 5000)) { CHECK(0, "both reach READY"); return 0; }
+	return wait_both_green(a, b, 8000);
+}
+
+static void teardown_linked(GbaEmu* a, GbaEmu* b, struct Proxy* px) {
+	gba_link_net_destroy(a);
+	gba_link_net_destroy(b);
+	proxy_stop(px);
+	gba_destroy(a);
+	gba_destroy(b);
+}
+
+// --- one multiplayer exchange at a given link delay -------------------------
+
+static void run_net_multi(const char* rom, const char* workdir, int delayMs, int jitterMs) {
+	printf("--- multiplayer @ %dms one-way (RTT ~%dms, jitter %dms) ---\n",
+			delayMs, delayMs * 2, jitterMs);
+	GbaEmu *a, *b;
+	struct Proxy px;
+	int green = setup_linked(rom, workdir, delayMs, jitterMs, &a, &b, &px);
+	CHECK(green, "both screens turn green (data exchanged both ways over the net)");
+	if (green) {
+		CHECK(gba_link_player_id(a) == 0, "host is player 0 (clock owner)");
+		CHECK(gba_link_player_id(b) == 1, "guest is player 1");
+
+		// Sustained play: thousands of transfers, no desync, measure fps.
+		uint32_t fcA0 = gba_frame_count(a), fcB0 = gba_frame_count(b);
+		int64_t t0 = now_ms();
+		int dropouts = 0;
+		for (int i = 0; i < 300; ++i) { // ~3s
+			sleep_ms(10);
+			if (center_is_green(a) != 1 || center_is_green(b) != 1) ++dropouts;
+		}
+		int64_t dt = now_ms() - t0;
+		uint32_t dfA = gba_frame_count(a) - fcA0, dfB = gba_frame_count(b) - fcB0;
+		printf("       frames: host +%u (%.1f fps), guest +%u (%.1f fps); "
+				"rtt=%dms; green dropouts %d/300\n",
+				dfA, dfA * 1000.0 / dt, dfB, dfB * 1000.0 / dt, gba_link_net_rtt(a), dropouts);
+		CHECK(dropouts == 0, "stays in sync for the whole session (no desync)");
+		CHECK(dfA > 60 && dfB > 60, "both cores keep running while linked");
+	}
+	if (green) {
+		gba_link_net_destroy(a); // detach before destroy; verify back-to-solo
+		CHECK(gba_link_player_id(a) == -1, "host back to solo after link destroy");
+		gba_link_net_destroy(b);
+		proxy_stop(&px);
+		gba_destroy(a);
+		gba_destroy(b);
+	} else {
+		teardown_linked(a, b, &px);
+	}
+}
+
+// --- frame-drift bound (§5a): slow one core, assert they stay paced ----------
+
+static int iabs(int x) { return x < 0 ? -x : x; }
+
+static void run_drift_test(const char* rom, const char* workdir) {
+	printf("--- frame-drift bound: guest slowed to 0.5x ---\n");
+	GbaEmu *a, *b;
+	struct Proxy px;
+	int green = setup_linked(rom, workdir, 5, 0, &a, &b, &px);
+	CHECK(green, "linked + green before slowing a core");
+	if (green) {
+		gba_set_speed(b, 0.5f); // slow the guest; the host must pace itself to it
+		int maxDiff = 0, dropouts = 0;
+		for (int i = 0; i < 300; ++i) { // ~3s
+			sleep_ms(10);
+			int d = iabs((int) gba_frame_count(a) - (int) gba_frame_count(b));
+			if (d > maxDiff) maxDiff = d;
+			if (center_is_green(a) != 1 || center_is_green(b) != 1) ++dropouts;
+		}
+		printf("       max |frameA-frameB| = %d; dropouts %d/300\n", maxDiff, dropouts);
+		// Host-blocking + §5a keep them tightly coupled even with a 2x speed gap.
+		CHECK(maxDiff < 30, "frame drift stays bounded when one side is slowed");
+		CHECK(dropouts == 0, "no desync while one side runs at half speed");
+		CHECK(gba_frame_count(b) > 60, "the slowed core keeps making progress (no timeout)");
+	}
+	teardown_linked(a, b, &px);
+}
+
+// --- disconnect detection (§6): sever the link, both must notice within ~2s ---
+
+static void run_disconnect_test(const char* rom, const char* workdir) {
+	printf("--- disconnect detection (link severed mid-session) ---\n");
+	GbaEmu *a, *b;
+	struct Proxy px;
+	int green = setup_linked(rom, workdir, 5, 0, &a, &b, &px);
+	CHECK(green, "linked + green before severing the connection");
+	if (green) {
+		proxy_cut(&px); // pull the (virtual) cable
+		int64_t t0 = now_ms();
+		int lostA = 0, lostB = 0;
+		for (int i = 0; i < 400 && !(lostA && lostB); ++i) { // up to 4s
+			sleep_ms(10);
+			lostA = gba_link_net_state(a) == 3; // GBA_NET_LOST
+			lostB = gba_link_net_state(b) == 3;
+		}
+		int64_t dt = now_ms() - t0;
+		printf("       both sides reported LOST in %ldms\n", (long) dt);
+		CHECK(lostA && lostB, "both sides detect the broken connection");
+		CHECK(dt < 2500, "disconnect detected within ~2s");
+		// Neither core should be wedged — they return to solo and keep running.
+		uint32_t fa = gba_frame_count(a);
+		sleep_ms(200);
+		CHECK(gba_frame_count(a) > fa, "host keeps running after the link is lost");
+	}
+	teardown_linked(a, b, &px);
+}
+
+int main(int argc, char** argv) {
+	setvbuf(stdout, NULL, _IONBF, 0); // unbuffered: see progress even if we hang
+	if (argc < 3) {
+		fprintf(stderr, "usage: %s multi.gba workdir\n", argv[0]);
+		return 2;
+	}
+	srand(1234);
+	// Correctness across a range of latencies (RTT = 2x one-way).
+	run_net_multi(argv[1], argv[2], 0, 0);
+	run_net_multi(argv[1], argv[2], 2, 0);   // RTT ~4ms
+	run_net_multi(argv[1], argv[2], 5, 2);   // RTT ~10ms + jitter
+	run_net_multi(argv[1], argv[2], 10, 0);  // RTT ~20ms
+	run_net_multi(argv[1], argv[2], 25, 5);  // RTT ~50ms + jitter
+	run_drift_test(argv[1], argv[2]);
+	run_disconnect_test(argv[1], argv[2]);
+
+	printf(failures ? "\n%d check(s) failed\n" : "\nall checks passed\n", failures);
+	return failures ? 1 : 0;
+}

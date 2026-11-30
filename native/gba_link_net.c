@@ -1,0 +1,588 @@
+// gba_link_net.c — TCP transport for the emulated link cable (v2.0 M2).
+// See gba_link_net.h and docs/link-protocol.md §3–§7.
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // getaddrinfo, MSG_NOSIGNAL (the CMake build also sets this)
+#endif
+
+#include "gba_link_net.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h> // TCP_NODELAY
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+// One pending outgoing message (emulation thread fills, network thread sends).
+// TRANSFER/ACK/KEEPALIVE/BYE are all small and fixed, so a tagged union is enough.
+struct OutMsg {
+	uint8_t type;
+	uint32_t seq;
+	uint8_t mode;
+	uint32_t data;
+	uint32_t frame;
+	uint8_t reason; // BYE/HELLO_REJECT
+};
+
+#define OUTBOX_CAP 64
+#define INBOX_CAP 64      // guest: pending incoming TRANSFERs
+#define RECV_CAP 4096
+#define NAME_CAP 256
+
+struct GbaNetLink {
+	enum GbaNetRole role;
+	int port;
+	char host[128];
+	uint32_t appVersion;
+	char name[NAME_CAP];
+
+	pthread_t netThread;
+	int sock;      // connected stream socket (-1 until connected)
+	int listenSock;
+	int wake[2];   // self-pipe: wake the poll() loop when the outbox gets a message
+
+	// Shared state (mutex-guarded unless marked atomic).
+	pthread_mutex_t mtx;
+	pthread_cond_t ackCv; // host emulation thread waits here for an ACK
+
+	struct OutMsg outbox[OUTBOX_CAP];
+	int outHead, outTail;
+
+	struct GbaNetTransfer inbox[INBOX_CAP]; // guest incoming TRANSFERs
+	int inHead, inTail;
+
+	// Single outstanding ACK slot (host sends transfer N and blocks until its
+	// ACK; it never starts N+1 first, so one slot suffices).
+	uint32_t ackSeq;
+	uint32_t ackData;
+	uint32_t ackFrame;
+	bool ackReady;
+
+	_Atomic int state;       // enum GbaNetState
+	_Atomic int rttMs;       // -1 until first ACK
+	_Atomic uint32_t peerFrame;
+	_Atomic uint32_t myFrame; // net thread reads this for outgoing frame tags
+	_Atomic bool stopping;
+	_Atomic bool abortWaits; // force WaitAck to return (detach, not a loss)
+
+	// Handshake progress (mutex-guarded).
+	bool sentHelloOk; // we validated the peer's HELLO and accepted it
+	bool gotHelloOk;  // the peer accepted our HELLO
+	char partner[NAME_CAP];
+
+	// RTT timing (net thread only).
+	int64_t transferSentMs; // when the current outstanding TRANSFER was sent
+};
+
+// --- small helpers ----------------------------------------------------------
+
+static int64_t now_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void put_u16(uint8_t* p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
+static void put_u32(uint8_t* p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+static uint16_t get_u16(const uint8_t* p) { return p[0] | (p[1] << 8); }
+static uint32_t get_u32(const uint8_t* p) { return (uint32_t) p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t) p[3] << 24); }
+
+static void set_state(GbaNetLink* link, enum GbaNetState s) {
+	atomic_store(&link->state, s);
+}
+
+// Marks the link terminally lost and wakes a host blocked in WaitAck.
+static void mark_lost(GbaNetLink* link) {
+	int cur = atomic_load(&link->state);
+	if (cur != GBA_NET_REJECTED) {
+		set_state(link, GBA_NET_LOST);
+	}
+	pthread_mutex_lock(&link->mtx);
+	pthread_cond_broadcast(&link->ackCv);
+	pthread_mutex_unlock(&link->mtx);
+}
+
+// --- outbox / inbox (thread-safe ring buffers) ------------------------------
+
+static void outbox_push(GbaNetLink* link, const struct OutMsg* m) {
+	pthread_mutex_lock(&link->mtx);
+	int next = (link->outTail + 1) % OUTBOX_CAP;
+	if (next != link->outHead) { // drop silently if full (should never happen)
+		link->outbox[link->outTail] = *m;
+		link->outTail = next;
+	}
+	pthread_mutex_unlock(&link->mtx);
+	uint8_t b = 1;
+	ssize_t w = write(link->wake[1], &b, 1); // nudge the poll() loop
+	(void) w;
+}
+
+static bool outbox_pop(GbaNetLink* link, struct OutMsg* out) {
+	bool got = false;
+	pthread_mutex_lock(&link->mtx);
+	if (link->outHead != link->outTail) {
+		*out = link->outbox[link->outHead];
+		link->outHead = (link->outHead + 1) % OUTBOX_CAP;
+		got = true;
+	}
+	pthread_mutex_unlock(&link->mtx);
+	return got;
+}
+
+// --- message send (network thread) ------------------------------------------
+
+// Blocking write of the whole buffer; returns false on a socket error/FIN.
+static bool send_all(int fd, const uint8_t* buf, size_t len) {
+	size_t off = 0;
+	while (off < len) {
+		ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+		if (n > 0) {
+			off += (size_t) n;
+		} else if (n < 0 && (errno == EINTR)) {
+			continue;
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool send_hello(GbaNetLink* link) {
+	uint8_t buf[9 + NAME_CAP];
+	size_t nameLen = strlen(link->name);
+	if (nameLen > 255) nameLen = 255;
+	buf[0] = GBA_NET_MSG_HELLO;
+	put_u16(buf + 1, GBA_NET_PROTOCOL_VERSION);
+	put_u32(buf + 3, link->appVersion);
+	buf[7] = (uint8_t) link->role;
+	buf[8] = (uint8_t) nameLen;
+	memcpy(buf + 9, link->name, nameLen);
+	return send_all(link->sock, buf, 9 + nameLen);
+}
+
+// Encodes and sends one queued OutMsg. Records RTT send time for a TRANSFER.
+static bool send_outmsg(GbaNetLink* link, const struct OutMsg* m) {
+	uint8_t buf[16];
+	size_t len = 0;
+	switch (m->type) {
+	case GBA_NET_MSG_TRANSFER:
+		buf[0] = m->type;
+		put_u32(buf + 1, m->seq);
+		buf[5] = m->mode;
+		put_u32(buf + 6, m->data);
+		put_u32(buf + 10, m->frame);
+		len = 14;
+		link->transferSentMs = now_ms();
+		break;
+	case GBA_NET_MSG_TRANSFER_ACK:
+		buf[0] = m->type;
+		put_u32(buf + 1, m->seq);
+		put_u32(buf + 5, m->data);
+		put_u32(buf + 9, m->frame);
+		len = 13;
+		break;
+	case GBA_NET_MSG_KEEPALIVE:
+		buf[0] = m->type;
+		put_u32(buf + 1, m->frame);
+		len = 5;
+		break;
+	case GBA_NET_MSG_BYE:
+		buf[0] = m->type;
+		buf[1] = m->reason;
+		len = 2;
+		break;
+	default:
+		return true;
+	}
+	return send_all(link->sock, buf, len);
+}
+
+// --- message parse (network thread) -----------------------------------------
+
+// Bytes a message of this type needs given what's buffered, or 0 if we need more
+// bytes before its length is even known, or -1 for an unknown type.
+static int msg_needed(const uint8_t* buf, size_t avail) {
+	switch (buf[0]) {
+	case GBA_NET_MSG_HELLO_OK:     return 1;
+	case GBA_NET_MSG_HELLO_REJECT: return 2;
+	case GBA_NET_MSG_BYE:          return 2;
+	case GBA_NET_MSG_KEEPALIVE:    return 5;
+	case GBA_NET_MSG_TRANSFER_ACK: return 13;
+	case GBA_NET_MSG_TRANSFER:     return 14;
+	case GBA_NET_MSG_HELLO:
+		if (avail < 9) return 0;         // need the fixed prefix to know nameLen
+		return 9 + buf[8];
+	default:
+		return -1;
+	}
+}
+
+// Handles one fully-received message. Returns false to tear the link down.
+static bool handle_msg(GbaNetLink* link, const uint8_t* buf, size_t len) {
+	(void) len; // each type's length is fixed by msg_needed() before we get here
+	switch (buf[0]) {
+	case GBA_NET_MSG_HELLO: {
+		uint16_t proto = get_u16(buf + 1);
+		uint8_t peerId = buf[7];
+		uint8_t nameLen = buf[8];
+		if (proto != GBA_NET_PROTOCOL_VERSION) {
+			struct OutMsg r = { .type = GBA_NET_MSG_HELLO_REJECT, .reason = GBA_NET_REJECT_VERSION };
+			send_outmsg(link, &r);
+			set_state(link, GBA_NET_REJECTED);
+			return false;
+		}
+		if (peerId == (uint8_t) link->role) { // both claimed the same id
+			struct OutMsg r = { .type = GBA_NET_MSG_HELLO_REJECT, .reason = GBA_NET_REJECT_ROLE };
+			send_outmsg(link, &r);
+			set_state(link, GBA_NET_REJECTED);
+			return false;
+		}
+		pthread_mutex_lock(&link->mtx);
+		size_t n = nameLen < NAME_CAP - 1 ? nameLen : NAME_CAP - 1;
+		memcpy(link->partner, buf + 9, n);
+		link->partner[n] = '\0';
+		link->sentHelloOk = true;
+		bool ready = link->gotHelloOk;
+		pthread_mutex_unlock(&link->mtx);
+		struct OutMsg ok = { .type = GBA_NET_MSG_HELLO_OK };
+		uint8_t okbuf[1] = { GBA_NET_MSG_HELLO_OK };
+		if (!send_all(link->sock, okbuf, 1)) return false;
+		(void) ok;
+		if (ready) set_state(link, GBA_NET_READY);
+		return true;
+	}
+	case GBA_NET_MSG_HELLO_OK: {
+		pthread_mutex_lock(&link->mtx);
+		link->gotHelloOk = true;
+		bool ready = link->sentHelloOk;
+		pthread_mutex_unlock(&link->mtx);
+		if (ready) set_state(link, GBA_NET_READY);
+		return true;
+	}
+	case GBA_NET_MSG_HELLO_REJECT:
+		set_state(link, GBA_NET_REJECTED);
+		return false;
+	case GBA_NET_MSG_BYE:
+		mark_lost(link);
+		return false;
+	case GBA_NET_MSG_KEEPALIVE:
+		atomic_store(&link->peerFrame, get_u32(buf + 1));
+		return true;
+	case GBA_NET_MSG_TRANSFER: {
+		struct GbaNetTransfer t = {
+			.seq = get_u32(buf + 1),
+			.mode = buf[5],
+			.data = get_u32(buf + 6),
+			.frame = get_u32(buf + 10),
+		};
+		atomic_store(&link->peerFrame, t.frame);
+		pthread_mutex_lock(&link->mtx);
+		int next = (link->inTail + 1) % INBOX_CAP;
+		if (next != link->inHead) {
+			link->inbox[link->inTail] = t;
+			link->inTail = next;
+		}
+		pthread_mutex_unlock(&link->mtx);
+		return true;
+	}
+	case GBA_NET_MSG_TRANSFER_ACK: {
+		uint32_t seq = get_u32(buf + 1);
+		uint32_t data = get_u32(buf + 5);
+		uint32_t frame = get_u32(buf + 9);
+		atomic_store(&link->peerFrame, frame);
+		int64_t rtt = now_ms() - link->transferSentMs;
+		int prev = atomic_load(&link->rttMs);
+		atomic_store(&link->rttMs, prev < 0 ? (int) rtt : (prev * 3 + (int) rtt) / 4);
+		pthread_mutex_lock(&link->mtx);
+		link->ackSeq = seq;
+		link->ackData = data;
+		link->ackFrame = frame;
+		link->ackReady = true;
+		pthread_cond_broadcast(&link->ackCv);
+		pthread_mutex_unlock(&link->mtx);
+		return true;
+	}
+	default:
+		return false; // unknown type: protocol error
+	}
+}
+
+// --- connection setup (network thread) --------------------------------------
+
+static void set_nodelay(int fd) {
+	int one = 1;
+	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+// Guest: connect to host:port. Returns a connected fd or -1.
+static int do_connect(GbaNetLink* link) {
+	char portStr[16];
+	snprintf(portStr, sizeof(portStr), "%d", link->port);
+	struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
+	struct addrinfo* res = NULL;
+	if (getaddrinfo(link->host, portStr, &hints, &res) != 0) {
+		return -1;
+	}
+	int fd = -1;
+	for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+		fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+		if (fd < 0) continue;
+		if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+		close(fd);
+		fd = -1;
+	}
+	freeaddrinfo(res);
+	if (fd >= 0) set_nodelay(fd);
+	return fd;
+}
+
+// Host: listen on port and accept one guest. Returns the accepted fd or -1.
+static int do_accept(GbaNetLink* link) {
+	int ls = socket(AF_INET, SOCK_STREAM, 0);
+	if (ls < 0) return -1;
+	int one = 1;
+	setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = INADDR_ANY };
+	addr.sin_port = htons((uint16_t) link->port);
+	if (bind(ls, (struct sockaddr*) &addr, sizeof(addr)) != 0 || listen(ls, 1) != 0) {
+		close(ls);
+		return -1;
+	}
+	link->listenSock = ls;
+	// Poll so a stop during accept doesn't block forever.
+	while (!atomic_load(&link->stopping)) {
+		struct pollfd pfd = { .fd = ls, .events = POLLIN };
+		int r = poll(&pfd, 1, 200);
+		if (r > 0 && (pfd.revents & POLLIN)) {
+			int fd = accept(ls, NULL, NULL);
+			if (fd >= 0) {
+				set_nodelay(fd);
+				return fd;
+			}
+		}
+	}
+	return -1;
+}
+
+// --- network thread ---------------------------------------------------------
+
+static void* net_thread_main(void* arg) {
+	GbaNetLink* link = arg;
+
+	int fd = (link->role == GBA_NET_HOST) ? do_accept(link) : do_connect(link);
+	if (fd < 0 || atomic_load(&link->stopping)) {
+		mark_lost(link);
+		return NULL;
+	}
+	link->sock = fd;
+
+	if (!send_hello(link)) {
+		mark_lost(link);
+		return NULL;
+	}
+
+	uint8_t rbuf[RECV_CAP];
+	size_t rlen = 0;
+	int64_t lastSend = now_ms();
+	int64_t lastRecv = now_ms();
+
+	while (!atomic_load(&link->stopping)) {
+		struct pollfd pfds[2] = {
+			{ .fd = link->sock, .events = POLLIN },
+			{ .fd = link->wake[0], .events = POLLIN },
+		};
+		int r = poll(pfds, 2, 100);
+		int64_t t = now_ms();
+
+		if (r > 0 && (pfds[1].revents & POLLIN)) {
+			uint8_t drain[64];
+			while (read(link->wake[0], drain, sizeof(drain)) > 0) { }
+		}
+
+		// Flush queued outgoing messages.
+		struct OutMsg m;
+		while (outbox_pop(link, &m)) {
+			if (!send_outmsg(link, &m)) { mark_lost(link); return NULL; }
+			lastSend = t;
+		}
+
+		// Read + parse incoming.
+		if (r > 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+			ssize_t n = recv(link->sock, rbuf + rlen, sizeof(rbuf) - rlen, 0);
+			if (n > 0) {
+				rlen += (size_t) n;
+				lastRecv = t;
+				size_t off = 0;
+				while (off < rlen) {
+					int need = msg_needed(rbuf + off, rlen - off);
+					if (need < 0) { mark_lost(link); return NULL; } // bad type
+					if (need == 0 || (size_t) need > rlen - off) break; // want more
+					if (!handle_msg(link, rbuf + off, (size_t) need)) return NULL;
+					off += (size_t) need;
+				}
+				if (off > 0) {
+					memmove(rbuf, rbuf + off, rlen - off);
+					rlen -= off;
+				}
+			} else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+				mark_lost(link); // FIN or error
+				return NULL;
+			}
+		}
+
+		// Keep-alive + liveness (§6).
+		if (t - lastSend >= GBA_NET_KEEPALIVE_MS) {
+			struct OutMsg ka = { .type = GBA_NET_MSG_KEEPALIVE, .frame = atomic_load(&link->myFrame) };
+			if (!send_outmsg(link, &ka)) { mark_lost(link); return NULL; }
+			lastSend = t;
+		}
+		if (t - lastRecv >= GBA_NET_LIVENESS_MS) {
+			mark_lost(link);
+			return NULL;
+		}
+	}
+	return NULL;
+}
+
+// --- public API -------------------------------------------------------------
+
+GbaNetLink* GbaNetLinkStart(enum GbaNetRole role, const char* host, int port,
+		uint32_t appVersion, const char* name) {
+	GbaNetLink* link = calloc(1, sizeof(*link));
+	if (!link) return NULL;
+	link->role = role;
+	link->port = port;
+	link->sock = -1;
+	link->listenSock = -1;
+	link->appVersion = appVersion;
+	snprintf(link->host, sizeof(link->host), "%s", host ? host : "127.0.0.1");
+	snprintf(link->name, sizeof(link->name), "%s", name ? name : "");
+	atomic_store(&link->state, GBA_NET_CONNECTING);
+	atomic_store(&link->rttMs, -1);
+	pthread_mutex_init(&link->mtx, NULL);
+	pthread_cond_init(&link->ackCv, NULL);
+	if (pipe(link->wake) != 0) {
+		free(link);
+		return NULL;
+	}
+	// Non-blocking: the net thread's drain loop reads the wake pipe until EAGAIN,
+	// and a push never blocks if a wake is already pending.
+	fcntl(link->wake[0], F_SETFL, O_NONBLOCK);
+	fcntl(link->wake[1], F_SETFL, O_NONBLOCK);
+	if (pthread_create(&link->netThread, NULL, net_thread_main, link) != 0) {
+		close(link->wake[0]);
+		close(link->wake[1]);
+		free(link);
+		return NULL;
+	}
+	return link;
+}
+
+void GbaNetLinkStop(GbaNetLink* link) {
+	if (!link) return;
+	if (atomic_load(&link->state) == GBA_NET_READY) {
+		struct OutMsg bye = { .type = GBA_NET_MSG_BYE, .reason = GBA_NET_BYE_LEAVING };
+		outbox_push(link, &bye); // best-effort; net thread sends before stopping
+	}
+	atomic_store(&link->stopping, true);
+	uint8_t b = 1;
+	ssize_t w = write(link->wake[1], &b, 1);
+	(void) w;
+	pthread_join(link->netThread, NULL);
+	if (link->sock >= 0) close(link->sock);
+	if (link->listenSock >= 0) close(link->listenSock);
+	close(link->wake[0]);
+	close(link->wake[1]);
+	pthread_mutex_destroy(&link->mtx);
+	pthread_cond_destroy(&link->ackCv);
+	free(link);
+}
+
+enum GbaNetState GbaNetLinkState(const GbaNetLink* link) {
+	return (enum GbaNetState) atomic_load(&((GbaNetLink*) link)->state);
+}
+
+int GbaNetLinkRttMs(const GbaNetLink* link) {
+	return atomic_load(&((GbaNetLink*) link)->rttMs);
+}
+
+const char* GbaNetLinkPartner(const GbaNetLink* link) {
+	return ((GbaNetLink*) link)->partner;
+}
+
+uint32_t GbaNetLinkPeerFrame(const GbaNetLink* link) {
+	return atomic_load(&((GbaNetLink*) link)->peerFrame);
+}
+
+void GbaNetLinkSetFrame(GbaNetLink* link, uint32_t frame) {
+	atomic_store(&link->myFrame, frame);
+}
+
+void GbaNetLinkSendTransfer(GbaNetLink* link, uint32_t seq, uint8_t mode,
+		uint32_t data, uint32_t frame) {
+	struct OutMsg m = { .type = GBA_NET_MSG_TRANSFER, .seq = seq, .mode = mode, .data = data, .frame = frame };
+	atomic_store(&link->myFrame, frame);
+	outbox_push(link, &m);
+}
+
+bool GbaNetLinkWaitAck(GbaNetLink* link, uint32_t seq, uint32_t* outData, uint32_t* outFrame) {
+	bool ok = false;
+	pthread_mutex_lock(&link->mtx);
+	while (!(link->ackReady && link->ackSeq == seq)) {
+		if (atomic_load(&link->state) >= GBA_NET_REJECTED || // LOST or REJECTED
+				atomic_load(&link->abortWaits)) {
+			break;
+		}
+		pthread_cond_wait(&link->ackCv, &link->mtx);
+	}
+	if (link->ackReady && link->ackSeq == seq) {
+		if (outData) *outData = link->ackData;
+		if (outFrame) *outFrame = link->ackFrame;
+		link->ackReady = false;
+		ok = true;
+	}
+	pthread_mutex_unlock(&link->mtx);
+	return ok;
+}
+
+bool GbaNetLinkPollTransfer(GbaNetLink* link, struct GbaNetTransfer* out) {
+	bool got = false;
+	pthread_mutex_lock(&link->mtx);
+	if (link->inHead != link->inTail) {
+		*out = link->inbox[link->inHead];
+		link->inHead = (link->inHead + 1) % INBOX_CAP;
+		got = true;
+	}
+	pthread_mutex_unlock(&link->mtx);
+	return got;
+}
+
+bool GbaNetLinkHasPending(const GbaNetLink* link) {
+	GbaNetLink* l = (GbaNetLink*) link;
+	pthread_mutex_lock(&l->mtx);
+	bool pending = l->inHead != l->inTail;
+	pthread_mutex_unlock(&l->mtx);
+	return pending;
+}
+
+void GbaNetLinkSendAck(GbaNetLink* link, uint32_t seq, uint32_t data, uint32_t frame) {
+	struct OutMsg m = { .type = GBA_NET_MSG_TRANSFER_ACK, .seq = seq, .data = data, .frame = frame };
+	atomic_store(&link->myFrame, frame);
+	outbox_push(link, &m);
+}
+
+void GbaNetLinkAbortWaits(GbaNetLink* link) {
+	atomic_store(&link->abortWaits, true);
+	pthread_mutex_lock(&link->mtx);
+	pthread_cond_broadcast(&link->ackCv);
+	pthread_mutex_unlock(&link->mtx);
+}

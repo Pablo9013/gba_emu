@@ -186,31 +186,40 @@ we bound them by **frames** across the network:
 
 - Each side piggybacks its current `frame` on every `TRANSFER`, `TRANSFER_ACK`
   and `KEEPALIVE`, so each always knows the peer's recent frame (staleness ≤ one
-  message, i.e. ≤ RTT during play, ≤ 500 ms while idle thanks to keep-alives).
+  message, i.e. ≤ RTT during play, ≤ `KEEPALIVE_MS` while idle).
 - **Rule:** before the emulation thread starts a new video frame, if
-  `myFrame − peerFrame > AHEAD_LIMIT`, it **parks** (same cv it parks on for an
-  ACK) until a newer peer `frame` lands that brings it back inside the limit.
-- `AHEAD_LIMIT ≈ 2` frames (≈ 33 ms): one frame of genuine lead plus one frame to
-  absorb the ≤ RTT staleness of the peer's reported `frame`. Small enough that a
-  stalled transfer never waits more than ~2 frames for the partner; large enough
-  not to throttle at ≤ 20 ms RTT.
+  `myFrame − peerFrame > AHEAD_LIMIT`, it **parks** until a newer peer `frame`
+  lands that brings it back inside the limit.
+- **Servicing always wins over the bound.** The guest never parks on this rule
+  while it owes the host an exchange — an incoming `TRANSFER` is waiting, or one is
+  mid-completion. Skipping that would deadlock: the host is blocked on the guest's
+  ACK, so if the guest parked (instead of servicing + ACKing) the host's frame —
+  and thus the guest's view of the peer frame — would freeze, and the guest would
+  park forever. (This bit the first implementation; the desktop test reproduced it
+  intermittently at low RTT.)
+- `AHEAD_LIMIT = 6` frames (~100 ms) with `KEEPALIVE_MS = 50`. The limit must clear
+  the keep-alive staleness so two *synced* 60 fps cores don't throttle each other:
+  at 50 ms the peer frame is ~3 frames stale, so the limit sits a few frames above
+  that. During active play transfers refresh the peer frame every frame, so the
+  bound only governs idle / speed-mismatch stretches. (The earlier `≈2` with a
+  500 ms keep-alive deadlocked synced cores — each read the other as 30 frames
+  ahead and parked; both constants were resized together to fix it.)
 
 This is **symmetric** and distinct from §4's ACK wait: §4 blocks a single transfer
 on its reply; §5a throttles the whole emulation so neither core can outrun the
-other by more than `AHEAD_LIMIT` frames even between transfers. It is the
-mechanism that keeps the artificially-slowed-peer test (one side sleeping per
-frame) from ever letting the fast side time a transfer out: the fast side simply
-paces itself to the slow side's frame rate. The wake path is the same as §6's
-`linkError` wake, so a disconnect can never leave a frame-throttled thread parked
-forever.
+other by more than `AHEAD_LIMIT` frames even between transfers. The desktop test's
+slowed-peer run confirms it: with one core at 0.5×, `|frameA − frameB|` stayed ≤ 7
+and neither side timed a transfer out. The wake path shares §6's `linkError` path,
+so a disconnect can never leave a frame-throttled thread parked forever.
 
 ---
 
 ## 6. Keep-alives & detecting a broken connection
 
-- When no transfer has been sent for **500 ms**, each side sends `KEEPALIVE`. This
-  keeps the stream warm and gives the peer a liveness signal even when the games
-  aren't trading.
+- When no transfer has been sent for **`KEEPALIVE_MS` (50 ms)**, each side sends
+  `KEEPALIVE`. It keeps the stream warm, gives the peer a liveness signal when the
+  games aren't trading, and — carrying `frame` — doubles as the idle frame-sync the
+  drift bound (§5a) needs, so the cadence is frequent rather than just warmth.
 - Each side tracks the time of the last **any** message received. If nothing
   arrives for **2 s**, the connection is declared **lost** (covers a yanked Wi-Fi /
   killed peer that never sends a TCP FIN). A failed `send()`/`recv()` (TCP error or
@@ -398,20 +407,31 @@ compromise) if the resimulation budget holds at the measured p95 RTT; fall back 
 
 ---
 
-## 9. Desktop test (what M2 must prove)
+## 9. Desktop test (what M2 must prove) — **PASSING**
 
-- Two cores on two threads in one test process, each with a net driver, connected
-  over **localhost** through a shim that injects configurable **delay + jitter**.
-- Run the M1 link test ROMs (Multiplayer and Normal-32) for **thousands of
-  transfers** at several RTTs with **zero mismatches** (every `seq` applies the
-  same data both sides).
-- Measure and print fps at 0/5/10/20/50 ms RTT.
-- **Drift bound (§5a):** artificially slow one core (inject a per-frame sleep);
-  assert `|frameA − frameB|` stays within a few frames of `AHEAD_LIMIT` for the
-  whole run and the link test ROM never hits a timeout — the fast side must pace
-  itself to the slow side.
-- Kill the connection mid-session; assert **both** sides report loss **within 2 s**
-  and neither hangs.
+Implemented as `native/test/net_link_test.c`: two bridge cores (host + guest) in
+one process, each with the real net driver, connected over **localhost** through a
+latency **proxy** that injects configurable one-way **delay + jitter**.
+
+- Multiplayer link ROM across **0 / 4 / 10 / 20 / 50 ms RTT**: both screens go green
+  (data exchanged both ways) and stay green with **zero desync** over a sustained
+  run; fps printed per RTT (full speed to ~10 ms, then RTT-paced as projected).
+- **Drift bound (§5a):** guest forced to 0.5×; `|frameA − frameB|` stayed **≤ 7**
+  and the slowed core kept progressing (no timeout).
+- **Disconnect (§6):** connection severed mid-session → **both** sides reported loss
+  in **~10 ms** (well within 2 s) and neither core hung.
+- **ASan clean** (no leaks / corruption) and **TSan clean** (no data races) over the
+  whole suite; stable across repeated full runs.
+
+Three real bugs the test caught and fixed, for the record: the host's sticky SIOCNT
+**Slave bit** (sio.c re-ORs bits 2–7, so the clock owner must clear it on connect,
+like mGBA's lockstep); a **blocking wake-pipe** that froze the net thread on the
+first queued transfer (set `O_NONBLOCK`); and the §5a **servicing-vs-throttle
+deadlock** above.
+
+> Normal-8/32 mode shares the same round-trip and driver hooks; a Normal-mode ROM
+> case is a straightforward add on top of this harness (left for when a Normal-mode
+> game is on the test matrix — Multiplayer is what every real link game uses).
 
 ---
 

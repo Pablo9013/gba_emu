@@ -46,7 +46,12 @@ else()
 	set(GBA_AUDIO_SRC audio_null.c)
 endif()
 
-add_library(gbabridge SHARED gba_bridge.c ${GBA_AUDIO_SRC})
+# Network link cable (v2.0 M2): POSIX sockets only, so skip it on Windows.
+if(NOT WIN32)
+	set(GBA_LINK_SRC gba_link_net.c)
+endif()
+
+add_library(gbabridge SHARED gba_bridge.c ${GBA_AUDIO_SRC} ${GBA_LINK_SRC})
 target_include_directories(gbabridge PRIVATE
 	"${MGBA_DIR}/include"
 	"${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
@@ -105,4 +110,8 @@ if(GBA_BRIDGE_TESTS)
 	target_link_libraries(bridge_timing_test PRIVATE gbabridge Threads::Threads)
 	add_executable(link_test test/link_test.c)
 	target_link_libraries(link_test PRIVATE gbabridge Threads::Threads)
+	if(NOT WIN32)
+		add_executable(net_link_test test/net_link_test.c)
+		target_link_libraries(net_link_test PRIVATE gbabridge Threads::Threads)
+	endif()
 endif()

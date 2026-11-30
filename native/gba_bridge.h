@@ -224,6 +224,24 @@ GBA_API int gba_link_waiting(GbaEmu* emu);
 // emu runs clock-timed at 1.0x instead of audio-paced. Safe to call any time.
 GBA_API void gba_set_audio_muted(GbaEmu* emu, int muted);
 
+// --- Network link cable (v2.0 M2: two emulators on two devices over TCP) -----
+// Links THIS running emulator to a peer over the network (see docs/link-protocol).
+// is_host=1 listens on [port] as player 0 (parent/clock owner); is_host=0 connects
+// to host:port as player 1 (child). Non-blocking: returns once the socket thread
+// has started — poll gba_link_net_state() for progress. One network link per emu;
+// the emu must be RUNNING. Returns GBA_OK, GBA_ERR_BADSTATE, GBA_ERR_IO or
+// GBA_ERR_ARG. (On platforms without POSIX sockets this returns GBA_ERR_BADSTATE.)
+GBA_API int gba_link_net_create(GbaEmu* emu, int is_host, const char* host, int port);
+// Sends BYE, detaches the SIO driver on the emu thread, joins the socket thread.
+// Call before stopping/destroying the emu, exactly like gba_link_destroy.
+GBA_API void gba_link_net_destroy(GbaEmu* emu);
+// Link state: 0 connecting, 1 ready, 2 rejected, 3 lost; -1 if there is no link.
+GBA_API int gba_link_net_state(GbaEmu* emu);
+// Smoothed round-trip time in ms for the overlay, or -1 before the first ACK.
+GBA_API int gba_link_net_rtt(GbaEmu* emu);
+// The partner's HELLO name (device + game), or "" until connected.
+GBA_API const char* gba_link_net_partner(GbaEmu* emu);
+
 #ifdef __cplusplus
 }
 #endif

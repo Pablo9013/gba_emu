@@ -37,7 +37,14 @@
 #include <mgba/gba/interface.h> // GBALuminanceSource, GBAOverrideFind, HW_* flags
 #include <mgba/internal/gba/cheats.h> // GBA_CHEAT_AUTODETECT
 #include <mgba/core/lockstep.h> // mLockstepUser
+#include <mgba/core/timing.h> // mTimingSchedule (net link completion)
+#include <mgba/internal/gba/gba.h> // struct GBA, memory.io (SIO registers)
+#include <mgba/internal/gba/io.h> // GBA_REG, SIOMLT_SEND / SIODATA*
+#include <mgba/internal/gba/sio.h> // GBASIO*FinishTransfer, GBASIOTransferCycles
 #include <mgba/internal/gba/sio/lockstep.h> // GBASIOLockstep* (link cable)
+#ifndef _WIN32
+#include "gba_link_net.h" // v2.0 M2 network link (POSIX sockets only)
+#endif
 #include <mgba-util/audio-buffer.h>
 #include <mgba-util/audio-resampler.h>
 #include <mgba-util/crc32.h>
@@ -148,6 +155,19 @@ struct GbaEmu {
 	_Atomic uint32_t linkXfersNormal;
 	uint32_t linkLogFrame;         // emu-thread only: frame of the last rate log
 	uint32_t linkLogXfers;         // emu-thread only: total xfers at the last log
+
+	// --- Network link (v2.0 M2) -------------------------------------------
+	// Our SIO driver (netSio) talks to the peer through netLink (the socket
+	// thread, gba_link_net.c). Attach/detach run on the emu thread via netOp,
+	// like the M1 link. netRole: 0 = host/parent, 1 = guest/child.
+	struct GbaNetLink* netLink;    // NULL = no network link
+	struct GBASIODriver netSio;    // set as the SIO link peripheral while attached
+	_Atomic int netOp;             // 0 none, 1 attach, 2 detach
+	_Atomic int netAttached;       // 1 once netSio is the SIO peripheral
+	int netRole;                   // emu-thread/setup: 0 host, 1 guest
+	uint32_t netSeq;               // emu-thread: next transfer seq (host)
+	uint32_t netRecvData;          // emu-thread: partner's word for the pending finish
+	uint32_t netSendLatched;       // emu-thread: our word for the pending finish
 };
 
 // Recover the GbaEmu that embeds a peripheral source from the source pointer.
@@ -624,6 +644,207 @@ static void linkService(GbaEmu* emu) {
 	}
 }
 
+// --- network link (v2.0 M2) -------------------------------------------------
+// A GBASIODriver that performs the SIO transfer handshake over TCP (gba_link_net.c)
+// instead of mGBA's in-process lockstep. The host (player 0) clocks transfers and
+// blocks on each ACK; the guest (player 1) completes transfers as they arrive.
+#ifndef _WIN32
+
+#define GBA_NET_APP_VERSION 20000u // v2.0.0 build, informational across a matching proto
+
+// This core's outgoing shift-register word for [mode], right-aligned in a u32.
+static uint32_t netReadSend(struct GBASIO* sio, enum GBASIOMode mode) {
+	switch (mode) {
+	case GBA_SIO_MULTI:     return sio->p->memory.io[GBA_REG(SIOMLT_SEND)];
+	case GBA_SIO_NORMAL_8:  return sio->p->memory.io[GBA_REG(SIODATA8)] & 0xFF;
+	case GBA_SIO_NORMAL_32: return (uint32_t) sio->p->memory.io[GBA_REG(SIODATA32_LO)]
+			| ((uint32_t) sio->p->memory.io[GBA_REG(SIODATA32_HI)] << 16);
+	default:                return 0xFFFFFFFF;
+	}
+}
+
+static uint8_t netWireMode(enum GBASIOMode mode) {
+	switch (mode) {
+	case GBA_SIO_MULTI:     return GBA_NET_MODE_MULTI;
+	case GBA_SIO_NORMAL_8:  return GBA_NET_MODE_NORMAL8;
+	case GBA_SIO_NORMAL_32: return GBA_NET_MODE_NORMAL32;
+	default:                return 0;
+	}
+}
+
+static bool netReady(GbaEmu* emu) {
+	return emu->netLink && GbaNetLinkState(emu->netLink) == GBA_NET_READY;
+}
+
+// SIO driver vtable. The driver struct is emu->netSio; recover emu with EMU_FROM.
+static bool netDrvInit(struct GBASIODriver* d) { (void) d; return true; }
+static void netDrvDeinit(struct GBASIODriver* d) { (void) d; }
+static void netDrvReset(struct GBASIODriver* d) { (void) d; }
+static uint32_t netDrvId(const struct GBASIODriver* d) { (void) d; return 0x74654E6Cu; } // 'lNet'
+static void netDrvSetMode(struct GBASIODriver* d, enum GBASIOMode m) { (void) d; (void) m; }
+static bool netDrvHandlesMode(struct GBASIODriver* d, enum GBASIOMode m) { (void) d; (void) m; return true; }
+
+static int netDrvConnectedDevices(struct GBASIODriver* d) {
+	return netReady(EMU_FROM(d, netSio)) ? 1 : 0;
+}
+static int netDrvDeviceId(struct GBASIODriver* d) {
+	return EMU_FROM(d, netSio)->netRole;
+}
+
+static uint16_t netDrvWriteSIOCNT(struct GBASIODriver* d, uint16_t value) {
+	GbaEmu* emu = EMU_FROM(d, netSio);
+	if (d->p->mode == GBA_SIO_MULTI) {
+		bool ready = netReady(emu);
+		value = GBASIOMultiplayerSetReady(value, ready);
+		d->p->rcnt = GBASIORegisterRCNTSetSd(d->p->rcnt, ready);
+		// The host (player 0) is the clock owner. sio.c re-ORs bits 2-7 from the
+		// previous siocnt (value |= siocnt & 0xFC), which makes the Slave bit (set
+		// while we were still unconnected) sticky. Clear it once connected so the
+		// game sees the host as the parent — mGBA's lockstep does the same on attach.
+		if (emu->netRole == 0 && ready) {
+			value = GBASIOMultiplayerClearSlave(value);
+		}
+	}
+	return value;
+}
+static uint16_t netDrvWriteRCNT(struct GBASIODriver* d, uint16_t value) { (void) d; return value; }
+
+// Host only: capture our send word, send a TRANSFER, block until its ACK. Return
+// true so mGBA schedules completeEvent; finish* then returns the exchanged data.
+// On link loss WaitAck fails and we finish with the 0xFF.. fill (the game's own
+// link-timeout handling takes over; Dart sees the lost state and tears down).
+static bool netDrvStart(struct GBASIODriver* d) {
+	GbaEmu* emu = EMU_FROM(d, netSio);
+	struct GBASIO* sio = d->p;
+	if (emu->netRole != 0) {
+		return false; // a child never clocks a transfer (as in M1)
+	}
+	enum GBASIOMode mode = sio->mode;
+	emu->netSendLatched = netReadSend(sio, mode);
+	uint32_t seq = ++emu->netSeq;
+	GbaNetLinkSendTransfer(emu->netLink, seq, netWireMode(mode),
+			emu->netSendLatched, atomic_load(&emu->frameCount));
+	uint32_t acked = 0xFFFFFFFF;
+	GbaNetLinkWaitAck(emu->netLink, seq, &acked, NULL);
+	emu->netRecvData = acked;
+	return true;
+}
+
+static void netDrvFinishMulti(struct GBASIODriver* d, uint16_t data[4]) {
+	GbaEmu* emu = EMU_FROM(d, netSio);
+	uint16_t me = (uint16_t) emu->netSendLatched;
+	uint16_t peer = (uint16_t) emu->netRecvData;
+	// SIOMULTI0 = player 0 (host), SIOMULTI1 = player 1 (guest): both ends agree.
+	if (emu->netRole == 0) { data[0] = me; data[1] = peer; }
+	else                   { data[0] = peer; data[1] = me; }
+	data[2] = 0xFFFF;
+	data[3] = 0xFFFF;
+}
+static uint8_t netDrvFinishN8(struct GBASIODriver* d) {
+	return (uint8_t) EMU_FROM(d, netSio)->netRecvData;
+}
+static uint32_t netDrvFinishN32(struct GBASIODriver* d) {
+	return EMU_FROM(d, netSio)->netRecvData;
+}
+
+static void netDriverInit(GbaEmu* emu) {
+	memset(&emu->netSio, 0, sizeof(emu->netSio));
+	emu->netSio.init = netDrvInit;
+	emu->netSio.deinit = netDrvDeinit;
+	emu->netSio.reset = netDrvReset;
+	emu->netSio.driverId = netDrvId;
+	emu->netSio.setMode = netDrvSetMode;
+	emu->netSio.handlesMode = netDrvHandlesMode;
+	emu->netSio.connectedDevices = netDrvConnectedDevices;
+	emu->netSio.deviceId = netDrvDeviceId;
+	emu->netSio.writeSIOCNT = netDrvWriteSIOCNT;
+	emu->netSio.writeRCNT = netDrvWriteRCNT;
+	emu->netSio.start = netDrvStart;
+	emu->netSio.finishMultiplayer = netDrvFinishMulti;
+	emu->netSio.finishNormal8 = netDrvFinishN8;
+	emu->netSio.finishNormal32 = netDrvFinishN32;
+}
+
+// Guest: if a TRANSFER is pending and no completion is already in flight, capture
+// our send word, ACK it, and schedule the SIO completion (busy high -> cycles ->
+// finish, matching mGBA's child path). One at a time: the host blocks per
+// transfer so only one is ever outstanding, and gating on completeEvent lets the
+// child's game run between transfers (it can do several per frame).
+static void netPumpGuest(GbaEmu* emu) {
+	if (emu->netRole != 1 || !emu->netLink) {
+		return;
+	}
+	struct GBASIO* sio = emu->netSio.p;
+	if (!sio || mTimingIsScheduled(&sio->p->timing, &sio->completeEvent)) {
+		return;
+	}
+	struct GbaNetTransfer t;
+	if (!GbaNetLinkPollTransfer(emu->netLink, &t)) {
+		return;
+	}
+	enum GBASIOMode mode = sio->mode;
+	emu->netSendLatched = netReadSend(sio, mode);
+	emu->netRecvData = t.data;
+	GbaNetLinkSendAck(emu->netLink, t.seq, emu->netSendLatched, atomic_load(&emu->frameCount));
+	if (mode == GBA_SIO_MULTI) {
+		sio->siocnt |= 0x80; // Busy; cleared by the finish
+	}
+	int32_t cycles = GBASIOTransferCycles(mode, sio->siocnt, 1);
+	mTimingDeschedule(&sio->p->timing, &sio->completeEvent);
+	mTimingSchedule(&sio->p->timing, &sio->completeEvent, cycles > 0 ? cycles : 4);
+}
+
+// §5a frame-drift bound: don't start a new frame while more than AHEAD_LIMIT
+// frames ahead of the peer's last-reported frame. Symmetric; the fast side paces
+// itself to the slow one. Never stalls on a link that isn't ready.
+static void netDriftThrottle(GbaEmu* emu) {
+	if (!atomic_load(&emu->netAttached) || !emu->netLink) {
+		return;
+	}
+	struct GBASIO* sio = emu->netSio.p;
+	while (atomic_load(&emu->runState) == RS_RUNNING) {
+		if (GbaNetLinkState(emu->netLink) != GBA_NET_READY) {
+			break;
+		}
+		// Never park the guest while it owes the host an exchange: a TRANSFER is
+		// waiting, or one is mid-completion (completeEvent still scheduled). The
+		// host blocks on that ACK, so parking here would freeze its frame — and
+		// thus our peer frame — and we'd never wake. Transfer servicing always
+		// wins over the drift bound; the bound only governs the idle gaps.
+		if (emu->netRole == 1 && (GbaNetLinkHasPending(emu->netLink) ||
+				(sio && mTimingIsScheduled(&sio->p->timing, &sio->completeEvent)))) {
+			break;
+		}
+		uint32_t mine = atomic_load(&emu->frameCount);
+		uint32_t peer = GbaNetLinkPeerFrame(emu->netLink);
+		if ((int32_t) (mine - peer) <= GBA_NET_AHEAD_LIMIT) {
+			break;
+		}
+		struct timespec ts = { 0, 2 * 1000000L };
+		nanosleep(&ts, NULL);
+	}
+}
+
+// Attach/detach the net SIO driver on this (the emu's own) thread.
+static void netService(GbaEmu* emu) {
+	int op = atomic_load(&emu->netOp);
+	if (!op) {
+		return;
+	}
+	atomic_store(&emu->netOp, 0);
+	if (op == 1) {
+		emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, &emu->netSio);
+		atomic_store(&emu->linkPlayerId, emu->netRole);
+		atomic_store(&emu->netAttached, 1);
+	} else {
+		emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, NULL);
+		atomic_store(&emu->netAttached, 0);
+		atomic_store(&emu->linkPlayerId, -1);
+	}
+}
+
+#endif // !_WIN32
+
 // Runs exactly one video frame. When linked, drives the core one runLoop slice
 // at a time instead of a whole runFrame, so mGBA's SIO lockstep can pause this
 // core MID-frame: each time it puts us to sleep we park until the partner wakes
@@ -633,7 +854,23 @@ static void linkService(GbaEmu* emu) {
 // its pacing clock).
 static bool runOneFrame(GbaEmu* emu) {
 	if (!atomic_load(&emu->linkAttached)) {
-		emu->core->runFrame(emu->core);
+#ifndef _WIN32
+		if (atomic_load(&emu->netAttached) && emu->netRole == 1) {
+			// Net guest: slice the frame so incoming transfers complete mid-frame
+			// (a game does several per frame); the host path blocks inline instead.
+			uint32_t gframe = emu->core->frameCounter(emu->core);
+			int gguard = 0;
+			while (emu->core->frameCounter(emu->core) == gframe) {
+				netPumpGuest(emu);
+				emu->core->runLoop(emu->core);
+				if (atomic_load(&emu->runState) != RS_RUNNING || ++gguard > 400000) {
+					break;
+				}
+			}
+			return false;
+		}
+#endif
+		emu->core->runFrame(emu->core); // solo, or net host (start() blocks inline)
 		return false;
 	}
 	bool parked = false;
@@ -758,6 +995,13 @@ static void* emuThreadMain(void* arg) {
 
 		// Link cable: attach/detach on this thread (never from Dart's thread).
 		linkService(emu);
+#ifndef _WIN32
+		netService(emu);      // network link attach/detach (v2.0 M2)
+		netDriftThrottle(emu); // §5a: pace to the peer before starting a frame
+		if (atomic_load(&emu->runState) != RS_RUNNING) {
+			continue; // a detach/stop landed while throttling
+		}
+#endif
 
 		drainCommands(emu);
 
@@ -781,6 +1025,12 @@ static void* emuThreadMain(void* arg) {
 		}
 		atomic_store(&emu->frameCount, emu->core->frameCounter(emu->core));
 		linkRateLog(emu); // M2 measurement: transfers/frame while linked
+#ifndef _WIN32
+		if (atomic_load(&emu->netAttached) && emu->netLink) {
+			// Piggyback our frame on keep-alives too, for the §5a drift bound.
+			GbaNetLinkSetFrame(emu->netLink, atomic_load(&emu->frameCount));
+		}
+#endif
 
 		float speed = atomic_load(&emu->speed);
 		bool unthrottled = atomic_load(&emu->unthrottled) != 0;
@@ -1372,3 +1622,65 @@ void gba_set_audio_muted(GbaEmu* emu, int muted) {
 		atomic_store(&emu->audioMuted, muted ? 1 : 0);
 	}
 }
+
+// --- network link (v2.0 M2) -------------------------------------------------
+#ifndef _WIN32
+int gba_link_net_create(GbaEmu* emu, int is_host, const char* host, int port) {
+	if (!emu) {
+		return GBA_ERR_ARG;
+	}
+	if (atomic_load(&emu->runState) != RS_RUNNING || emu->netLink) {
+		return GBA_ERR_BADSTATE;
+	}
+	emu->netRole = is_host ? 0 : 1;
+	emu->netSeq = 0;
+	emu->netRecvData = 0xFFFFFFFF;
+	emu->netSendLatched = 0xFFFFFFFF;
+	netDriverInit(emu);
+	emu->netLink = GbaNetLinkStart(is_host ? GBA_NET_HOST : GBA_NET_GUEST,
+			host, port, GBA_NET_APP_VERSION, emu->title);
+	if (!emu->netLink) {
+		return GBA_ERR_IO;
+	}
+	atomic_store(&emu->netAttached, 0);
+	atomic_store(&emu->netOp, 1); // the emu thread attaches next loop
+	return GBA_OK;
+}
+
+void gba_link_net_destroy(GbaEmu* emu) {
+	if (!emu || !emu->netLink) {
+		return;
+	}
+	atomic_store(&emu->netOp, 2);       // ask the emu thread to detach
+	GbaNetLinkAbortWaits(emu->netLink); // unblock a host parked in start()
+	for (int i = 0; i < 400; ++i) {     // up to ~2s for the detach to land
+		if (!atomic_load(&emu->netAttached) || atomic_load(&emu->runState) != RS_RUNNING) {
+			break;
+		}
+		struct timespec ts = { 0, 5 * 1000000L };
+		nanosleep(&ts, NULL);
+	}
+	GbaNetLinkStop(emu->netLink); // BYE + join the network thread, then free
+	emu->netLink = NULL;
+	atomic_store(&emu->linkPlayerId, -1);
+}
+
+int gba_link_net_state(GbaEmu* emu) {
+	return (emu && emu->netLink) ? (int) GbaNetLinkState(emu->netLink) : -1;
+}
+int gba_link_net_rtt(GbaEmu* emu) {
+	return (emu && emu->netLink) ? GbaNetLinkRttMs(emu->netLink) : -1;
+}
+const char* gba_link_net_partner(GbaEmu* emu) {
+	return (emu && emu->netLink) ? GbaNetLinkPartner(emu->netLink) : "";
+}
+#else // _WIN32: no POSIX sockets, so the network link is unavailable here.
+int gba_link_net_create(GbaEmu* emu, int is_host, const char* host, int port) {
+	(void) emu; (void) is_host; (void) host; (void) port;
+	return GBA_ERR_BADSTATE;
+}
+void gba_link_net_destroy(GbaEmu* emu) { (void) emu; }
+int gba_link_net_state(GbaEmu* emu) { (void) emu; return -1; }
+int gba_link_net_rtt(GbaEmu* emu) { (void) emu; return -1; }
+const char* gba_link_net_partner(GbaEmu* emu) { (void) emu; return ""; }
+#endif
