@@ -148,6 +148,20 @@ void GbaNetLinkSendAck(GbaNetLink* link, uint32_t seq, uint32_t data, uint32_t f
 // blocked on an ACK unblocks, returns from start(), and can process the detach.
 void GbaNetLinkAbortWaits(GbaNetLink* link);
 
+// --- RTT measurement (debug Link-test screen, §11) --------------------------
+// A self-contained synthetic ping load that needs no emulated game: the host
+// streams TRANSFERs and the guest echoes them, one in flight at a time — the
+// same serial round-trip pattern a real synchronous link produces. Call once on
+// each side after the link is READY; it runs on the network thread until stop.
+void GbaNetLinkPingStart(GbaNetLink* link);
+
+// RTT (ms) at percentile [pctX100] (5000 = median, 9500 = p95, 10000 = max) over
+// the recent sample window, or -1 if no samples yet. Cheap enough to poll.
+int GbaNetLinkRttPct(GbaNetLink* link, int pctX100);
+
+// Total ping round-trips measured so far.
+uint32_t GbaNetLinkPingCount(const GbaNetLink* link);
+
 // Update the local frame number the network thread piggybacks on outgoing
 // messages + keep-alives (§5a). Cheap; call once per emulated frame.
 void GbaNetLinkSetFrame(GbaNetLink* link, uint32_t frame);

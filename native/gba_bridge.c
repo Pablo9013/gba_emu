@@ -1674,6 +1674,17 @@ int gba_link_net_rtt(GbaEmu* emu) {
 const char* gba_link_net_partner(GbaEmu* emu) {
 	return (emu && emu->netLink) ? GbaNetLinkPartner(emu->netLink) : "";
 }
+void gba_link_net_ping_start(GbaEmu* emu) {
+	if (emu && emu->netLink) {
+		GbaNetLinkPingStart(emu->netLink);
+	}
+}
+int gba_link_net_rtt_pct(GbaEmu* emu, int pct_x100) {
+	return (emu && emu->netLink) ? GbaNetLinkRttPct(emu->netLink, pct_x100) : -1;
+}
+int gba_link_net_ping_count(GbaEmu* emu) {
+	return (emu && emu->netLink) ? (int) GbaNetLinkPingCount(emu->netLink) : 0;
+}
 #else // _WIN32: no POSIX sockets, so the network link is unavailable here.
 int gba_link_net_create(GbaEmu* emu, int is_host, const char* host, int port) {
 	(void) emu; (void) is_host; (void) host; (void) port;
@@ -1683,4 +1694,7 @@ void gba_link_net_destroy(GbaEmu* emu) { (void) emu; }
 int gba_link_net_state(GbaEmu* emu) { (void) emu; return -1; }
 int gba_link_net_rtt(GbaEmu* emu) { (void) emu; return -1; }
 const char* gba_link_net_partner(GbaEmu* emu) { (void) emu; return ""; }
+void gba_link_net_ping_start(GbaEmu* emu) { (void) emu; }
+int gba_link_net_rtt_pct(GbaEmu* emu, int pct_x100) { (void) emu; (void) pct_x100; return -1; }
+int gba_link_net_ping_count(GbaEmu* emu) { (void) emu; return 0; }
 #endif

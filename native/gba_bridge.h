@@ -242,6 +242,17 @@ GBA_API int gba_link_net_rtt(GbaEmu* emu);
 // The partner's HELLO name (device + game), or "" until connected.
 GBA_API const char* gba_link_net_partner(GbaEmu* emu);
 
+// --- RTT measurement (debug Link-test screen, docs/link-protocol.md §11) -----
+// Starts a self-contained synthetic ping load on a READY link (no game needed):
+// the host streams round-trips and the guest echoes them, one in flight — the
+// serial pattern a real synchronous link produces. Call on both sides.
+GBA_API void gba_link_net_ping_start(GbaEmu* emu);
+// RTT (ms) at percentile [pct_x100] (5000 median, 9500 p95, 10000 max) over the
+// recent sample window, or -1 if no samples yet.
+GBA_API int gba_link_net_rtt_pct(GbaEmu* emu, int pct_x100);
+// Total ping round-trips measured so far.
+GBA_API int gba_link_net_ping_count(GbaEmu* emu);
+
 #ifdef __cplusplus
 }
 #endif

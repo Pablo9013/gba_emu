@@ -331,10 +331,52 @@ static void run_disconnect_test(const char* rom, const char* workdir) {
 	teardown_linked(a, b, &px);
 }
 
+// --- RTT ping measurement (§11): validates the Link-test screen's engine ------
+// Uses a NON-linking ROM so the only traffic is the synthetic ping load (a game
+// driving SIO would collide with it). Asserts the stats pipeline is sane and
+// tracks the injected latency; exact values depend on the proxy, so bounds are
+// loose (on real phones there is no proxy and RTT is the true network RTT).
+
+static void run_ping_test(const char* plainRom, const char* workdir, int delayMs) {
+	printf("--- RTT ping @ %dms one-way (injected RTT ~%dms) ---\n", delayMs, delayMs * 2);
+	char sa[1024], sb[1024];
+	snprintf(sa, sizeof(sa), "%s/ping_A.sav", workdir);
+	snprintf(sb, sizeof(sb), "%s/ping_B.sav", workdir);
+	GbaEmu* a = start_rom(plainRom, sa);
+	GbaEmu* b = start_rom(plainRom, sb);
+	if (!a || !b) { CHECK(0, "create + start two cores"); return; }
+	struct Proxy px;
+	CHECK(gba_link_net_create(a, 1, "127.0.0.1", HOST_PORT) == GBA_OK, "host link");
+	proxy_start(&px, delayMs, 0);
+	sleep_ms(50);
+	CHECK(gba_link_net_create(b, 0, "127.0.0.1", PROXY_PORT) == GBA_OK, "guest link");
+	int ready = wait_both_ready(a, b, 5000);
+	CHECK(ready, "both sides READY for the ping load");
+	if (ready) {
+		gba_link_net_ping_start(a);
+		gba_link_net_ping_start(b);
+		sleep_ms(2500); // collect samples
+		int count = gba_link_net_ping_count(a);
+		int med = gba_link_net_rtt_pct(a, 5000);
+		int p95 = gba_link_net_rtt_pct(a, 9500);
+		int mx = gba_link_net_rtt_pct(a, 10000);
+		printf("       count=%d median=%dms p95=%dms max=%dms\n", count, med, p95, mx);
+		CHECK(count > 15, "the ping load produced samples"); // fewer at higher RTT
+		CHECK(med >= delayMs * 2, "median RTT is at least the injected latency");
+		CHECK(med <= p95 && p95 <= mx, "percentiles are ordered (median <= p95 <= max)");
+		CHECK(mx < 500, "RTT stays sane");
+	}
+	gba_link_net_destroy(a);
+	gba_link_net_destroy(b);
+	proxy_stop(&px);
+	gba_destroy(a);
+	gba_destroy(b);
+}
+
 int main(int argc, char** argv) {
 	setvbuf(stdout, NULL, _IONBF, 0); // unbuffered: see progress even if we hang
 	if (argc < 3) {
-		fprintf(stderr, "usage: %s multi.gba workdir\n", argv[0]);
+		fprintf(stderr, "usage: %s multi.gba workdir [plain.gba]\n", argv[0]);
 		return 2;
 	}
 	srand(1234);
@@ -346,6 +388,10 @@ int main(int argc, char** argv) {
 	run_net_multi(argv[1], argv[2], 25, 5);  // RTT ~50ms + jitter
 	run_drift_test(argv[1], argv[2]);
 	run_disconnect_test(argv[1], argv[2]);
+	if (argc >= 4) { // plain (non-linking) ROM provided: exercise the ping engine
+		run_ping_test(argv[3], argv[2], 5);
+		run_ping_test(argv[3], argv[2], 25);
+	}
 
 	printf(failures ? "\n%d check(s) failed\n" : "\nall checks passed\n", failures);
 	return failures ? 1 : 0;

@@ -13,6 +13,7 @@ import '../cloud/cloud_sync.dart' show SyncStatus;
 import '../emulator/game_library.dart';
 import 'emulator_screen.dart' show FfSpeed;
 import 'gamepad_layout.dart';
+import 'link_test_screen.dart';
 import 'theme.dart';
 import 'video.dart';
 import 'widgets.dart';
@@ -550,6 +551,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 builder: (_) => BiosScreen(library: widget.library)));
             setState(() {}); // refresh the status line
           },
+        ),
+        _tapRow(
+          c,
+          'Link test',
+          'Measure Wi-Fi latency to another phone (debug)',
+          () => Navigator.of(context).push(MaterialPageRoute<void>(
+              builder: (_) => const LinkTestScreen())),
         ),
         _tapRow(c, 'About', widget.version, () => widget.onAbout()),
       ];

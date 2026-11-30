@@ -6,6 +6,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
@@ -32,6 +33,10 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     private var sensorManager: SensorManager? = null
     private var sensorSink: EventChannel.EventSink? = null
     private var vibrator: Vibrator? = null
+
+    // Wi-Fi low-latency lock held for the duration of a network link session
+    // (v2.0 M2): keeps the radio out of power-save so Wi-Fi RTT stays low.
+    private var wifiLock: WifiManager.WifiLock? = null
 
     // Axes we care about: left stick, right stick (Z/RZ), the hat D-pad, and the
     // L2/R2 triggers (controllers vary: LTRIGGER/RTRIGGER on some, GAS/BRAKE on
@@ -107,6 +112,37 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                     else -> result.notImplemented()
                 }
             }
+
+        // Wi-Fi low-latency lock, held while a network link session is active.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "gba/wifi_lock")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "acquire" -> { acquireWifiLock(); result.success(null) }
+                    "release" -> { releaseWifiLock(); result.success(null) }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            @Suppress("DEPRECATION")
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        val lock = wm.createWifiLock(mode, "gba:link").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+        wifiLock = lock
+    }
+
+    private fun releaseWifiLock() {
+        wifiLock?.let { if (it.isHeld) it.release() }
+        wifiLock = null
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -153,6 +189,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     override fun onDestroy() {
         sensorManager?.unregisterListener(this)
         vibrator?.cancel()
+        releaseWifiLock()
         super.onDestroy()
     }
 

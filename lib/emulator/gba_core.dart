@@ -168,7 +168,10 @@ class _Bindings {
         linkNetDestroy = lib.lookupFunction<_VoidEmuC, _VoidEmu>('gba_link_net_destroy'),
         linkNetState = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_state'),
         linkNetRtt = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_rtt'),
-        linkNetPartner = lib.lookupFunction<_NetPartnerC, _NetPartnerC>('gba_link_net_partner');
+        linkNetPartner = lib.lookupFunction<_NetPartnerC, _NetPartnerC>('gba_link_net_partner'),
+        linkNetPingStart = lib.lookupFunction<_VoidEmuC, _VoidEmu>('gba_link_net_ping_start'),
+        linkNetRttPct = lib.lookupFunction<_SetIntC, _SetInt>('gba_link_net_rtt_pct'),
+        linkNetPingCount = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_ping_count');
 
   final _CreateC create;
   final _VoidEmu destroy;
@@ -210,6 +213,9 @@ class _Bindings {
   final _IntEmu linkNetState;
   final _IntEmu linkNetRtt;
   final _NetPartnerC linkNetPartner;
+  final _VoidEmu linkNetPingStart;
+  final _SetInt linkNetRttPct;
+  final _IntEmu linkNetPingCount;
 }
 
 /// A snapshot of emulation performance for the on-screen overlay.
@@ -553,6 +559,16 @@ class GbaCore implements EmuCore {
 
   /// The partner's HELLO name (device + game), or "" until connected.
   String get netPartner => _bindings.linkNetPartner(_check()).toDartString();
+
+  /// Starts the synthetic RTT ping load on a READY link (debug Link-test screen).
+  /// No game needed — host streams round-trips, guest echoes, one in flight.
+  void netPingStart() => _bindings.linkNetPingStart(_check());
+
+  /// RTT (ms) at percentile [pctX100] (5000 median, 9500 p95, 10000 max), or -1.
+  int netRttPct(int pctX100) => _bindings.linkNetRttPct(_check(), pctX100);
+
+  /// Total ping round-trips measured so far.
+  int get netPingCount => _bindings.linkNetPingCount(_check());
 
   /// Which cartridge peripherals a game has, from mGBA's override database,
   /// looked up by its 4-char game code. Doesn't need a running core.

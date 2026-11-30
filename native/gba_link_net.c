@@ -81,7 +81,15 @@ struct GbaNetLink {
 
 	// RTT timing (net thread only).
 	int64_t transferSentMs; // when the current outstanding TRANSFER was sent
+
+	// Synthetic ping load + RTT samples (§11, debug Link-test screen).
+	_Atomic bool pingMode;
+	uint32_t pingSeq;        // net thread only
+	uint16_t rttSamples[2048]; // ring, mutex-guarded
+	uint32_t rttWritten;    // total samples recorded (mutex-guarded)
 };
+
+#define RTT_SAMPLE_CAP 2048
 
 // --- small helpers ----------------------------------------------------------
 
@@ -285,6 +293,13 @@ static bool handle_msg(GbaNetLink* link, const uint8_t* buf, size_t len) {
 			.frame = get_u32(buf + 10),
 		};
 		atomic_store(&link->peerFrame, t.frame);
+		if (atomic_load(&link->pingMode)) {
+			// Ping load: echo straight back, no game involved (§11).
+			struct OutMsg m = { .type = GBA_NET_MSG_TRANSFER_ACK, .seq = t.seq,
+					.data = t.data, .frame = atomic_load(&link->myFrame) };
+			outbox_push(link, &m);
+			return true;
+		}
 		pthread_mutex_lock(&link->mtx);
 		int next = (link->inTail + 1) % INBOX_CAP;
 		if (next != link->inHead) {
@@ -302,6 +317,18 @@ static bool handle_msg(GbaNetLink* link, const uint8_t* buf, size_t len) {
 		int64_t rtt = now_ms() - link->transferSentMs;
 		int prev = atomic_load(&link->rttMs);
 		atomic_store(&link->rttMs, prev < 0 ? (int) rtt : (prev * 3 + (int) rtt) / 4);
+		if (atomic_load(&link->pingMode)) {
+			// Record the sample and fire the next ping (one in flight — a serial
+			// round-trip, like the real synchronous link).
+			pthread_mutex_lock(&link->mtx);
+			link->rttSamples[link->rttWritten % RTT_SAMPLE_CAP] = rtt > 65535 ? 65535 : (uint16_t) rtt;
+			link->rttWritten++;
+			pthread_mutex_unlock(&link->mtx);
+			struct OutMsg m = { .type = GBA_NET_MSG_TRANSFER, .seq = ++link->pingSeq,
+					.mode = GBA_NET_MODE_MULTI, .data = 0, .frame = atomic_load(&link->myFrame) };
+			outbox_push(link, &m);
+			return true;
+		}
 		pthread_mutex_lock(&link->mtx);
 		link->ackSeq = seq;
 		link->ackData = data;
@@ -585,4 +612,45 @@ void GbaNetLinkAbortWaits(GbaNetLink* link) {
 	pthread_mutex_lock(&link->mtx);
 	pthread_cond_broadcast(&link->ackCv);
 	pthread_mutex_unlock(&link->mtx);
+}
+
+void GbaNetLinkPingStart(GbaNetLink* link) {
+	if (atomic_exchange(&link->pingMode, true)) {
+		return; // already pinging
+	}
+	// The host kicks off the loop with the first ping; each ACK fires the next.
+	// The guest just echoes incoming pings (handled in handle_msg), so it waits.
+	if (link->role == GBA_NET_HOST) {
+		struct OutMsg m = { .type = GBA_NET_MSG_TRANSFER, .seq = ++link->pingSeq,
+				.mode = GBA_NET_MODE_MULTI, .data = 0, .frame = atomic_load(&link->myFrame) };
+		outbox_push(link, &m);
+	}
+}
+
+static int cmp_u16(const void* a, const void* b) {
+	return (int) *(const uint16_t*) a - (int) *(const uint16_t*) b;
+}
+
+int GbaNetLinkRttPct(GbaNetLink* link, int pctX100) {
+	uint16_t tmp[RTT_SAMPLE_CAP];
+	pthread_mutex_lock(&link->mtx);
+	uint32_t n = link->rttWritten < RTT_SAMPLE_CAP ? link->rttWritten : RTT_SAMPLE_CAP;
+	memcpy(tmp, link->rttSamples, n * sizeof(uint16_t));
+	pthread_mutex_unlock(&link->mtx);
+	if (n == 0) {
+		return -1;
+	}
+	qsort(tmp, n, sizeof(uint16_t), cmp_u16);
+	if (pctX100 < 0) pctX100 = 0;
+	if (pctX100 > 10000) pctX100 = 10000;
+	uint32_t idx = (uint32_t) ((uint64_t) pctX100 * (n - 1) / 10000);
+	return tmp[idx];
+}
+
+uint32_t GbaNetLinkPingCount(const GbaNetLink* link) {
+	GbaNetLink* l = (GbaNetLink*) link;
+	pthread_mutex_lock(&l->mtx);
+	uint32_t n = l->rttWritten;
+	pthread_mutex_unlock(&l->mtx);
+	return n;
 }
