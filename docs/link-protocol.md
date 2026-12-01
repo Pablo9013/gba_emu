@@ -332,11 +332,12 @@ low-latency lock held):**
 | path | median | p95 | max | round-trips | fps @ 9 tpf (median) |
 |------|--------|-----|-----|-------------|----------------------|
 | both phones on the same Wi-Fi **router** | **5 ms** | 9 ms | 62 ms | 22.6k | **16.2** (~27% speed) |
-| one phone as a **hotspot** for the other | _TBD_ | _TBD_ | _TBD_ | — | _TBD_ |
+| one phone as a **hotspot** for the other | **4 ms** | 8 ms | 101 ms | 3.9k | **19.0** (~32% speed) |
 
-So real Wi-Fi link play with the synchronous driver runs the whole game at ~16 fps
-(~27% speed), p95 ~10 fps, with 62 ms jitter spikes — the basis for the §8c
-rollback decision.
+So real Wi-Fi link play with the synchronous driver runs the whole game at ~16–19 fps
+(~27–32% speed), p95 ~10 fps, with 60–100 ms jitter spikes — the basis for the §8c
+rollback decision. The hotspot path is marginally lower median/p95 but a worse
+jitter tail; neither is close to playable, confirming latency-hiding is required.
 
 **Decision rule (from the plan):** if the link room measures **≤ ~1 tpf**, the
 synchronous design holds ~46 fps at 5 ms — acceptable, implement as designed. If a
@@ -490,11 +491,12 @@ reports live network quality — the tool that drives the §8c decision.
 | path | median | p95 | max | fps @ 9 tpf |
 |------|--------|-----|-----|-------------|
 | **(a)** both phones on the same Wi-Fi **router** | **5 ms** | 9 ms | 62 ms | **16.2** |
-| **(b)** one phone as a **hotspot** for the other | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| **(b)** one phone as a **hotspot** for the other | **4 ms** | 8 ms | 101 ms | **19.0** |
 
-Path (a) is what settled the §8c decision: ~16 fps (≈27% speed) with 62 ms jitter
-spikes → the synchronous driver ships correct-but-slow, and full-speed rollback is
-deferred to **v2.1** (§12).
+Both paths land at ~16–19 fps — the synchronous driver ships correct-but-slow, and
+full-speed rollback is deferred to **v2.1** (§12). (A startup race that stalled the
+ping loop at zero round-trips on path (b) was fixed: the host now re-sends a ping
+unanswered for >300 ms, so a lost first ping restarts the one-in-flight loop.)
 
 ---
 

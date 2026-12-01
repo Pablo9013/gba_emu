@@ -472,6 +472,19 @@ static void* net_thread_main(void* arg) {
 			if (!send_outmsg(link, &ka)) { mark_lost(link); return NULL; }
 			lastSend = t;
 		}
+		// Ping-load recovery: the host's measurement loop keeps one ping in flight
+		// and sends the next only on each ACK. If a ping goes unanswered far longer
+		// than any real RTT — e.g. the first ping raced the guest enabling echo at
+		// startup — the loop would stall at zero round-trips. Resend to restart it.
+		// The 300 ms threshold is well above any real RTT, so a merely-slow ACK
+		// never triggers a spurious second in-flight ping.
+		if (atomic_load(&link->pingMode) && link->role == GBA_NET_HOST &&
+				link->transferSentMs && t - link->transferSentMs >= 300) {
+			struct OutMsg m = { .type = GBA_NET_MSG_TRANSFER, .seq = ++link->pingSeq,
+					.mode = GBA_NET_MODE_MULTI, .data = 0, .frame = atomic_load(&link->myFrame) };
+			if (!send_outmsg(link, &m)) { mark_lost(link); return NULL; }
+			lastSend = t;
+		}
 		if (t - lastRecv >= GBA_NET_LIVENESS_MS) {
 			mark_lost(link);
 			return NULL;
