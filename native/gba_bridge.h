@@ -253,6 +253,11 @@ GBA_API int gba_link_net_rtt_pct(GbaEmu* emu, int pct_x100);
 // Total ping round-trips measured so far.
 GBA_API int gba_link_net_ping_count(GbaEmu* emu);
 
+// Total SIO transfers this side has serviced since the link was created (host
+// clocks, guest completes). A correctness/throughput counter for the strict
+// desktop test; 0 when no link. Read from any thread.
+GBA_API uint32_t gba_link_net_transfers(GbaEmu* emu);
+
 #ifdef __cplusplus
 }
 #endif

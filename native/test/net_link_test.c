@@ -11,8 +11,15 @@
 // Uses the same Multiplayer link ROM as link_test.c: each unit sends (id + 1)
 // and paints the screen GREEN once it has received the partner's value.
 //
+// With a STRICT ROM (4th arg) it also runs the cycle-exactness oracle: each side
+// sends an incrementing counter every transfer and verifies every received word
+// is exactly the partner's previous + 1, latching RED on the first slip. This is
+// what a real game (a Pokémon trade) demands and what the forgiving `multi` ROM
+// misses; it stays GREEN only if both ends sample their send register at the same
+// emulated cycle (docs/link-protocol.md §5/§5a).
+//
 // Build: cmake -S native -B build -DGBA_BRIDGE_TESTS=ON
-// Run:   net_link_test multi.gba workdir
+// Run:   net_link_test multi.gba workdir [plain.gba] [strict.gba]
 
 #include "../gba_bridge.h"
 
@@ -373,10 +380,102 @@ static void run_ping_test(const char* plainRom, const char* workdir, int delayMs
 	gba_destroy(b);
 }
 
+// --- strict cycle-exactness oracle (§5/§5a) ---------------------------------
+// Run the STRICT counter-verify ROM for a while at a given link profile and
+// assert neither side ever slips (screen stays green). A slipped/stale/repeated
+// transfer latches the ROM red; we catch the first moment that happens and
+// report how many transfers it took. On the correct (cycle-exact) driver this
+// stays green indefinitely; the free-running guest sampling turns it red.
+
+static void run_strict_test(const char* rom, const char* workdir, int delayMs,
+		int jitterMs, int runMs) {
+	printf("--- STRICT counter-verify @ %dms one-way (RTT ~%dms, jitter %dms) ---\n",
+			delayMs, delayMs * 2, jitterMs);
+	GbaEmu *a, *b;
+	struct Proxy px;
+	int green = setup_linked(rom, workdir, delayMs, jitterMs, &a, &b, &px);
+	CHECK(green, "both reach GREEN (first word exchanged and in phase)");
+	if (green) {
+		int64_t t0 = now_ms();
+		int slipped = 0;
+		int64_t slipMs = 0;
+		uint32_t slipXfers = 0;
+		for (int i = 0; i < runMs / 10; ++i) {
+			sleep_ms(10);
+			// Either side latching red (losing green) is a desync/slip.
+			if (center_is_green(a) != 1 || center_is_green(b) != 1) {
+				slipped = 1;
+				slipMs = now_ms() - t0;
+				slipXfers = gba_link_net_transfers(a);
+				break;
+			}
+			if (gba_link_net_state(a) == 3 || gba_link_net_state(b) == 3) {
+				break; // link died for another reason; not a slip verdict
+			}
+		}
+		uint32_t xfers = gba_link_net_transfers(a);
+		int64_t dt = now_ms() - t0;
+		if (slipped) {
+			printf("       SLIP after %u transfers (%ldms); host total %u; rtt=%dms\n",
+					slipXfers, (long) slipMs, xfers, gba_link_net_rtt(a));
+		} else {
+			printf("       no slip in %u transfers over %ldms; rtt=%dms\n",
+					xfers, (long) dt, gba_link_net_rtt(a));
+		}
+		CHECK(!slipped, "strict link stays in phase (no slipped/stale/repeated word)");
+		// Throughput is ~1/RTT (one round trip per transfer), so the achievable
+		// count is latency-bound, not a fixed number; just assert the oracle ran a
+		// non-trivial stretch when it didn't slip.
+		if (!slipped) {
+			CHECK(xfers > 30, "the oracle actually exercised the link");
+		}
+	}
+	teardown_linked(a, b, &px);
+}
+
+// High-volume soak: run the strict ROM UNTHROTTLED (both cores flat out, no
+// latency) to rack up a large transfer count fast and prove the cycle-exact link
+// holds phase over a very long run — not just the latency-bound realtime configs.
+// Stops at `target` transfers, `capMs`, a slip, or a loss.
+static void run_strict_soak(const char* rom, const char* workdir, uint32_t target, int capMs) {
+	printf("--- STRICT soak: unthrottled, target %u transfers ---\n", target);
+	GbaEmu *a, *b;
+	struct Proxy px;
+	int green = setup_linked(rom, workdir, 0, 0, &a, &b, &px);
+	CHECK(green, "linked + green before the soak");
+	if (green) {
+		gba_set_unthrottled(a, 1);
+		gba_set_unthrottled(b, 1);
+		int64_t t0 = now_ms();
+		int slipped = 0;
+		uint32_t xfers = 0;
+		while (now_ms() - t0 < capMs) {
+			xfers = gba_link_net_transfers(a);
+			if (xfers >= target) {
+				break;
+			}
+			if (center_is_green(a) != 1 || center_is_green(b) != 1) {
+				slipped = 1;
+				break;
+			}
+			if (gba_link_net_state(a) == 3 || gba_link_net_state(b) == 3) {
+				break;
+			}
+			sleep_ms(20);
+		}
+		int64_t dt = now_ms() - t0;
+		xfers = gba_link_net_transfers(a);
+		printf("       %u transfers in %ldms (%.0f/s); slipped=%d\n",
+				xfers, (long) dt, xfers * 1000.0 / (dt ? dt : 1), slipped);
+		CHECK(!slipped, "strict link holds phase across the whole soak");
+	}
+	teardown_linked(a, b, &px);
+}
+
 int main(int argc, char** argv) {
 	setvbuf(stdout, NULL, _IONBF, 0); // unbuffered: see progress even if we hang
 	if (argc < 3) {
-		fprintf(stderr, "usage: %s multi.gba workdir [plain.gba]\n", argv[0]);
+		fprintf(stderr, "usage: %s multi.gba workdir [plain.gba] [strict.gba]\n", argv[0]);
 		return 2;
 	}
 	srand(1234);
@@ -391,6 +490,20 @@ int main(int argc, char** argv) {
 	if (argc >= 4) { // plain (non-linking) ROM provided: exercise the ping engine
 		run_ping_test(argv[3], argv[2], 5);
 		run_ping_test(argv[3], argv[2], 25);
+	}
+	if (argc >= 5) { // strict ROM provided: the cycle-exactness oracle
+		run_strict_test(argv[4], argv[2], 0, 0, 12000);  // fast: racks up the most transfers
+		run_strict_test(argv[4], argv[2], 5, 2, 8000);   // RTT ~10ms + jitter
+		run_strict_test(argv[4], argv[2], 10, 5, 8000);  // RTT ~20ms + jitter
+		run_strict_test(argv[4], argv[2], 25, 5, 8000);  // RTT ~50ms + jitter
+		// Opt-in long soak for the green bar (keeps the standing test fast): set
+		// GBA_STRICT_SOAK to a transfer target, GBA_STRICT_SOAK_MS to a time cap.
+		const char* soak = getenv("GBA_STRICT_SOAK");
+		if (soak) {
+			const char* capStr = getenv("GBA_STRICT_SOAK_MS");
+			int capMs = capStr ? (int) strtol(capStr, NULL, 10) : 180000;
+			run_strict_soak(argv[4], argv[2], (uint32_t) strtoul(soak, NULL, 10), capMs);
+		}
 	}
 
 	printf(failures ? "\n%d check(s) failed\n" : "\nall checks passed\n", failures);

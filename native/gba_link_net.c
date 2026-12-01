@@ -22,6 +22,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 // One pending outgoing message (emulation thread fills, network thread sends).
 // TRANSFER/ACK/KEEPALIVE/BYE are all small and fixed, so a tagged union is enough.
 struct OutMsg {
@@ -30,6 +34,7 @@ struct OutMsg {
 	uint8_t mode;
 	uint32_t data;
 	uint32_t frame;
+	uint32_t cycle; // TRANSFER/KEEPALIVE: wrapping 32-bit emulated-cycle stamp / grant (§5)
 	uint8_t reason; // BYE/HELLO_REJECT
 };
 
@@ -71,6 +76,9 @@ struct GbaNetLink {
 	_Atomic int rttMs;       // -1 until first ACK
 	_Atomic uint32_t peerFrame;
 	_Atomic uint32_t myFrame; // net thread reads this for outgoing frame tags
+	_Atomic uint32_t myCycle; // net thread reads this for keep-alive cycle grants (§5)
+	_Atomic uint32_t peerGrant; // newest cycle the peer has granted us, wrapping (§5)
+	pthread_cond_t grantCv;  // guest waits here at a grant boundary for the peer to advance
 	_Atomic bool stopping;
 	_Atomic bool abortWaits; // force WaitAck to return (detach, not a loss)
 
@@ -104,18 +112,38 @@ static void put_u32(uint8_t* p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v 
 static uint16_t get_u16(const uint8_t* p) { return p[0] | (p[1] << 8); }
 static uint32_t get_u32(const uint8_t* p) { return (uint32_t) p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t) p[3] << 24); }
 
+// Records a cycle grant from the peer (TRANSFER/KEEPALIVE) and wakes a guest that
+// is parked at the grant boundary. Cycles wrap, so advance only on a wrap-aware
+// forward step; grants arrive in TCP order so this never moves backward in practice.
+static void note_grant(GbaNetLink* link, uint32_t cycle) {
+	uint32_t cur = atomic_load(&link->peerGrant);
+	if ((int32_t) (cycle - cur) > 0) {
+		atomic_store(&link->peerGrant, cycle);
+	}
+	pthread_mutex_lock(&link->mtx);
+	pthread_cond_broadcast(&link->grantCv);
+	pthread_mutex_unlock(&link->mtx);
+}
+
 static void set_state(GbaNetLink* link, enum GbaNetState s) {
 	atomic_store(&link->state, s);
 }
 
 // Marks the link terminally lost and wakes a host blocked in WaitAck.
-static void mark_lost(GbaNetLink* link) {
+static void mark_lost(GbaNetLink* link, const char* reason) {
+#ifdef __ANDROID__
+	__android_log_print(ANDROID_LOG_INFO, "gba.netlink",
+			"role=%d LOST: %s (state was %d)", link->role, reason, atomic_load(&link->state));
+#else
+	fprintf(stderr, "gba.netlink: role=%d LOST: %s\n", link->role, reason);
+#endif
 	int cur = atomic_load(&link->state);
 	if (cur != GBA_NET_REJECTED) {
 		set_state(link, GBA_NET_LOST);
 	}
 	pthread_mutex_lock(&link->mtx);
 	pthread_cond_broadcast(&link->ackCv);
+	pthread_cond_broadcast(&link->grantCv); // wake a guest parked at a grant boundary
 	pthread_mutex_unlock(&link->mtx);
 }
 
@@ -179,7 +207,7 @@ static bool send_hello(GbaNetLink* link) {
 
 // Encodes and sends one queued OutMsg. Records RTT send time for a TRANSFER.
 static bool send_outmsg(GbaNetLink* link, const struct OutMsg* m) {
-	uint8_t buf[16];
+	uint8_t buf[24];
 	size_t len = 0;
 	switch (m->type) {
 	case GBA_NET_MSG_TRANSFER:
@@ -188,7 +216,8 @@ static bool send_outmsg(GbaNetLink* link, const struct OutMsg* m) {
 		buf[5] = m->mode;
 		put_u32(buf + 6, m->data);
 		put_u32(buf + 10, m->frame);
-		len = 14;
+		put_u32(buf + 14, m->cycle);
+		len = 18;
 		link->transferSentMs = now_ms();
 		break;
 	case GBA_NET_MSG_TRANSFER_ACK:
@@ -201,7 +230,8 @@ static bool send_outmsg(GbaNetLink* link, const struct OutMsg* m) {
 	case GBA_NET_MSG_KEEPALIVE:
 		buf[0] = m->type;
 		put_u32(buf + 1, m->frame);
-		len = 5;
+		put_u32(buf + 5, m->cycle);
+		len = 9;
 		break;
 	case GBA_NET_MSG_BYE:
 		buf[0] = m->type;
@@ -223,9 +253,9 @@ static int msg_needed(const uint8_t* buf, size_t avail) {
 	case GBA_NET_MSG_HELLO_OK:     return 1;
 	case GBA_NET_MSG_HELLO_REJECT: return 2;
 	case GBA_NET_MSG_BYE:          return 2;
-	case GBA_NET_MSG_KEEPALIVE:    return 5;
+	case GBA_NET_MSG_KEEPALIVE:    return 9;
 	case GBA_NET_MSG_TRANSFER_ACK: return 13;
-	case GBA_NET_MSG_TRANSFER:     return 14;
+	case GBA_NET_MSG_TRANSFER:     return 18;
 	case GBA_NET_MSG_HELLO:
 		if (avail < 9) return 0;         // need the fixed prefix to know nameLen
 		return 9 + buf[8];
@@ -280,10 +310,11 @@ static bool handle_msg(GbaNetLink* link, const uint8_t* buf, size_t len) {
 		set_state(link, GBA_NET_REJECTED);
 		return false;
 	case GBA_NET_MSG_BYE:
-		mark_lost(link);
+		mark_lost(link, "peer BYE");
 		return false;
 	case GBA_NET_MSG_KEEPALIVE:
 		atomic_store(&link->peerFrame, get_u32(buf + 1));
+		note_grant(link, get_u32(buf + 5)); // §5: idle-gap cycle grant
 		return true;
 	case GBA_NET_MSG_TRANSFER: {
 		struct GbaNetTransfer t = {
@@ -291,8 +322,10 @@ static bool handle_msg(GbaNetLink* link, const uint8_t* buf, size_t len) {
 			.mode = buf[5],
 			.data = get_u32(buf + 6),
 			.frame = get_u32(buf + 10),
+			.cycle = get_u32(buf + 14),
 		};
 		atomic_store(&link->peerFrame, t.frame);
+		note_grant(link, t.cycle); // §5: a transfer also grants its own cycle
 		if (atomic_load(&link->pingMode)) {
 			// Ping load: echo straight back, no game involved (§11).
 			struct OutMsg m = { .type = GBA_NET_MSG_TRANSFER_ACK, .seq = t.seq,
@@ -407,13 +440,13 @@ static void* net_thread_main(void* arg) {
 
 	int fd = (link->role == GBA_NET_HOST) ? do_accept(link) : do_connect(link);
 	if (fd < 0 || atomic_load(&link->stopping)) {
-		mark_lost(link);
+		mark_lost(link, "connect/accept failed");
 		return NULL;
 	}
 	link->sock = fd;
 
 	if (!send_hello(link)) {
-		mark_lost(link);
+		mark_lost(link, "hello send failed");
 		return NULL;
 	}
 
@@ -438,7 +471,7 @@ static void* net_thread_main(void* arg) {
 		// Flush queued outgoing messages.
 		struct OutMsg m;
 		while (outbox_pop(link, &m)) {
-			if (!send_outmsg(link, &m)) { mark_lost(link); return NULL; }
+			if (!send_outmsg(link, &m)) { mark_lost(link, "send failed (flush)"); return NULL; }
 			lastSend = t;
 		}
 
@@ -451,7 +484,7 @@ static void* net_thread_main(void* arg) {
 				size_t off = 0;
 				while (off < rlen) {
 					int need = msg_needed(rbuf + off, rlen - off);
-					if (need < 0) { mark_lost(link); return NULL; } // bad type
+					if (need < 0) { mark_lost(link, "bad message type"); return NULL; }
 					if (need == 0 || (size_t) need > rlen - off) break; // want more
 					if (!handle_msg(link, rbuf + off, (size_t) need)) return NULL;
 					off += (size_t) need;
@@ -461,15 +494,16 @@ static void* net_thread_main(void* arg) {
 					rlen -= off;
 				}
 			} else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
-				mark_lost(link); // FIN or error
+				mark_lost(link, n == 0 ? "peer closed (TCP FIN)" : "recv error");
 				return NULL;
 			}
 		}
 
 		// Keep-alive + liveness (§6).
 		if (t - lastSend >= GBA_NET_KEEPALIVE_MS) {
-			struct OutMsg ka = { .type = GBA_NET_MSG_KEEPALIVE, .frame = atomic_load(&link->myFrame) };
-			if (!send_outmsg(link, &ka)) { mark_lost(link); return NULL; }
+			struct OutMsg ka = { .type = GBA_NET_MSG_KEEPALIVE, .frame = atomic_load(&link->myFrame),
+					.cycle = atomic_load(&link->myCycle) };
+			if (!send_outmsg(link, &ka)) { mark_lost(link, "send failed (keepalive)"); return NULL; }
 			lastSend = t;
 		}
 		// Ping-load recovery: the host's measurement loop keeps one ping in flight
@@ -482,11 +516,14 @@ static void* net_thread_main(void* arg) {
 				link->transferSentMs && t - link->transferSentMs >= 300) {
 			struct OutMsg m = { .type = GBA_NET_MSG_TRANSFER, .seq = ++link->pingSeq,
 					.mode = GBA_NET_MODE_MULTI, .data = 0, .frame = atomic_load(&link->myFrame) };
-			if (!send_outmsg(link, &m)) { mark_lost(link); return NULL; }
+			if (!send_outmsg(link, &m)) { mark_lost(link, "send failed (ping)"); return NULL; }
 			lastSend = t;
 		}
 		if (t - lastRecv >= GBA_NET_LIVENESS_MS) {
-			mark_lost(link);
+			char buf[64];
+			snprintf(buf, sizeof(buf), "liveness: %lldms since last recv",
+					(long long) (t - lastRecv));
+			mark_lost(link, buf);
 			return NULL;
 		}
 	}
@@ -510,6 +547,7 @@ GbaNetLink* GbaNetLinkStart(enum GbaNetRole role, const char* host, int port,
 	atomic_store(&link->rttMs, -1);
 	pthread_mutex_init(&link->mtx, NULL);
 	pthread_cond_init(&link->ackCv, NULL);
+	pthread_cond_init(&link->grantCv, NULL);
 	if (pipe(link->wake) != 0) {
 		free(link);
 		return NULL;
@@ -544,6 +582,7 @@ void GbaNetLinkStop(GbaNetLink* link) {
 	close(link->wake[1]);
 	pthread_mutex_destroy(&link->mtx);
 	pthread_cond_destroy(&link->ackCv);
+	pthread_cond_destroy(&link->grantCv);
 	free(link);
 }
 
@@ -568,10 +607,38 @@ void GbaNetLinkSetFrame(GbaNetLink* link, uint32_t frame) {
 }
 
 void GbaNetLinkSendTransfer(GbaNetLink* link, uint32_t seq, uint8_t mode,
-		uint32_t data, uint32_t frame) {
-	struct OutMsg m = { .type = GBA_NET_MSG_TRANSFER, .seq = seq, .mode = mode, .data = data, .frame = frame };
+		uint32_t data, uint32_t frame, uint32_t cycle) {
+	struct OutMsg m = { .type = GBA_NET_MSG_TRANSFER, .seq = seq, .mode = mode,
+			.data = data, .frame = frame, .cycle = cycle };
 	atomic_store(&link->myFrame, frame);
+	atomic_store(&link->myCycle, cycle);
 	outbox_push(link, &m);
+}
+
+void GbaNetLinkSetCycle(GbaNetLink* link, uint32_t cycle) {
+	atomic_store(&link->myCycle, cycle);
+}
+
+uint32_t GbaNetLinkPeerGrant(const GbaNetLink* link) {
+	return atomic_load(&((GbaNetLink*) link)->peerGrant);
+}
+
+void GbaNetLinkWaitGrant(GbaNetLink* link, uint32_t beyond, int timeoutMs) {
+	struct timespec deadline;
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_nsec += (long) (timeoutMs % 1000) * 1000000L;
+	deadline.tv_sec += timeoutMs / 1000 + deadline.tv_nsec / 1000000000L;
+	deadline.tv_nsec %= 1000000000L;
+	pthread_mutex_lock(&link->mtx);
+	// Wrap-aware: wait until a grant lands strictly after `beyond`.
+	while ((int32_t) (atomic_load(&link->peerGrant) - beyond) <= 0 &&
+			atomic_load(&link->state) == GBA_NET_READY &&
+			!atomic_load(&link->stopping)) {
+		if (pthread_cond_timedwait(&link->grantCv, &link->mtx, &deadline) == ETIMEDOUT) {
+			break;
+		}
+	}
+	pthread_mutex_unlock(&link->mtx);
 }
 
 bool GbaNetLinkWaitAck(GbaNetLink* link, uint32_t seq, uint32_t* outData, uint32_t* outFrame) {
@@ -624,6 +691,7 @@ void GbaNetLinkAbortWaits(GbaNetLink* link) {
 	atomic_store(&link->abortWaits, true);
 	pthread_mutex_lock(&link->mtx);
 	pthread_cond_broadcast(&link->ackCv);
+	pthread_cond_broadcast(&link->grantCv);
 	pthread_mutex_unlock(&link->mtx);
 }
 

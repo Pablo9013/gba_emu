@@ -234,6 +234,128 @@ def _build_n32_child() -> bytes:
     return _pack_rom(code, b"N32 CHILD\0", b"ZN3C")
 
 
+def _build_strict() -> bytes:
+    """STRICT Multiplayer link ROM: each side sends an incrementing counter every
+    transfer and verifies every received word is *exactly* the partner's previous
+    word + 1. A single slipped/stale/repeated transfer latches the screen RED;
+    perfectly in-phase transfers keep it GREEN. This is the correctness oracle a
+    real game (e.g. a Pokémon trade) imposes — unlike the forgiving `multi` ROM,
+    which only checks it ever saw the partner once. Used to prove the net driver
+    samples both ends' send registers at the *same* emulated cycle (§5/§5a): the
+    free-running guest sampling slips ~1 word in thousands and turns this red.
+
+    Counter is masked to 8 bits (0..0xFF) — a valid ARM immediate, and never the
+    0xFFFF "slot empty / in flight" sentinel, which we skip so a pre-link or
+    lost-link read can't false-fail. The same ROM runs on both sides; the clock
+    owner (player 0, Slave bit clear) drives transfers, the child polls.
+
+      r4 = our counter (the word we send)   r5 = expected next partner word
+      r6 = seeded (have a baseline yet)      r9 = screen dirty (repaint pending)
+      r10 = current screen colour
+    The screen is only repainted when the state changes (seed -> green, slip ->
+    red), gated on r9 — so the hot per-transfer path is tiny and the link runs at
+    many transfers per frame (like a real game), instead of one full-screen fill
+    throttling it to a few transfers per second.
+    """
+    MULTI, START, SLAVE = 0x2000, 0x80, 0x04
+    GREEN, RED = 0x03E0, 0x001F
+    code = [
+        dp_imm(MOV, 0, 0, 0x04000000),      # 0:  r0 = I/O base
+        dp_imm(ADD, 1, 0, 0x100),           # 1:  r1 = 0x04000100 (SIO window)
+        dp_imm(MOV, 2, 0, 0x400),           # 2
+        dp_imm(ORR, 2, 2, 0x3),             # 3
+        strh_imm(2, 0, 0x00),               # 4:  DISPCNT = mode 3 + BG2
+        dp_imm(MOV, 2, 0, 0x00),            # 5
+        strh_imm(2, 1, 0x34),               # 6:  RCNT = 0 (serial)
+        dp_imm(MOV, 4, 0, 0x00),            # 7:  counter = 0
+        dp_imm(MOV, 5, 0, 0x00),            # 8:  expected = 0
+        dp_imm(MOV, 6, 0, 0x00),            # 9:  seeded = 0
+        dp_imm(MOV, 10, 0, RED),            # 10: colour = RED (until first word)
+        dp_imm(MOV, 9, 0, 0x1),             # 11: dirty = 1 (paint red once at start)
+        dp_imm(MOV, 2, 0, MULTI),           # 12
+        strh_imm(2, 1, 0x28),               # 13: SIOCNT = multi
+        strh_imm(4, 1, 0x2A),               # 14: SIOMLT_SEND = counter (publish 0)
+        # loop: (15) re-assert mode so our id/slave/ready stay fresh (they only
+        # update on a SIOCNT write), then branch on our role.
+        dp_imm(MOV, 2, 0, MULTI),           # 15
+        strh_imm(2, 1, 0x28),               # 16: SIOCNT = multi (refresh)
+        ldrh_imm(2, 1, 0x28),               # 17: r2 = SIOCNT (fresh)
+        dp_imm(TST, 0, 2, SLAVE, s=1),      # 18: slave (bit2)? set => child
+        0,                                  # 19: bne guest (patched)
+        # owner path (player 0): clock a transfer, then read the child's slot.
+        strh_imm(4, 1, 0x2A),               # 20: SIOMLT_SEND = counter
+        dp_imm(MOV, 3, 0, MULTI | START),   # 21
+        strh_imm(3, 1, 0x28),               # 22: start (host blocks in netDrvStart)
+        # spin: (23) wait until the transfer completes (BUSY clears).
+        ldrh_imm(3, 1, 0x28),               # 23
+        dp_imm(TST, 0, 3, START, s=1),      # 24: busy?
+        0,                                  # 25: bne spin (patched)
+        ldrh_imm(8, 1, 0x22),               # 26: r8 = SIOMULTI1 (child's word)
+        0,                                  # 27: b verify (patched)
+        # guest path / gspin: (28) wait until OUR last word has been transmitted
+        # (SIOMULTI1 == counter) — a persistent, never-missed per-transfer signal —
+        # then read the owner's slot. Re-check role via loop while we wait.
+        ldrh_imm(8, 1, 0x22),               # 28: r8 = SIOMULTI1 (our echoed word)
+        dp_reg(CMP, 0, 8, 4, s=1),          # 29: == counter?
+        0,                                  # 30: bne loop (patched) -> keep waiting
+        ldrh_imm(8, 1, 0x20),               # 31: r8 = SIOMULTI0 (owner's word)
+        # verify: (32) r8 = the partner word to check.
+        dp_imm(MOV, 2, 0, 0xFF),            # 32
+        dp_imm(ORR, 2, 2, 0xFF00),          # 33: r2 = 0xFFFF (sentinel)
+        dp_reg(CMP, 0, 8, 2, s=1),          # 34: slot empty / in flight?
+        0,                                  # 35: beq advance (patched) -> skip
+        dp_imm(AND, 8, 8, 0xFF),            # 36: mask to counter width
+        dp_imm(CMP, 0, 6, 0x00, s=1),       # 37: seeded?
+        0,                                  # 38: beq seed (patched)
+        # do_verify: (39) every later word must be exactly expected.
+        dp_reg(CMP, 0, 8, 5, s=1),          # 39: r8 == expected?
+        0,                                  # 40: bne slip (patched)
+        dp_imm(ADD, 5, 8, 0x1),             # 41
+        dp_imm(AND, 5, 5, 0xFF),            # 42: expected = (r8 + 1) & 0xFF
+        0,                                  # 43: b advance (patched)
+        # seed: (44) first good word — adopt it as the baseline, go green.
+        dp_imm(ADD, 5, 8, 0x1),             # 44
+        dp_imm(AND, 5, 5, 0xFF),            # 45: expected = (r8 + 1) & 0xFF
+        dp_imm(MOV, 6, 0, 0x1),             # 46: seeded = 1
+        dp_imm(MOV, 10, 0, GREEN),          # 47: colour = GREEN
+        dp_imm(MOV, 9, 0, 0x1),             # 48: dirty = 1
+        0,                                  # 49: b advance (patched)
+        # slip: (50) a word was lost/stale/repeated — latch RED (expected is left
+        # un-advanced, so we never recover to green).
+        dp_imm(MOV, 10, 0, RED),            # 50
+        dp_imm(MOV, 9, 0, 0x1),             # 51: dirty = 1
+        # advance: (52) step our counter, publish it promptly so the next transfer
+        # samples the intended word. Repaint only when the state changed (r9).
+        dp_imm(ADD, 4, 4, 0x1),             # 52
+        dp_imm(AND, 4, 4, 0xFF),            # 53: counter = (counter + 1) & 0xFF
+        strh_imm(4, 1, 0x2A),               # 54: SIOMLT_SEND = counter
+        dp_imm(CMP, 0, 9, 0x00, s=1),       # 55: dirty?
+        0,                                  # 56: beq loop (patched) -> no repaint
+        dp_imm(MOV, 9, 0, 0x00),            # 57: clear dirty
+        dp_imm(MOV, 11, 0, 0x06000000),     # 58: r11 = VRAM
+        dp_imm(MOV, 12, 0, 0x12C00),        # 59: r12 = 240*160*2
+        dp_reg(ORR, 3, 10, 10, LSL, 16),    # 60: r3 = colour | colour<<16
+        # fill: (61)
+        str_post(3, 11, 4),                 # 61
+        dp_imm(SUB, 12, 12, 0x4, s=1),      # 62
+        0,                                  # 63: bne fill (patched)
+        0,                                  # 64: b loop (patched)
+    ]
+    code[19] = branch(NE, CODE + 19 * 4, CODE + 28 * 4)  # -> guest
+    code[25] = branch(NE, CODE + 25 * 4, CODE + 23 * 4)  # -> spin
+    code[27] = branch(AL, CODE + 27 * 4, CODE + 32 * 4)  # -> verify
+    code[30] = branch(NE, CODE + 30 * 4, CODE + 15 * 4)  # -> loop (keep waiting)
+    code[35] = branch(EQ, CODE + 35 * 4, CODE + 52 * 4)  # -> advance (skip)
+    code[38] = branch(EQ, CODE + 38 * 4, CODE + 44 * 4)  # -> seed
+    code[40] = branch(NE, CODE + 40 * 4, CODE + 50 * 4)  # -> slip
+    code[43] = branch(AL, CODE + 43 * 4, CODE + 52 * 4)  # -> advance
+    code[49] = branch(AL, CODE + 49 * 4, CODE + 52 * 4)  # -> advance
+    code[56] = branch(EQ, CODE + 56 * 4, CODE + 15 * 4)  # -> loop (no repaint)
+    code[63] = branch(NE, CODE + 63 * 4, CODE + 61 * 4)  # -> fill
+    code[64] = branch(AL, CODE + 64 * 4, CODE + 15 * 4)  # -> loop
+    return _pack_rom(code, b"LINK STRICT\0", b"ZLKS")
+
+
 def build_link(mode: str = "multi") -> bytes:
     """A link-cable test ROM.
 
@@ -251,6 +373,8 @@ def build_link(mode: str = "multi") -> bytes:
         return _build_n32_owner()
     if mode == "n32child":
         return _build_n32_child()
+    if mode == "strict":
+        return _build_strict()
     if mode != "multi":
         raise ValueError(f"unsupported link mode {mode!r}")
     MULTI = 0x2000            # SIOCNT multiplayer mode
@@ -328,12 +452,15 @@ if __name__ == "__main__":
     link = "--link" in args
     n32_owner = "--link-n32-owner" in args
     n32_child = "--link-n32-child" in args
-    flags = ("--soundbias", "--link", "--link-n32-owner", "--link-n32-child")
+    strict = "--link-strict" in args
+    flags = ("--soundbias", "--link", "--link-n32-owner", "--link-n32-child", "--link-strict")
     args = [a for a in args if a not in flags]
     if n32_owner:
         data, kind, default = build_link("n32owner"), " (link cable, normal-32 owner)", "link_n32_owner.gba"
     elif n32_child:
         data, kind, default = build_link("n32child"), " (link cable, normal-32 child)", "link_n32_child.gba"
+    elif strict:
+        data, kind, default = build_link("strict"), " (link cable, strict counter-verify)", "link_strict.gba"
     elif link:
         data, kind, default = build_link("multi"), " (link cable, multiplayer)", "link.gba"
     else:

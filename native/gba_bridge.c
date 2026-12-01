@@ -166,8 +166,19 @@ struct GbaEmu {
 	_Atomic int netAttached;       // 1 once netSio is the SIO peripheral
 	int netRole;                   // emu-thread/setup: 0 host, 1 guest
 	uint32_t netSeq;               // emu-thread: next transfer seq (host)
+	_Atomic uint32_t netXfers;     // completed transfers this side serviced (any thread may read)
 	uint32_t netRecvData;          // emu-thread: partner's word for the pending finish
 	uint32_t netSendLatched;       // emu-thread: our word for the pending finish
+	// Cycle-exact lockstep (§5), guest-side. netCycleOffset maps a host emulated
+	// cycle to our own: guestCycle = hostCycle + offset, anchored on the first
+	// transfer. We never run past (peerGrant + offset); grantEvent stops the core
+	// exactly at that boundary so a transfer's sample cycle is never in our past.
+	// Cycles are mTimingCurrentTime: a wrapping 32-bit counter, so all comparisons
+	// use wrap-aware (int32_t)(a - b) deltas, never absolute magnitudes.
+	int32_t netCycleOffset;        // emu-thread
+	bool netOffsetSet;             // emu-thread
+	uint32_t netPendingSeq;        // emu-thread: seq to ACK when the scheduled finish fires
+	struct mTimingEvent netGrantEvent; // emu-thread: no-op stop at the grant boundary
 };
 
 // Recover the GbaEmu that embeds a peripheral source from the source pointer.
@@ -722,16 +733,29 @@ static bool netDrvStart(struct GBASIODriver* d) {
 	enum GBASIOMode mode = sio->mode;
 	emu->netSendLatched = netReadSend(sio, mode);
 	uint32_t seq = ++emu->netSeq;
+	// Stamp the transfer with the exact cycle we sampled our send register, so the
+	// guest samples its own register at the mapped cycle (§5 cycle-exact lockstep).
+	uint32_t cycle = (uint32_t) mTimingCurrentTime(&sio->p->timing);
 	GbaNetLinkSendTransfer(emu->netLink, seq, netWireMode(mode),
-			emu->netSendLatched, atomic_load(&emu->frameCount));
+			emu->netSendLatched, atomic_load(&emu->frameCount), cycle);
 	uint32_t acked = 0xFFFFFFFF;
 	GbaNetLinkWaitAck(emu->netLink, seq, &acked, NULL);
 	emu->netRecvData = acked;
+	atomic_fetch_add(&emu->netXfers, 1);
 	return true;
 }
 
 static void netDrvFinishMulti(struct GBASIODriver* d, uint16_t data[4]) {
 	GbaEmu* emu = EMU_FROM(d, netSio);
+	// Guest: this fires at the scheduled cycle mapped from the host's transfer, so
+	// SIOMLT_SEND now holds exactly the word our ROM meant for THIS transfer (§5).
+	// Sample it here (not at poll time) and reply — that is the cycle-exact ACK.
+	if (emu->netRole == 1) {
+		emu->netSendLatched = netReadSend(d->p, GBA_SIO_MULTI);
+		GbaNetLinkSendAck(emu->netLink, emu->netPendingSeq,
+				emu->netSendLatched, atomic_load(&emu->frameCount));
+		atomic_fetch_add(&emu->netXfers, 1);
+	}
 	uint16_t me = (uint16_t) emu->netSendLatched;
 	uint16_t peer = (uint16_t) emu->netRecvData;
 	// SIOMULTI0 = player 0 (host), SIOMULTI1 = player 1 (guest): both ends agree.
@@ -747,8 +771,14 @@ static uint32_t netDrvFinishN32(struct GBASIODriver* d) {
 	return EMU_FROM(d, netSio)->netRecvData;
 }
 
+static void netGrantEventCb(struct mTiming* t, void* context, uint32_t late);
+
 static void netDriverInit(GbaEmu* emu) {
 	memset(&emu->netSio, 0, sizeof(emu->netSio));
+	emu->netGrantEvent.context = emu;
+	emu->netGrantEvent.callback = netGrantEventCb;
+	emu->netGrantEvent.name = "gba.netgrant";
+	emu->netGrantEvent.priority = 0;
 	emu->netSio.init = netDrvInit;
 	emu->netSio.deinit = netDrvDeinit;
 	emu->netSio.reset = netDrvReset;
@@ -765,11 +795,19 @@ static void netDriverInit(GbaEmu* emu) {
 	emu->netSio.finishNormal32 = netDrvFinishN32;
 }
 
-// Guest: if a TRANSFER is pending and no completion is already in flight, capture
-// our send word, ACK it, and schedule the SIO completion (busy high -> cycles ->
-// finish, matching mGBA's child path). One at a time: the host blocks per
-// transfer so only one is ever outstanding, and gating on completeEvent lets the
-// child's game run between transfers (it can do several per frame).
+// No-op timing event used only as a precise stopping point: scheduling it at the
+// grant boundary makes the guest's core run exactly to that cycle and no further
+// (§5), so a transfer's mapped sample cycle is never left in our past.
+static void netGrantEventCb(struct mTiming* t, void* context, uint32_t late) {
+	(void) t; (void) context; (void) late;
+}
+
+// Guest: if a TRANSFER is pending and no completion is already in flight, record
+// the host's word + seq and schedule the SIO completion at the mapped cycle
+// (host cycle + offset). We do NOT sample our send register or ACK here — that
+// happens in netDrvFinishMulti when the scheduled completion fires, at exactly
+// the mapped cycle, so both ends sample the same logical instant (§5). One at a
+// time: the host blocks per transfer so only one is ever outstanding.
 static void netPumpGuest(GbaEmu* emu) {
 	if (emu->netRole != 1 || !emu->netLink) {
 		return;
@@ -782,16 +820,26 @@ static void netPumpGuest(GbaEmu* emu) {
 	if (!GbaNetLinkPollTransfer(emu->netLink, &t)) {
 		return;
 	}
-	enum GBASIOMode mode = sio->mode;
-	emu->netSendLatched = netReadSend(sio, mode);
-	emu->netRecvData = t.data;
-	GbaNetLinkSendAck(emu->netLink, t.seq, emu->netSendLatched, atomic_load(&emu->frameCount));
-	if (mode == GBA_SIO_MULTI) {
+	uint32_t now = (uint32_t) mTimingCurrentTime(&sio->p->timing);
+	// Anchor the host<->guest cycle mapping on the first transfer we service.
+	if (!emu->netOffsetSet) {
+		emu->netCycleOffset = (int32_t) (now - t.cycle);
+		emu->netOffsetSet = true;
+	}
+	emu->netRecvData = t.data;   // host's word for this transfer
+	emu->netPendingSeq = t.seq;  // ACK'd (with our sampled word) when the finish fires
+	if (t.mode == GBA_NET_MODE_MULTI) {
 		sio->siocnt |= 0x80; // Busy; cleared by the finish
 	}
-	int32_t cycles = GBASIOTransferCycles(mode, sio->siocnt, 1);
+	// Complete at exactly the mapped cycle t.cycle + offset. The clamp keeps us at
+	// or behind the grant (>= t.cycle), so the target is now-or-future; schedule a
+	// minimum of 1 cycle ahead to avoid a same-tick completion race.
+	int32_t when = (int32_t) (t.cycle + (uint32_t) emu->netCycleOffset - now);
+	if (when < 1) {
+		when = 1;
+	}
 	mTimingDeschedule(&sio->p->timing, &sio->completeEvent);
-	mTimingSchedule(&sio->p->timing, &sio->completeEvent, cycles > 0 ? cycles : 4);
+	mTimingSchedule(&sio->p->timing, &sio->completeEvent, when);
 }
 
 // §5a frame-drift bound: don't start a new frame while more than AHEAD_LIMIT
@@ -858,14 +906,43 @@ static bool runOneFrame(GbaEmu* emu) {
 		if (atomic_load(&emu->netAttached) && emu->netRole == 1) {
 			// Net guest: slice the frame so incoming transfers complete mid-frame
 			// (a game does several per frame); the host path blocks inline instead.
+			// §5 cycle-exact lockstep: never run past the host's granted cycle. We
+			// stop the core exactly at the boundary (netGrantEvent) and, if there is
+			// nothing to service there, park until the host grants more — so a
+			// transfer's mapped sample cycle is never left behind us.
+			struct GBASIO* sio = emu->netSio.p;
+			struct mTiming* timing = sio ? &sio->p->timing : NULL;
 			uint32_t gframe = emu->core->frameCounter(emu->core);
 			int gguard = 0;
 			while (emu->core->frameCounter(emu->core) == gframe) {
 				netPumpGuest(emu);
+				if (emu->netOffsetSet && timing &&
+						GbaNetLinkState(emu->netLink) == GBA_NET_READY) {
+					uint32_t grant = GbaNetLinkPeerGrant(emu->netLink);
+					uint32_t boundary = grant + (uint32_t) emu->netCycleOffset;
+					uint32_t now = (uint32_t) mTimingCurrentTime(timing);
+					int32_t toBoundary = (int32_t) (boundary - now); // >0 = ahead of us
+					bool busy = mTimingIsScheduled(timing, &sio->completeEvent);
+					if (!busy && toBoundary <= 0 && !GbaNetLinkHasPending(emu->netLink)) {
+						// At the boundary with nothing to do: wait for a higher grant
+						// instead of running ahead. Bounded wait so we recheck runState.
+						GbaNetLinkWaitGrant(emu->netLink, grant, 100);
+						if (atomic_load(&emu->runState) != RS_RUNNING) {
+							break;
+						}
+						continue;
+					}
+					// Stop the slice exactly at the boundary (no overrun past it).
+					mTimingDeschedule(timing, &emu->netGrantEvent);
+					mTimingSchedule(timing, &emu->netGrantEvent, toBoundary > 0 ? toBoundary : 1);
+				}
 				emu->core->runLoop(emu->core);
 				if (atomic_load(&emu->runState) != RS_RUNNING || ++gguard > 400000) {
 					break;
 				}
+			}
+			if (timing) {
+				mTimingDeschedule(timing, &emu->netGrantEvent);
 			}
 			return false;
 		}
@@ -1027,8 +1104,14 @@ static void* emuThreadMain(void* arg) {
 		linkRateLog(emu); // M2 measurement: transfers/frame while linked
 #ifndef _WIN32
 		if (atomic_load(&emu->netAttached) && emu->netLink) {
-			// Piggyback our frame on keep-alives too, for the §5a drift bound.
+			// Piggyback our frame on keep-alives too, for the §5a drift bound, and
+			// our cycle for the §5 idle-gap grants (so the peer can keep advancing
+			// between SIO bursts).
 			GbaNetLinkSetFrame(emu->netLink, atomic_load(&emu->frameCount));
+			if (emu->netSio.p) {
+				GbaNetLinkSetCycle(emu->netLink,
+						(uint32_t) mTimingCurrentTime(&emu->netSio.p->p->timing));
+			}
 		}
 #endif
 
@@ -1634,8 +1717,12 @@ int gba_link_net_create(GbaEmu* emu, int is_host, const char* host, int port) {
 	}
 	emu->netRole = is_host ? 0 : 1;
 	emu->netSeq = 0;
+	atomic_store(&emu->netXfers, 0);
 	emu->netRecvData = 0xFFFFFFFF;
 	emu->netSendLatched = 0xFFFFFFFF;
+	emu->netOffsetSet = false;
+	emu->netCycleOffset = 0;
+	emu->netPendingSeq = 0;
 	netDriverInit(emu);
 	emu->netLink = GbaNetLinkStart(is_host ? GBA_NET_HOST : GBA_NET_GUEST,
 			host, port, GBA_NET_APP_VERSION, emu->title);
@@ -1685,6 +1772,9 @@ int gba_link_net_rtt_pct(GbaEmu* emu, int pct_x100) {
 int gba_link_net_ping_count(GbaEmu* emu) {
 	return (emu && emu->netLink) ? (int) GbaNetLinkPingCount(emu->netLink) : 0;
 }
+uint32_t gba_link_net_transfers(GbaEmu* emu) {
+	return (emu && emu->netLink) ? atomic_load(&emu->netXfers) : 0;
+}
 #else // _WIN32: no POSIX sockets, so the network link is unavailable here.
 int gba_link_net_create(GbaEmu* emu, int is_host, const char* host, int port) {
 	(void) emu; (void) is_host; (void) host; (void) port;
@@ -1697,4 +1787,5 @@ const char* gba_link_net_partner(GbaEmu* emu) { (void) emu; return ""; }
 void gba_link_net_ping_start(GbaEmu* emu) { (void) emu; }
 int gba_link_net_rtt_pct(GbaEmu* emu, int pct_x100) { (void) emu; (void) pct_x100; return -1; }
 int gba_link_net_ping_count(GbaEmu* emu) { (void) emu; return 0; }
+uint32_t gba_link_net_transfers(GbaEmu* emu) { (void) emu; return 0; }
 #endif

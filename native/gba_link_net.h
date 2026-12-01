@@ -24,7 +24,7 @@ extern "C" {
 
 // Wire protocol version — bump on ANY change to the framing in §3. Both peers
 // must match (HELLO handshake rejects a mismatch).
-#define GBA_NET_PROTOCOL_VERSION 1
+#define GBA_NET_PROTOCOL_VERSION 2
 
 // Message type bytes (§3).
 enum {
@@ -80,7 +80,11 @@ enum GbaNetRole {
 // the drift bound, so it is frequent (not just liveness warmth); liveness is still
 // a generous multiple of it.
 #define GBA_NET_KEEPALIVE_MS 50   // send a KEEPALIVE after this much send-idle
-#define GBA_NET_LIVENESS_MS  2000 // declare the link lost after this much recv-idle
+// Declare the link lost after this much recv-idle. A clean disconnect (socket
+// FIN/error) is detected immediately regardless; this covers a peer that vanishes
+// without closing (Wi-Fi yanked). Kept generous so a transient real-Wi-Fi gap
+// (power-save blip, CPU/scheduling hiccup) doesn't false-positive a live session.
+#define GBA_NET_LIVENESS_MS  5000
 
 // One decoded incoming TRANSFER handed to the emulation thread (guest side).
 struct GbaNetTransfer {
@@ -88,6 +92,9 @@ struct GbaNetTransfer {
 	uint8_t mode;  // GBA_NET_MODE_*
 	uint32_t data; // peer's outgoing shift-register value, right-aligned
 	uint32_t frame;
+	uint32_t cycle; // host's emulated cycle when it sampled (§5 cycle-exact lockstep).
+	                // mTimingCurrentTime: a free-running 32-bit counter; compare with
+	                // wrap-aware (int32_t)(a - b) deltas, never as absolute magnitudes.
 };
 
 typedef struct GbaNetLink GbaNetLink;
@@ -118,10 +125,13 @@ uint32_t GbaNetLinkPeerFrame(const GbaNetLink* link);
 
 // --- transfer exchange (emulation thread) -----------------------------------
 
-// Host: queue TRANSFER{seq, mode, data, frame} for the network thread to send.
-// Non-blocking. Follow with GbaNetLinkWaitAck to get the reply.
+// Host: queue TRANSFER{seq, mode, data, frame, cycle} for the network thread to
+// send. `cycle` is the host's emulated-cycle stamp (mTimingGlobalTime) at the
+// moment it sampled its send register — the guest maps it through a fixed offset
+// and samples its own register at exactly that cycle (§5). Non-blocking; follow
+// with GbaNetLinkWaitAck to get the reply.
 void GbaNetLinkSendTransfer(GbaNetLink* link, uint32_t seq, uint8_t mode,
-		uint32_t data, uint32_t frame);
+		uint32_t data, uint32_t frame, uint32_t cycle);
 
 // Host: block until the TRANSFER_ACK with exactly `seq` arrives, filling
 // *outData with the guest's word and *outFrame with its frame. Returns true on
@@ -165,6 +175,22 @@ uint32_t GbaNetLinkPingCount(const GbaNetLink* link);
 // Update the local frame number the network thread piggybacks on outgoing
 // messages + keep-alives (§5a). Cheap; call once per emulated frame.
 void GbaNetLinkSetFrame(GbaNetLink* link, uint32_t frame);
+
+// --- cycle-exact lockstep (§5) ----------------------------------------------
+// Update the local emulated cycle the network thread stamps onto keep-alives, so
+// the peer gets a steady stream of "you may advance to here" grants even when no
+// transfer is in flight (idle gaps between SIO bursts). Cheap; call per frame.
+void GbaNetLinkSetCycle(GbaNetLink* link, uint32_t cycle);
+
+// The peer's latest granted cycle (wrapping 32-bit): the newest emulated cycle it
+// stamped on a TRANSFER or KEEPALIVE. The guest must not run its core past this
+// (mapped through its offset) so it never samples a transfer's register too late.
+uint32_t GbaNetLinkPeerGrant(const GbaNetLink* link);
+
+// Block (guest) until the peer grants a cycle strictly after `beyond` (wrap-aware),
+// the link ends, or `timeoutMs` elapses. Lets the clamped guest sleep instead of
+// busy-polling at a grant boundary. Returns at once if already satisfied.
+void GbaNetLinkWaitGrant(GbaNetLink* link, uint32_t beyond, int timeoutMs);
 
 #ifdef __cplusplus
 }

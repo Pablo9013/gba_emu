@@ -72,9 +72,9 @@ type (u8) | payload…
 | 0x01 | HELLO         | protocolVersion(u16), appVersion(u32), playerId(u8), nameLen(u8), name[nameLen] (device+game, UTF-8) | both, first |
 | 0x02 | HELLO_OK      | — | both, after a valid HELLO |
 | 0x03 | HELLO_REJECT  | reason(u8) | either |
-| 0x10 | TRANSFER      | seq(u32), mode(u8), data(u32), frame(u32) | host → guest |
+| 0x10 | TRANSFER      | seq(u32), mode(u8), data(u32), frame(u32), cycle(u32) | host → guest |
 | 0x11 | TRANSFER_ACK  | seq(u32), data(u32), frame(u32) | guest → host |
-| 0x20 | KEEPALIVE     | frame(u32) | both |
+| 0x20 | KEEPALIVE     | frame(u32), cycle(u32) | both |
 | 0x2F | BYE           | reason(u8) | either |
 
 - `mode` ∈ {MULTI=1, NORMAL8=2, NORMAL32=3} (mirrors `enum GBASIOMode`). It tells
@@ -84,6 +84,11 @@ type (u8) | payload…
   (`SIOMLT_SEND` for MULTI, `SIODATA8/32` for NORMAL), right-aligned in the u32.
 - `frame` is the sender's current video frame counter, piggybacked for the
   drift bound (§5a). KEEPALIVE carries it too so the bound still holds while idle.
+- `cycle` is the sender's emulated-cycle stamp (`mTimingCurrentTime`, a free-running
+  **wrapping 32-bit** counter — always compared via `(int32_t)(a − b)` deltas, never
+  as an absolute magnitude). On a TRANSFER it is the exact cycle the host sampled its
+  send register; the guest samples its own register at the mapped cycle (§5). On a
+  KEEPALIVE it is a "you may advance to here" grant for idle gaps. (Protocol v2.)
 
 ### Protocol version
 
@@ -124,14 +129,19 @@ Host (parent, player 0) — its game writes the SIOCNT **start** bit:
    busy, and raises the SIO IRQ via `GBASIOMultiplayerFinishTransfer`.
 
 Guest (child, player 1):
-1. On `TRANSFER{seq, MULTI, hostSend}` the network thread posts it to the
-   emulation thread, which captures the guest's current `SIOMLT_SEND`, sends
-   `TRANSFER_ACK{seq, guestSend}`, then completes its own transfer:
+1. On `TRANSFER{seq, MULTI, hostSend, cycle}` the network thread posts it to the
+   emulation thread, which records `{hostSend, seq}`, sets the busy bit, and
+   schedules the SIO completion at the **mapped cycle** `cycle + offset` (§5) —
+   it does *not* sample its send register yet.
+2. When that scheduled completion fires — at exactly the mapped cycle — the guest
+   samples `SIOMLT_SEND` *then*, sends `TRANSFER_ACK{seq, guestSend}`, and finishes:
    `SIOMULTI0 = hostSend`, `SIOMULTI1 = guestSend`, clear busy, raise IRQ.
-2. The guest never calls `start()` (a child's start bit is ignored, as in M1).
+3. The guest never calls `start()` (a child's start bit is ignored, as in M1).
 
-Both ends therefore end the transfer holding the **same** `{hostSend, guestSend}`
-in `SIOMULTI0/1`. 4-player slots (`SIOMULTI2/3`) stay `0xFFFF` (2 players only).
+Sampling at the mapped cycle (rather than whenever the packet arrives) is the
+fix for the "communication error" a real Pokémon trade hit: see §5. Both ends
+therefore end the transfer holding the **same** `{hostSend, guestSend}` in
+`SIOMULTI0/1`. 4-player slots (`SIOMULTI2/3`) stay `0xFFFF` (2 players only).
 
 ### Normal mode (8/32-bit, master/slave)
 
@@ -147,39 +157,64 @@ its own `SIODATA` in its message. That's strictly better than M1's Normal path.)
 
 ---
 
-## 5. Bounding cycle drift
+## 5. Cycle-exact lockstep (same-cycle sampling)
 
-The two cores run on independent clocks; we never share a cycle counter. Sync is
-**transfer-driven**, and drift is bounded by the request/response handshake rather
-than by a shared clock:
+The two cores run on independent clocks; we never share a cycle counter. But a GBA
+multiplayer transfer latches **every** unit's `SIOMLT_SEND` at one instant, so the
+word each unit contributes is "whatever it last wrote by that cycle." Correctness
+therefore depends on sampling both ends' send registers at the **same logical
+emulated cycle** — not merely on exchanging *some* word per `seq`.
 
-- **The host cannot start transfer _N+1_ until _N_ completes.** The game holds the
-  busy bit until the driver finishes _N_, and the driver finishes _N_ only when the
-  guest's ACK for _N_ arrives. So the host is at most **one transfer ahead** of the
-  data the guest has produced.
-- **The guest processes transfers strictly in order** (TCP ordering) and cannot run
-  _N+1_'s exchange before _N_'s. So the guest can't outrun the host either.
-- Between transfers both free-run, but the next transfer is a hard rendezvous on
-  the data, so logical state can't diverge — only wall-clock timing does, by up to
-  one transfer + one RTT. GBA link games tolerate this (real cables had their own
-  latency; the games gate on the busy bit / SIO IRQ, not on absolute cycle counts).
+**Why this matters (the bug this replaced).** The first M2 driver had the guest
+sample `SIOMLT_SEND` whenever the `TRANSFER` packet happened to arrive, at the
+guest's own free-running cycle (±~1 frame from the host). At ~9 transfers/frame a
+real game occasionally samples the register a slot early/late — one stale/repeated
+word — and the exchange slips by one. A forgiving test never noticed; a real
+Pokémon trade (which checks every word is exactly the expected next value) failed
+with "Communication error" after ~12 000 transfers. The strict desktop ROM (§9)
+reproduces it: red within a handful of transfers.
 
-**Correctness invariant:** for every `seq`, both ends apply the identical
-`{hostSend, guestSend}` to the identical registers, in `seq` order. TCP gives us
-in-order, lossless delivery, and `seq` lets each end match an ACK to its transfer
-and assert monotonicity (a gap ⇒ protocol error ⇒ disconnect). This is what the
-desktop test asserts over thousands of transfers under injected delay + jitter.
+**The invariant.** For transfer _N_ the host stamps its exact sample cycle
+`T_N = mTimingCurrentTime` onto the `TRANSFER`. The guest maps host cycles to its
+own by a fixed offset anchored on the first transfer (`offset = guestCycle − T_0`)
+and samples its register at exactly `M_N = T_N + offset`. Both ends thus capture
+their word at the same logical cycle, every transfer. Mechanism:
 
-A `seq` is also the guard against a stale ACK after a mode change / reset: the
-driver drops any `TRANSFER_ACK` whose `seq` isn't the one it's waiting on.
+- **Host** samples `SIOMLT_SEND` in `start()`, stamps `T_N`, blocks on the ACK.
+- **Guest** schedules its SIO completion at mTiming-absolute `M_N` and samples
+  `SIOMLT_SEND` *in that completion callback* (`finishMultiplayer`), not when the
+  packet arrived — so the register holds exactly the word the ROM meant for _N_.
+- **Grants + clamp keep `M_N` reachable, never in the past.** The host advertises
+  its current cycle as a *grant* on every `TRANSFER` and `KEEPALIVE`; the guest must
+  never run its core past `peerGrant + offset`. It stops the slice exactly at that
+  boundary with a no-op timing event (`netGrantEvent`, ≤ one instruction of
+  overrun, like mGBA's own lockstep granularity) and, with nothing to service,
+  parks on a condvar until the host grants more. Because grants are monotone host
+  cycles and `T_N` is always a fresh host cycle beyond the last grant, `M_N` is
+  always now-or-future when the guest services it. The guest therefore trails the
+  host by a bounded lag (≈ RTT + keep-alive gap) but is cycle-exact, exactly like
+  mGBA's in-process coordinator granting cycles to its children.
+- Cycles are a **wrapping 32-bit** counter (`mTimingCurrentTime`; mGBA's 64-bit
+  `globalCycles` is debugger-only and reads 0 in our build). All comparisons use
+  `(int32_t)(a − b)` deltas; every relevant span (inter-transfer, grant boundary)
+  is far under 2³¹, so wrap is a non-issue.
+
+**Data-exchange invariant (unchanged):** for every `seq`, both ends apply the
+identical `{hostSend, guestSend}` to the identical registers, in `seq` order. TCP
+gives in-order, lossless delivery; `seq` matches an ACK to its transfer and asserts
+monotonicity (a gap ⇒ protocol error ⇒ disconnect), and guards against a stale ACK
+after a mode change / reset (the driver drops any ACK whose `seq` it isn't awaiting).
+The strict desktop ROM asserts the *same-cycle* invariant on top of this, over many
+thousands of transfers under injected delay + jitter.
 
 ### 5a. Frame-drift bound (positive back-pressure)
 
-Transfer ordering (§5) only bounds drift *while the games are transferring*. Two
-cases it does not cover: long idle stretches with no transfers, and one phone
-simply running the emulator faster/slower than the other (CPU, thermal throttling,
-battery saver). Left unchecked, the fast side runs arbitrarily far ahead; when the
-next transfer comes it stalls hard, and a game with an SIO timeout could give up.
+§5's clamp holds the *guest* behind the host's grants, but nothing yet bounds the
+*host's* lead — during a long idle stretch (grants flowing, no transfers) or when
+one phone simply runs the emulator faster/slower than the other (CPU, thermal
+throttling, battery saver), the host can run arbitrarily far ahead. When the next
+transfer comes the guest stalls hard catching up, and a game with an SIO timeout
+could give up. So we also bound the two cores by **frames**:
 
 So — like mGBA's in-process lockstep, which bounds the two cores by **cycles** —
 we bound them by **frames** across the network:
@@ -437,18 +472,30 @@ latency **proxy** that injects configurable one-way **delay + jitter**.
 - Multiplayer link ROM across **0 / 4 / 10 / 20 / 50 ms RTT**: both screens go green
   (data exchanged both ways) and stay green with **zero desync** over a sustained
   run; fps printed per RTT (full speed to ~10 ms, then RTT-paced as projected).
+- **Strict cycle-exactness oracle (§5):** a counter-verify ROM (`--link-strict`)
+  where each side sends an incrementing counter and checks every received word is
+  exactly the partner's previous + 1 — latching red on a single slipped / stale /
+  repeated word, the same check a real Pokémon trade makes. Run at **0 / 10 / 20 /
+  50 ms RTT with jitter** it stays green; an opt-in unthrottled soak
+  (`GBA_STRICT_SOAK`) holds phase over **160k+ transfers** (and a long run past 1M).
+  This is the regression guard for same-cycle sampling: on the old free-running
+  guest it reddens within a handful of transfers; on the cycle-exact driver it does
+  not. fps is unchanged by the fix (still one round-trip per transfer — 60 fps to
+  ~10 ms RTT, ~34 fps at 50 ms in-process; real Wi-Fi is RTT-bound to ~16 fps, §8c).
 - **Drift bound (§5a):** guest forced to 0.5×; `|frameA − frameB|` stayed **≤ 7**
   and the slowed core kept progressing (no timeout).
 - **Disconnect (§6):** connection severed mid-session → **both** sides reported loss
   in **~10 ms** (well within 2 s) and neither core hung.
 - **ASan clean** (no leaks / corruption) and **TSan clean** (no data races) over the
-  whole suite; stable across repeated full runs.
+  whole suite including the strict oracle; stable across repeated full runs.
 
-Three real bugs the test caught and fixed, for the record: the host's sticky SIOCNT
+Four real bugs the test caught and fixed, for the record: the host's sticky SIOCNT
 **Slave bit** (sio.c re-ORs bits 2–7, so the clock owner must clear it on connect,
 like mGBA's lockstep); a **blocking wake-pipe** that froze the net thread on the
-first queued transfer (set `O_NONBLOCK`); and the §5a **servicing-vs-throttle
-deadlock** above.
+first queued transfer (set `O_NONBLOCK`); the §5a **servicing-vs-throttle deadlock**
+above; and the **same-cycle sampling slip** (§5) — the guest sampling its send
+register at packet-arrival time instead of the host's mapped cycle, which only the
+strict oracle exposed and which the cycle-exact lockstep fixed.
 
 > Normal-8/32 mode shares the same round-trip and driver hooks; a Normal-mode ROM
 > case is a straightforward add on top of this harness (left for when a Normal-mode
