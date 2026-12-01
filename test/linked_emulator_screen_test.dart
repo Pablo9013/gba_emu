@@ -134,6 +134,33 @@ void main() {
     expect(coreB().keys, GbaButton.b);
   });
 
+  testWidgets('double-tap the active screen toggles the both-games view',
+      (tester) async {
+    final (a, b) = await tester.runAsync(twoGames) as (GameFiles, GameFiles);
+    await pumpLinked(tester, a, b);
+
+    // Focus mode: gamepad, no both-view exit control yet.
+    expect(find.byType(GbaGamepad), findsOneWidget);
+    expect(find.byKey(const ValueKey('both-view-exit')), findsNothing);
+
+    // Double-tap the active screen -> both-view: the exit control appears and the
+    // gamepad stays (now overlaid on both games). (Invoke the handler directly;
+    // simulating a double-tap leaves a pending gesture timer that trips the test
+    // binding's dispose-time invariants.)
+    tester
+        .widget<GestureDetector>(find.byKey(const ValueKey('both-view-toggle')))
+        .onDoubleTap!
+        .call();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('both-view-exit')), findsOneWidget);
+    expect(find.byType(GbaGamepad), findsOneWidget);
+
+    // The exit control returns to the normal (single-game) view.
+    await tester.tap(find.byKey(const ValueKey('both-view-exit')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('both-view-exit')), findsNothing);
+  });
+
   testWidgets('leaving auto-saves both games and tears down the link',
       (tester) async {
     final (a, b) = await tester.runAsync(twoGames) as (GameFiles, GameFiles);

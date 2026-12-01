@@ -1,12 +1,12 @@
 // Runs two games linked over the in-process link cable (v2.0 M1). Built from two
 // GameSessions plus the shared GameScreenPainter and GbaGamepad.
 //
-// Layout: portrait = game 1 on top, game 2 below; landscape = side by side. The
-// two screens together have the aspect of a doubled GBA, so each half is exactly
-// one 240x160 screen, drawn with the current video settings. The ACTIVE game has
-// an accent outline drawn OUTSIDE its picture. Controls (on-screen gamepad +
-// physical controller) drive the active game only; its audio plays while the
-// other is muted. A "Switch" button and tapping a screen change the active game.
+// Layout: the ACTIVE game fills the normal single-player game rect, so the
+// on-screen controls lay out exactly as in solo play (and never overlap it). The
+// other game shows as a small picture-in-picture in the active screen's corner,
+// with an accent border and a swap badge. Controls (on-screen gamepad + physical
+// controller) drive the active game only; its audio plays while the other is
+// muted. A "Switch" button and tapping the PiP change which game is active.
 //
 // While linked, save states / fast-forward / rewind are disabled; battery saves
 // keep working. Both games' battery saves are backed up before the session, and
@@ -63,6 +63,8 @@ class _LinkedEmulatorScreenState extends State<LinkedEmulatorScreen>
   late final Ticker _ticker;
   EmuLink? _link;
   int _active = 0; // 0 = game A, 1 = game B
+  Offset? _pipPos; // PiP top-left once dragged; null = default corner
+  bool _bothView = false; // spectator: both games big, no gamepad
 
   final GamepadChannel _gamepad = GamepadChannel();
   InputRouter? _router;
@@ -75,6 +77,7 @@ class _LinkedEmulatorScreenState extends State<LinkedEmulatorScreen>
   VideoShaders? _videoShaders;
 
   GameSession get _activeSession => _active == 0 ? _a : _b;
+  GameSession get _inactiveSession => _active == 0 ? _b : _a;
 
   @override
   void initState() {
@@ -272,7 +275,6 @@ class _LinkedEmulatorScreenState extends State<LinkedEmulatorScreen>
     final mq = MediaQuery.of(context);
     final available = mq.size;
     final orientation = mq.orientation;
-    final portrait = orientation == Orientation.portrait;
     final vp = mq.viewPadding;
     final gi = mq.systemGestureInsets;
     final safe = EdgeInsets.fromLTRB(
@@ -282,21 +284,156 @@ class _LinkedEmulatorScreenState extends State<LinkedEmulatorScreen>
       vp.bottom > gi.bottom ? vp.bottom : gi.bottom,
     );
 
-    // Combined two-screen region (doubled-GBA aspect), split into two halves.
-    final combinedAspect = portrait ? 240 / 320 : 480 / 160;
-    final combined =
-        GamepadLayout.gameRect(available, safe, orientation, combinedAspect);
-    final Rect rectA, rectB;
-    if (portrait) {
-      final h = combined.height / 2;
-      rectA = Rect.fromLTWH(combined.left, combined.top, combined.width, h);
-      rectB = Rect.fromLTWH(combined.left, combined.top + h, combined.width, h);
+    // The active game fills the normal single-player game rect, so the on-screen
+    // controls lay out exactly as in solo play (no overlap). The other game is a
+    // small picture-in-picture, tapped (or Switch) to bring it to the front.
+    const gbaAspect = GamepadLayout.gbaAspect;
+    final game = GamepadLayout.gameRect(available, safe, orientation, gbaAspect);
+    final activeDraw =
+        videoDrawRect(game, mq.devicePixelRatio, settings.videoScaling);
+    final dpr = mq.devicePixelRatio;
+    // Control layout: the comfortable single-player positions, reused in both
+    // views (in both-view they float over the two screens, not crammed).
+    final layout = settings.resolve(orientation, available, safe, gbaAspect);
+
+    final List<Widget> children;
+    if (_bothView) {
+      // Both games full-size (doubled-GBA region) with the gamepad overlaid,
+      // driving the active game. Switch changes which is active; Focus returns.
+      final portrait = orientation == Orientation.portrait;
+      final combinedAspect = portrait ? 240 / 320 : 480 / 160;
+      final combined =
+          GamepadLayout.gameRect(available, safe, orientation, combinedAspect);
+      final Rect rectA, rectB;
+      if (portrait) {
+        final h = combined.height / 2;
+        rectA = Rect.fromLTWH(combined.left, combined.top, combined.width, h);
+        rectB = Rect.fromLTWH(combined.left, combined.top + h, combined.width, h);
+      } else {
+        final w = combined.width / 2;
+        rectA = Rect.fromLTWH(combined.left, combined.top, w, combined.height);
+        rectB = Rect.fromLTWH(combined.left + w, combined.top, w, combined.height);
+      }
+      // Both-view portrait: the gamepad's system buttons (fast-forward — disabled
+      // while linked — and menu) sit over the lower game in the solo layout; move
+      // them into the clear bottom corners.
+      var padLayout = layout;
+      if (portrait) {
+        padLayout = layout.clone();
+        padLayout.controls[ControlId.fastForward] =
+            padLayout.controls[ControlId.fastForward]!.copyWith(cx: 0.10, cy: 0.90);
+        padLayout.controls[ControlId.menu] =
+            padLayout.controls[ControlId.menu]!.copyWith(cx: 0.90, cy: 0.90);
+      }
+      children = [
+        _bothGameScreen(_a, rectA, 0, dpr, settings),
+        _bothGameScreen(_b, rectB, 1, dpr, settings),
+        if (!_controllerActive)
+          Positioned.fill(
+            child: GbaGamepad(
+              layout: padLayout,
+              opacity: settings.opacity,
+              haptics: settings.haptics,
+              gameRect: combined,
+              onKeysChanged: _onTouchKeys,
+              onFastForward: () =>
+                  _toast('Fast-forward is disabled while linked'),
+              onMenu: _openMenu,
+            ),
+          )
+        else
+          Positioned.fill(
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: (_) => setState(() => _controllerActive = false),
+            ),
+          ),
+        // Exit / Switch controls. Portrait's gamepad fills the bottom, so there
+        // they are small icon buttons in the top corners (over the games, clear of
+        // every control). Landscape has a clear bottom-centre black band.
+        if (portrait) ...[
+          // Grouped with the relocated » / ≡ in the bottom corners, just above them.
+          Positioned(
+            bottom: available.height * 0.14,
+            left: safe.left + 8,
+            child: _iconButton(const ValueKey('both-view-exit'), Icons.fullscreen_exit,
+                () => setState(() => _bothView = false), context.c),
+          ),
+          Positioned(
+            bottom: available.height * 0.14,
+            right: safe.right + 8,
+            child: _iconButton(
+                null, Icons.swap_horiz, () => _setActive(1 - _active), context.c),
+          ),
+        ] else
+          Positioned(
+            bottom: safe.bottom + 8,
+            left: 0,
+            right: 0,
+            child: Center(
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                KeyedSubtree(
+                  key: const ValueKey('both-view-exit'),
+                  child: _focusExitButton(context.c),
+                ),
+                const SizedBox(width: 12),
+                _switchButton(context.c),
+              ]),
+            ),
+          ),
+        if (settings.showSpeed) ...[_perf(_a, rectA), _perf(_b, rectB)],
+      ];
     } else {
-      final w = combined.width / 2;
-      rectA = Rect.fromLTWH(combined.left, combined.top, w, combined.height);
-      rectB = Rect.fromLTWH(combined.left + w, combined.top, w, combined.height);
+      // PiP: default corner, or wherever it was dragged (kept on-screen on rotate).
+      final pipDefault = _pipRect(activeDraw, available.shortestSide);
+      final pip = _pipPos == null
+          ? pipDefault
+          : _clampPip(_pipPos!, pipDefault.size, available, safe) & pipDefault.size;
+      children = [
+        Positioned.fromRect(rect: activeDraw, child: _picture(_activeSession)),
+        if (!_controllerActive)
+          Positioned.fill(
+            child: GbaGamepad(
+              layout: layout,
+              opacity: settings.opacity,
+              haptics: settings.haptics,
+              gameRect: game,
+              onKeysChanged: _onTouchKeys,
+              onFastForward: () =>
+                  _toast('Fast-forward is disabled while linked'),
+              onMenu: _openMenu,
+            ),
+          )
+        else
+          Positioned.fill(
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: (_) => setState(() => _controllerActive = false),
+            ),
+          ),
+        // Double-tap the active picture to show both games (spectator). Confined
+        // to the game rect — the layout keeps controls out of it — and placed
+        // above the pad so the gesture actually lands.
+        Positioned.fromRect(
+          rect: activeDraw,
+          child: GestureDetector(
+            key: const ValueKey('both-view-toggle'),
+            behavior: HitTestBehavior.opaque,
+            onDoubleTap: () => setState(() => _bothView = true),
+          ),
+        ),
+        // The inactive game, as a tappable + draggable picture-in-picture
+        // (above the catcher so its gestures win).
+        _pipView(_inactiveSession, pip, available, safe),
+        // Switch button, top-right safe corner.
+        Positioned(
+          top: safe.top + 8,
+          right: safe.right + 8,
+          child: _switchButton(context.c),
+        ),
+        if (settings.showSpeed) _perf(_activeSession, activeDraw),
+      ];
     }
-    final layout = settings.resolve(orientation, available, safe, combinedAspect);
 
     return PopScope(
       canPop: false,
@@ -305,41 +442,87 @@ class _LinkedEmulatorScreenState extends State<LinkedEmulatorScreen>
       },
       child: Scaffold(
         backgroundColor: Colors.black,
-        body: Stack(children: [
-          _gameView(_a, rectA, 0, settings, mq.devicePixelRatio),
-          _gameView(_b, rectB, 1, settings, mq.devicePixelRatio),
-          if (!_controllerActive)
-            Positioned.fill(
-              child: GbaGamepad(
-                layout: layout,
-                opacity: settings.opacity,
-                haptics: settings.haptics,
-                gameRect: combined,
-                onKeysChanged: _onTouchKeys,
-                onFastForward: () =>
-                    _toast('Fast-forward is disabled while linked'),
-                onMenu: _openMenu,
-              ),
-            )
-          else
-            Positioned.fill(
-              child: Listener(
-                behavior: HitTestBehavior.opaque,
-                onPointerDown: (_) => setState(() => _controllerActive = false),
+        body: Stack(children: children),
+      ),
+    );
+  }
+
+  // One game's full-size picture in both-view, the active one accent-outlined.
+  // No gestures here: the overlaid gamepad drives input, Switch changes the
+  // active game and Focus exits, so a GestureDetector would just be shadowed.
+  Widget _bothGameScreen(
+      GameSession s, Rect rect, int index, double dpr, LayoutSettings settings) {
+    final draw = videoDrawRect(rect, dpr, settings.videoScaling);
+    final local = draw.shift(-rect.topLeft);
+    return Positioned.fromRect(
+      rect: rect,
+      child: Stack(children: [
+        Positioned.fromRect(rect: local, child: _picture(s)),
+        if (_active == index)
+          Positioned.fromRect(
+            rect: local.inflate(3),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                border: Border.all(color: context.c.accent, width: 3),
+                borderRadius: BorderRadius.circular(4),
               ),
             ),
-          // Switch button, clear of the two screens (top-right safe corner).
-          Positioned(
-            top: safe.top + 8,
-            right: safe.right + 8,
-            child: _switchButton(context.c),
           ),
-          if (settings.showSpeed) ...[
-            _perf(_a, rectA),
-            _perf(_b, rectB),
-          ],
-        ]),
-      ),
+      ]),
+    );
+  }
+
+  // A small circular accent icon button (both-view corner controls).
+  Widget _iconButton(Key? key, IconData icon, VoidCallback onTap, AppColors c) =>
+      Material(
+        key: key,
+        color: c.accent,
+        shape: const CircleBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(10),
+            child: Icon(icon, color: Colors.black, size: 22),
+          ),
+        ),
+      );
+
+  Widget _focusExitButton(AppColors c) => Material(
+        color: c.accent,
+        borderRadius: BorderRadius.circular(22),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => setState(() => _bothView = false),
+          child: const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.fullscreen_exit, color: Colors.black, size: 20),
+              SizedBox(width: 6),
+              Text('Focus',
+                  style: TextStyle(color: Colors.black, fontWeight: FontWeight.w700)),
+            ]),
+          ),
+        ),
+      );
+
+  // Picture-in-picture rect: the shorter-side-scaled thumbnail tucked into the
+  // bottom-right corner of the active game's picture.
+  Rect _pipRect(Rect activeDraw, double short) {
+    const frac = 0.26, pad = 10.0;
+    final w = short * frac;
+    final h = w / GamepadLayout.gbaAspect;
+    return Rect.fromLTWH(
+        activeDraw.right - w - pad, activeDraw.bottom - h - pad, w, h);
+  }
+
+  // Keeps a dragged PiP of [size] fully inside the safe area.
+  Offset _clampPip(Offset topLeft, Size size, Size available, EdgeInsets safe) {
+    final maxX = available.width - safe.right - size.width;
+    final maxY = available.height - safe.bottom - size.height;
+    return Offset(
+      topLeft.dx.clamp(safe.left, maxX < safe.left ? safe.left : maxX),
+      topLeft.dy.clamp(safe.top, maxY < safe.top ? safe.top : maxY),
     );
   }
 
@@ -367,35 +550,48 @@ class _LinkedEmulatorScreenState extends State<LinkedEmulatorScreen>
         child: PerfOverlay(core: s.core),
       );
 
-  // One game's picture within [rect], with the active one outlined OUTSIDE the
-  // picture, and a tap anywhere on it switching to that game.
-  Widget _gameView(
-      GameSession s, Rect rect, int index, LayoutSettings settings, double dpr) {
-    final draw = videoDrawRect(rect, dpr, settings.videoScaling);
-    final local = draw.shift(-rect.topLeft); // draw rect relative to this view
-    return Positioned.fromRect(
-      rect: rect,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => _setActive(index),
-        child: Stack(children: [
-          Positioned.fromRect(rect: local, child: _picture(s)),
-          if (_active == index)
-            Positioned.fromRect(
-              rect: local.inflate(3),
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    border: Border.all(color: context.c.accent, width: 3),
-                    borderRadius: BorderRadius.circular(4),
+  // The inactive game as a picture-in-picture: accent border + swap badge. Tap
+  // brings it to the front; drag moves it (kept in the safe area). Painted above
+  // the gamepad so the gestures land. Flutter's arena routes a tap to onTap and a
+  // drag to the pan handlers, so the two don't conflict.
+  Widget _pipView(GameSession s, Rect rect, Size available, EdgeInsets safe) =>
+      Positioned.fromRect(
+        rect: rect,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _setActive(1 - _active),
+          onPanStart: (_) => _pipPos ??= rect.topLeft,
+          onPanUpdate: (d) => setState(() => _pipPos =
+              _clampPip((_pipPos ?? rect.topLeft) + d.delta, rect.size, available, safe)),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              border: Border.all(color: context.c.accent, width: 2),
+              borderRadius: BorderRadius.circular(6),
+              boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 8)],
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(5),
+              child: Stack(fit: StackFit.expand, children: [
+                _picture(s),
+                Positioned(
+                  right: 3,
+                  top: 3,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: context.c.accent,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: const Padding(
+                      padding: EdgeInsets.all(2),
+                      child: Icon(Icons.swap_horiz, size: 13, color: Colors.black),
+                    ),
                   ),
                 ),
-              ),
+              ]),
             ),
-        ]),
-      ),
-    );
-  }
+          ),
+        ),
+      );
 
   Widget _picture(GameSession s) {
     final ui.Image? img = s.image;
