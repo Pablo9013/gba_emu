@@ -4,6 +4,7 @@
 // for state-save/load results. Input and commands go straight to the thread.
 
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -25,6 +26,7 @@ import 'gamepad_layout.dart';
 import 'perf_overlay.dart';
 import 'state_slots_sheet.dart';
 import 'video.dart';
+import 'wifi_lock.dart';
 
 class EmulatorScreen extends StatefulWidget {
   const EmulatorScreen({
@@ -105,6 +107,15 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       widget.hardware ?? GbaCore.hardwareForCode(widget.game.gameCode);
   late final CartridgeSensors _sensors = CartridgeSensors(_core, _hardware);
   int _solarLevel = 8; // manual solar brightness 0..10 (shown for solar games)
+
+  // Network link (debug, pre-M3): host/join a real net link over Wi-Fi with
+  // manual IP entry, on the running game, to validate real trades/battles.
+  final WifiLock _wifi = WifiLock();
+  Timer? _netPoll;
+  NetLinkState _netState = NetLinkState.none;
+  bool _netActive = false;
+  static const int _netPort = 47821;
+  GbaCore? get _gbaCore => _core is GbaCore ? _core as GbaCore : null;
 
   @override
   void initState() {
@@ -466,6 +477,24 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                   ],
                 ),
               ),
+            if (_gbaCore != null)
+              ListTile(
+                leading: Icon(_netActive ? Icons.link_off : Icons.wifi_tethering),
+                title: Text(_netActive
+                    ? 'Network link: disconnect'
+                    : 'Network link (debug)'),
+                subtitle: Text(_netActive
+                    ? _netStatusText()
+                    : 'Host or join another phone over Wi-Fi'),
+                onTap: () {
+                  Navigator.pop(context);
+                  if (_netActive) {
+                    _stopNetLink();
+                  } else {
+                    _openNetLink();
+                  }
+                },
+              ),
             ListTile(
               leading: const Icon(Icons.restart_alt),
               title: const Text('Reset game'),
@@ -490,6 +519,146 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _menuOpen = false;
     _applySystemUi(); // a sheet can reveal the bars; re-assert
     if (mounted && !_editing) _core.resume();
+  }
+
+  // --- network link (debug, pre-M3) ------------------------------------------
+
+  String _netStatusText() {
+    final speed = _netLinkSpeedPct();
+    return switch (_netState) {
+      NetLinkState.connecting => 'Connecting…',
+      NetLinkState.ready =>
+        speed == null ? 'Connected' : 'Connected · ~$speed% speed',
+      NetLinkState.rejected => 'Rejected (version/role mismatch)',
+      NetLinkState.lost => 'Connection lost',
+      NetLinkState.none => '—',
+    };
+  }
+
+  // Projected % of full speed from the live RTT under the measured 9-tpf load.
+  int? _netLinkSpeedPct() {
+    final rtt = _gbaCore?.netRtt ?? -1;
+    if (rtt < 0) return null;
+    final fps = 1000.0 / (16.7 + 9 * rtt);
+    return (fps / GbaCore.framesPerSecond * 100).clamp(0, 100).round();
+  }
+
+  Future<void> _openNetLink() async {
+    final ipController = TextEditingController();
+    var host = true;
+    var localIps = const <String>[];
+    try {
+      final ifaces = await NetworkInterface.list(
+          type: InternetAddressType.IPv4, includeLoopback: false);
+      localIps = [for (final i in ifaces) for (final a in i.addresses) a.address];
+    } catch (_) {/* best effort */}
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheet) => SafeArea(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+                16, 16, 16, MediaQuery.of(context).viewInsets.bottom + 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Network link (debug)',
+                    style: Theme.of(context).textTheme.titleMedium),
+                const SizedBox(height: 8),
+                const Text('Both phones on the same Wi-Fi. One hosts; the other '
+                    'joins with the host IP (same port). Then open the Cable Club '
+                    'in each game.'),
+                const SizedBox(height: 12),
+                SegmentedButton<bool>(
+                  segments: const [
+                    ButtonSegment(
+                        value: true, label: Text('Host'), icon: Icon(Icons.wifi_tethering)),
+                    ButtonSegment(
+                        value: false, label: Text('Join'), icon: Icon(Icons.login)),
+                  ],
+                  selected: {host},
+                  onSelectionChanged: (s) => setSheet(() => host = s.first),
+                ),
+                const SizedBox(height: 12),
+                if (host) ...[
+                  const Text('Join from the other phone at:'),
+                  if (localIps.isEmpty)
+                    const Text('(no Wi-Fi address found)')
+                  else
+                    for (final ip in localIps)
+                      SelectableText('$ip : $_netPort',
+                          style: Theme.of(context).textTheme.titleMedium),
+                ] else
+                  TextField(
+                    controller: ipController,
+                    keyboardType: TextInputType.number,
+                    autofocus: true,
+                    decoration: const InputDecoration(
+                        labelText: "Host's IP address",
+                        hintText: 'e.g. 192.168.0.42'),
+                  ),
+                const SizedBox(height: 8),
+                const Text('Port: $_netPort'),
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  onPressed: () {
+                    final ip = ipController.text.trim();
+                    if (!host && ip.isEmpty) return;
+                    Navigator.pop(context);
+                    _startNetLink(host ? '127.0.0.1' : ip, host);
+                  },
+                  icon: const Icon(Icons.link),
+                  label: Text(host ? 'Start hosting' : 'Connect'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    ipController.dispose();
+  }
+
+  Future<void> _startNetLink(String host, bool isHost) async {
+    final core = _gbaCore;
+    if (core == null) return;
+    await _wifi.acquire();
+    if (!core.linkNet(host, _netPort, isHost: isHost)) {
+      await _wifi.release();
+      _toast('Could not open the network link');
+      return;
+    }
+    setState(() {
+      _netActive = true;
+      _netState = NetLinkState.connecting;
+    });
+    _netPoll = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      final c = _gbaCore;
+      if (c == null || !_netActive) return;
+      final st = c.netState;
+      if (st != _netState) {
+        if (st == NetLinkState.ready) _toast('Link connected');
+        if (st == NetLinkState.rejected) _toast('Link rejected (version/role mismatch)');
+        if (st == NetLinkState.lost) _toast('Link lost');
+      }
+      setState(() => _netState = st); // also refreshes the live speed readout
+    });
+  }
+
+  Future<void> _stopNetLink() async {
+    _netPoll?.cancel();
+    _netPoll = null;
+    _gbaCore?.linkNetDestroy();
+    await _wifi.release();
+    if (mounted) {
+      setState(() {
+        _netActive = false;
+        _netState = NetLinkState.none;
+      });
+    }
   }
 
   void _enterEditMode() {
@@ -526,6 +695,11 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _gamepad.dispose();
     _sensors.dispose(); // unsubscribe sensors + stop the vibration motor
     _ticker.dispose();
+    _netPoll?.cancel();
+    if (_netActive) {
+      _gbaCore?.linkNetDestroy(); // detach + join the socket thread while the core runs
+      _wifi.release();
+    }
     _session.removeListener(_onSessionChanged);
     _session.dispose(); // stops the thread, flushes the save, frees the frame
     super.dispose();
@@ -587,6 +761,34 @@ class _EmulatorScreenState extends State<EmulatorScreen>
               left: 8,
               child: PerfOverlay(core: _core),
             ),
+          if (_netActive && !_editing)
+            Positioned(
+              top: mq.viewPadding.top + 8,
+              right: 8,
+              child: _netStatusChip(),
+            ),
+        ]),
+      ),
+    );
+  }
+
+  // Live network-link status pill (debug net link): colour by state + speed.
+  Widget _netStatusChip() {
+    final bad = _netState == NetLinkState.lost || _netState == NetLinkState.rejected;
+    final color = bad
+        ? Colors.redAccent
+        : (_netState == NetLinkState.ready ? Colors.greenAccent : Colors.orangeAccent);
+    return Material(
+      color: Colors.black54,
+      borderRadius: BorderRadius.circular(14),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(Icons.circle, size: 10, color: color),
+          const SizedBox(width: 6),
+          Text('Link: ${_netStatusText()}',
+              style: const TextStyle(
+                  color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
         ]),
       ),
     );
