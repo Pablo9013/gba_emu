@@ -326,6 +326,18 @@ cumulative counts: core 0 went `245 695 → 261 355` multi transfers over 29.15 
 (boot-time noise only); a connected Cable-Club session is **100% Multiplayer
 mode**. The synthetic test ROM's 0.37 tpf was nowhere near representative.
 
+**Measured on-device RTT (2026-11-30, §11 Link-test screen, A35 host, Wi-Fi
+low-latency lock held):**
+
+| path | median | p95 | max | round-trips | fps @ 9 tpf (median) |
+|------|--------|-----|-----|-------------|----------------------|
+| both phones on the same Wi-Fi **router** | **5 ms** | 9 ms | 62 ms | 22.6k | **16.2** (~27% speed) |
+| one phone as a **hotspot** for the other | _TBD_ | _TBD_ | _TBD_ | — | _TBD_ |
+
+So real Wi-Fi link play with the synchronous driver runs the whole game at ~16 fps
+(~27% speed), p95 ~10 fps, with 62 ms jitter spikes — the basis for the §8c
+rollback decision.
+
 **Decision rule (from the plan):** if the link room measures **≤ ~1 tpf**, the
 synchronous design holds ~46 fps at 5 ms — acceptable, implement as designed. If a
 common phase measures **≥ 2 tpf** and drops below ~45 fps at the target RTT, the
@@ -390,11 +402,19 @@ reads `SIOMULTI` and *then* decides the next `SIOMLT_SEND`, so transfer N+1 depe
 on N's result and cannot be sent early.
 
 **Decision procedure:** implement neither until §11's Link-test screen reports
-median / p95 / max RTT on both paths (same-router and phone-hotspot). If p95 keeps
-the synchronous driver ≥ ~45 fps (≈ sub-0.5 ms — unlikely on Wi-Fi), ship
-synchronous alone. Otherwise prefer **rollback** (Option B — no correctness
-compromise) if the resimulation budget holds at the measured p95 RTT; fall back to
-**push-ahead** (Option A) only as a documented per-game opt-in.
+median / p95 / max RTT. If p95 keeps the synchronous driver ≥ ~45 fps (≈ sub-0.5 ms
+— unlikely on Wi-Fi), ship synchronous alone. Otherwise prefer **rollback**
+(Option B — no correctness compromise) if the resimulation budget holds at the
+measured p95 RTT; fall back to **push-ahead** (Option A) only as a per-game opt-in.
+
+**Measured (2026-11-30, two phones on Wi-Fi, A35 host, Wi-Fi low-latency lock
+held, 22.6k round-trips):** median RTT **5 ms**, p95 **9 ms**, max **62 ms**.
+At 9 tpf that projects to **~16 fps** (median) / ~10 fps (p95) — well under the
+~30 fps line, with 62 ms jitter spikes on top. **Conclusion: the synchronous
+driver alone is not fast enough for real Wi-Fi link play; a latency-hiding measure
+is required.** No realistic Wi-Fi RTT rescues it (even a 2 ms median is ~29 fps at
+9 tpf). Direction: **rollback** (Option B) — full speed, absorbs the jitter, and
+keeps the no-silent-desync guarantee; push-ahead stays a per-game fallback.
 
 ### 8d. Targets to report (desktop delay/jitter test)
 
@@ -437,27 +457,80 @@ deadlock** above.
 
 ## 10. Out of scope for M2 (deferred)
 
-- Discovery + host/join UI, 4-digit code, mDNS/NSD → **M3**.
+- Discovery + host/join UI, 4-digit code, mDNS/NSD → **M3**. The net-play session
+  screen shows a live **link-speed** readout derived from the current RTT
+  (`fps/59.7` as a %, e.g. "Link speed: ~50%") so players understand the Wi-Fi
+  slowdown rather than thinking the emulator is broken.
 - Pause propagation, reconnect-within-30 s, restore-from-backup UI, cheats-desync
   warning → **M4**.
 - Internet play via a relay, >2 players → out of scope for all of v2.0.
-- Latency-hiding (push-ahead / rollback) → **deferred, not categorically out**:
-  the synchronous driver ships first; a §8c option is added within v2.0 only if
-  §11's measured RTT makes it necessary, chosen with evidence.
+- Latency-hiding (push-ahead / rollback) → **v2.1** (§12), not within v2.0. §11
+  measured ~16 fps on Wi-Fi, so it *is* needed for comfortable play — but all of
+  v2.0 (M2–M4) ships the synchronous driver (correct, slower, with the link-speed
+  indicator above); full-speed rollback is a v2.1 feasibility study then build.
 
 ---
 
-## 11. On-device Link-test screen (RTT measurement)
+## 11. On-device Link-test screen (RTT measurement) — **IMPLEMENTED**
 
-A debug-menu screen (behind the existing debug entry — not user-facing) that
-connects two phones with the **real** net driver + transport and reports the live
-network quality that drives the §8c decision.
+`lib/ui/link_test_screen.dart`, reached from **Settings › Link test** (debug, not
+user-facing). Connects two phones with the **real** net driver + transport and
+reports live network quality — the tool that drives the §8c decision.
 
 - Connects host/guest exactly like a real session (same transport, `TCP_NODELAY`,
-  Wi-Fi low-latency lock), then runs a **synthetic load that mimics the measured
-  9 tpf Pokémon profile**: 9 request/response round-trips per 16.7 ms frame.
-- Reports over a rolling **30 s** window: **median, p95, max RTT**, and the
-  **resulting fps** the synchronous driver sustains at that RTT and load
+  Wi-Fi low-latency lock) over an idle generated ROM, then runs a **synthetic ping
+  load**: the host streams a round-trip, the guest echoes it, **one in flight** —
+  the same serial pattern the synchronous link produces (9 of these per frame in a
+  real game), so the measured RTT is exactly the per-transfer stall the game sees.
+- Reports **median / p95 / max RTT** and the **resulting fps @ 9 tpf**
   (`1000/(16.7 + 9·RTT)`).
-- Test matrix (run by hand, recorded back into §8b/§8c): **(a)** both phones on the
-  same Wi-Fi via the router, **(b)** one phone as a hotspot for the other.
+
+**Results (2026-11-30, A35 host):**
+
+| path | median | p95 | max | fps @ 9 tpf |
+|------|--------|-----|-----|-------------|
+| **(a)** both phones on the same Wi-Fi **router** | **5 ms** | 9 ms | 62 ms | **16.2** |
+| **(b)** one phone as a **hotspot** for the other | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+
+Path (a) is what settled the §8c decision: ~16 fps (≈27% speed) with 62 ms jitter
+spikes → the synchronous driver ships correct-but-slow, and full-speed rollback is
+deferred to **v2.1** (§12).
+
+---
+
+## 12. v2.1 — full-speed rollback netcode (feasibility study first)
+
+§11 measured the synchronous driver at ~16 fps for real Wi-Fi link play. v2.0 ships
+that (correct, slower, with the §10 link-speed indicator); **v2.1** restores full
+speed with GGPO-style rollback (§8c Option B): predict the partner's next word, run
+the local core at full speed, snapshot every frame, and roll back + resimulate when
+a prediction was wrong — no correctness loss, since mispredictions are repaired,
+never silently applied.
+
+Rollback is large and risky, so v2.1 opens with a **time-boxed feasibility study**
+— **no production code until it returns a go.** Each part records its results here.
+
+**(a) Record real transfer traces.** Using the M1 local link (two cores in one
+process, cycle-accurate — ground truth), log every transfer: emulated cycle + both
+16-bit words. Capture three sessions: idle in the link room, a full trade, a link
+battle.
+
+**(b) Replay against candidate predictors (offline).** Feed the traces to
+predictors — repeat-last-word, repeat-last-frame's-pattern, … — predicting both the
+**value** and the **timing** of each transfer. Report the **misprediction rate**
+and the implied **rollback depth** at 5 / 9 / 62 ms RTT (the §11 median / p95 /
+max). The battle trace (values computed in reaction to the exchange) is the stress
+case; low misprediction + shallow rollback ⇒ cheap.
+
+**(c) Prove determinism.** Two identical cores fed the identical transfer stream
+must stay **bit-identical over 10 minutes** — compare a full state hash every
+frame. Rollback is unsound without this (mGBA is believed deterministic; prove it
+for our build + peripherals).
+
+**(d) Measure rollback cost on-device (A35).** Time an in-memory save-state plus a
+1–4-frame resimulation. The §8c headroom estimate was ~4.8 ms compute / 16.7 ms
+frame; confirm the real snapshot + resim cost fits at the rollback depths from (b).
+
+**Deliverable:** results of (a)–(d) and a **go/no-go** recommendation here. Only on
+go does v2.1 implementation begin (in-memory snapshot ring, predictor, resimulation,
+SIO-transfer-as-per-frame-input, desktop test).
