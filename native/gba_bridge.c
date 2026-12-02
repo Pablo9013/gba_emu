@@ -167,6 +167,7 @@ struct GbaEmu {
 	int netRole;                   // emu-thread/setup: 0 host, 1 guest
 	uint32_t netSeq;               // emu-thread: next transfer seq (host)
 	_Atomic uint32_t netXfers;     // completed transfers this side serviced (any thread may read)
+	_Atomic int netNeedsTeardown;  // set when a reset/load-state detached the link; Dart finishes the teardown
 	uint32_t netRecvData;          // emu-thread: partner's word for the pending finish
 	uint32_t netSendLatched;       // emu-thread: our word for the pending finish
 	// Cycle-exact lockstep (§5), guest-side. netCycleOffset maps a host emulated
@@ -188,6 +189,11 @@ struct GbaEmu {
 // Re-attaches the cartridge peripheral sources (defined below); called after
 // every core reset, including the in-game RESET command handled above it.
 static void attachPeripherals(struct GbaEmu* emu);
+
+#ifndef _WIN32
+// Detaches a live network link before a reset/load-state (defined below).
+static void netDetachForReset(struct GbaEmu* emu);
+#endif
 
 // --- logging ---------------------------------------------------------------
 
@@ -363,12 +369,18 @@ static void runCommand(GbaEmu* emu, const Command* c) {
 	case GBA_CMD_LOAD_STATE: {
 		struct VFile* vf = c->path ? VFileOpen(c->path, O_RDONLY) : NULL;
 		if (vf) {
+#ifndef _WIN32
+			netDetachForReset(emu); // a loaded state can't carry the live link
+#endif
 			ok = mCoreLoadStateNamed(emu->core, vf, SAVESTATE_RTC) ? 1 : 0;
 			vf->close(vf);
 		}
 		break;
 	}
 	case GBA_CMD_RESET:
+#ifndef _WIN32
+		netDetachForReset(emu); // drop the link before reset so it can't re-wedge
+#endif
 		emu->core->reset(emu->core);
 		attachPeripherals(emu); // reset may drop the peripheral sources
 		ok = 1;
@@ -889,6 +901,25 @@ static void netService(GbaEmu* emu) {
 		atomic_store(&emu->netAttached, 0);
 		atomic_store(&emu->linkPlayerId, -1);
 	}
+}
+
+// A game reset or save-state load cannot carry a live link: the reloaded game
+// would re-enter a half-alive SIO handshake and hang forever (GBA link code has
+// no "cable changed" timeout — it just spins on the registers, freezing the
+// picture). So detach the net SIO driver inline here (we own it on the emu
+// thread, so this is race-free) the instant we reset, then flag Dart to finish
+// tearing the socket down on its own thread — it owns emu->netLink's lifetime,
+// so freeing it there avoids racing Dart's status reads. Safe no-op if no link.
+static void netDetachForReset(GbaEmu* emu) {
+	if (!emu->netLink || !atomic_load(&emu->netAttached)) {
+		return;
+	}
+	emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, NULL);
+	atomic_store(&emu->netAttached, 0);
+	atomic_store(&emu->linkPlayerId, -1);
+	atomic_store(&emu->netOp, 0); // cancel any pending attach/detach request
+	emu->netOffsetSet = false;
+	atomic_store(&emu->netNeedsTeardown, 1);
 }
 
 #endif // !_WIN32
@@ -1775,6 +1806,9 @@ int gba_link_net_ping_count(GbaEmu* emu) {
 uint32_t gba_link_net_transfers(GbaEmu* emu) {
 	return (emu && emu->netLink) ? atomic_load(&emu->netXfers) : 0;
 }
+int gba_link_net_took_reset(GbaEmu* emu) {
+	return emu ? atomic_exchange(&emu->netNeedsTeardown, 0) : 0;
+}
 #else // _WIN32: no POSIX sockets, so the network link is unavailable here.
 int gba_link_net_create(GbaEmu* emu, int is_host, const char* host, int port) {
 	(void) emu; (void) is_host; (void) host; (void) port;
@@ -1788,4 +1822,5 @@ void gba_link_net_ping_start(GbaEmu* emu) { (void) emu; }
 int gba_link_net_rtt_pct(GbaEmu* emu, int pct_x100) { (void) emu; (void) pct_x100; return -1; }
 int gba_link_net_ping_count(GbaEmu* emu) { (void) emu; return 0; }
 uint32_t gba_link_net_transfers(GbaEmu* emu) { (void) emu; return 0; }
+int gba_link_net_took_reset(GbaEmu* emu) { (void) emu; return 0; }
 #endif

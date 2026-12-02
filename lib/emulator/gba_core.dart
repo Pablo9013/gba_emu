@@ -171,7 +171,8 @@ class _Bindings {
         linkNetPartner = lib.lookupFunction<_NetPartnerC, _NetPartnerC>('gba_link_net_partner'),
         linkNetPingStart = lib.lookupFunction<_VoidEmuC, _VoidEmu>('gba_link_net_ping_start'),
         linkNetRttPct = lib.lookupFunction<_SetIntC, _SetInt>('gba_link_net_rtt_pct'),
-        linkNetPingCount = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_ping_count');
+        linkNetPingCount = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_ping_count'),
+        linkNetTookReset = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_took_reset');
 
   final _CreateC create;
   final _VoidEmu destroy;
@@ -216,6 +217,7 @@ class _Bindings {
   final _VoidEmu linkNetPingStart;
   final _SetInt linkNetRttPct;
   final _IntEmu linkNetPingCount;
+  final _IntEmu linkNetTookReset;
 }
 
 /// A snapshot of emulation performance for the on-screen overlay.
@@ -569,6 +571,12 @@ class GbaCore implements EmuCore {
 
   /// Total ping round-trips measured so far.
   int get netPingCount => _bindings.linkNetPingCount(_check());
+
+  /// True (once) if a game reset or save-state load just force-detached the link
+  /// — a live link can't survive either, so the core drops the SIO driver to
+  /// avoid a frozen stale handshake and asks us to finish the teardown
+  /// ([linkNetDestroy]). Self-clearing: reports each teardown exactly once.
+  bool get netTookReset => _bindings.linkNetTookReset(_check()) != 0;
 
   /// Which cartridge peripherals a game has, from mGBA's override database,
   /// looked up by its 4-char game code. Doesn't need a running core.

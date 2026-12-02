@@ -258,6 +258,13 @@ GBA_API int gba_link_net_ping_count(GbaEmu* emu);
 // desktop test; 0 when no link. Read from any thread.
 GBA_API uint32_t gba_link_net_transfers(GbaEmu* emu);
 
+// Returns 1 (once) if a game reset or save-state load just force-detached the
+// link — a live link can't survive either, so the core drops the SIO driver to
+// avoid a frozen stale handshake and asks the caller (which owns the link) to
+// finish tearing the socket down via gba_link_net_destroy. Poll alongside state;
+// self-clearing, so each teardown is reported exactly once.
+GBA_API int gba_link_net_took_reset(GbaEmu* emu);
+
 #ifdef __cplusplus
 }
 #endif

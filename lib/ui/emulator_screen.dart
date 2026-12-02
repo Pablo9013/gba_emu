@@ -638,6 +638,13 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _netPoll = Timer.periodic(const Duration(milliseconds: 500), (_) {
       final c = _gbaCore;
       if (c == null || !_netActive) return;
+      // A game reset / save-state load force-detached the link on the core side
+      // (it can't survive either without wedging the game). Finish the teardown.
+      if (c.netTookReset) {
+        _toast('Link ended (game reset)');
+        _stopNetLink();
+        return;
+      }
       final st = c.netState;
       if (st != _netState) {
         if (st == NetLinkState.ready) _toast('Link connected');

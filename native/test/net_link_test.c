@@ -338,6 +338,47 @@ static void run_disconnect_test(const char* rom, const char* workdir) {
 	teardown_linked(a, b, &px);
 }
 
+// --- reset-while-linked must not wedge the game ------------------------------
+// A game reset (or save-state load) can't carry a live link: the reloaded game
+// re-enters a stale SIO handshake and hangs forever (no cable-timeout in the
+// ROM). The core must force-detach the link on reset so the game keeps running,
+// and flag the owner to finish tearing the socket down. This reproduces the
+// device freeze that a mis-fired "Reset game" caused, and proves it's gone.
+
+static void run_reset_teardown_test(const char* rom, const char* workdir) {
+	printf("--- reset while linked: core detaches link, keeps running ---\n");
+	GbaEmu *a, *b;
+	struct Proxy px;
+	int green = setup_linked(rom, workdir, 5, 0, &a, &b, &px);
+	CHECK(green, "linked + green before resetting the host");
+	if (green) {
+		CHECK(!gba_link_net_took_reset(a), "no spurious teardown flag before reset");
+		uint32_t fc0 = gba_frame_count(a);
+		gba_request(a, GBA_CMD_RESET, NULL, 1); // the mis-fired "Reset game"
+		sleep_ms(500);                          // let it process + run some frames
+		CHECK(gba_link_net_took_reset(a), "reset raised the link-teardown flag");
+		CHECK(!gba_link_net_took_reset(a), "teardown flag self-clears after one read");
+		CHECK(gba_link_player_id(a) == -1, "SIO link driver detached on reset");
+		uint32_t fc1 = gba_frame_count(a);
+		sleep_ms(300);
+		uint32_t fc2 = gba_frame_count(a);
+		printf("       frames after reset: +%u then +%u (not frozen)\n",
+				fc1 - fc0, fc2 - fc1);
+		CHECK(fc2 > fc1, "host keeps emulating after reset (no stale-link freeze)");
+		// The owner (Dart) finishes the teardown; the peer then notices the drop.
+		gba_link_net_destroy(a);
+		int lostB = 0;
+		for (int i = 0; i < 400 && !lostB; ++i) { sleep_ms(10); lostB = gba_link_net_state(b) == 3; }
+		CHECK(lostB, "peer detects the link ended after the owner tears it down");
+		gba_link_net_destroy(b);
+		proxy_stop(&px);
+		gba_destroy(a);
+		gba_destroy(b);
+	} else {
+		teardown_linked(a, b, &px);
+	}
+}
+
 // --- RTT ping measurement (§11): validates the Link-test screen's engine ------
 // Uses a NON-linking ROM so the only traffic is the synthetic ping load (a game
 // driving SIO would collide with it). Asserts the stats pipeline is sane and
@@ -487,6 +528,7 @@ int main(int argc, char** argv) {
 	run_net_multi(argv[1], argv[2], 25, 5);  // RTT ~50ms + jitter
 	run_drift_test(argv[1], argv[2]);
 	run_disconnect_test(argv[1], argv[2]);
+	run_reset_teardown_test(argv[1], argv[2]);
 	if (argc >= 4) { // plain (non-linking) ROM provided: exercise the ping engine
 		run_ping_test(argv[3], argv[2], 5);
 		run_ping_test(argv[3], argv[2], 25);
