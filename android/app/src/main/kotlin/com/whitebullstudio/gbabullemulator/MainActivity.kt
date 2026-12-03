@@ -38,6 +38,10 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     // (v2.0 M2): keeps the radio out of power-save so Wi-Fi RTT stays low.
     private var wifiLock: WifiManager.WifiLock? = null
 
+    // LAN discovery (mDNS/NSD) so a joiner can find a host without typing an IP
+    // (v2.0 M3). Owns its own method + event channels; see NsdHelper.
+    private var nsd: NsdHelper? = null
+
     // Axes we care about: left stick, right stick (Z/RZ), the hat D-pad, and the
     // L2/R2 triggers (controllers vary: LTRIGGER/RTRIGGER on some, GAS/BRAKE on
     // others — forward all; each rests at 0 and is captured as a normal press).
@@ -122,6 +126,9 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                     else -> result.notImplemented()
                 }
             }
+
+        // LAN discovery (mDNS/NSD) for Wi-Fi link play: host advertises, joiner browses.
+        nsd = NsdHelper(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
     }
 
     private fun acquireWifiLock() {
@@ -190,6 +197,8 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         sensorManager?.unregisterListener(this)
         vibrator?.cancel()
         releaseWifiLock()
+        nsd?.dispose()
+        nsd = null
         super.onDestroy()
     }
 

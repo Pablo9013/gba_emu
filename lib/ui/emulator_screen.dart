@@ -27,6 +27,7 @@ import 'perf_overlay.dart';
 import 'state_slots_sheet.dart';
 import 'video.dart';
 import 'wifi_lock.dart';
+import 'wifi_discovery.dart';
 
 class EmulatorScreen extends StatefulWidget {
   const EmulatorScreen({
@@ -111,6 +112,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   // Network link (debug, pre-M3): host/join a real net link over Wi-Fi with
   // manual IP entry, on the running game, to validate real trades/battles.
   final WifiLock _wifi = WifiLock();
+  final WifiDiscovery _discovery = WifiDiscovery(); // M3: mDNS host advertise/browse
   Timer? _netPoll;
   NetLinkState _netState = NetLinkState.none;
   bool _netActive = false;
@@ -554,6 +556,8 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       localIps = [for (final i in ifaces) for (final a in i.addresses) a.address];
     } catch (_) {/* best effort */}
     if (!mounted) return;
+    // Live list of hosts discovered on the LAN (while the Join tab is shown).
+    Stream<List<DiscoveredHost>>? found;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -566,12 +570,12 @@ class _EmulatorScreenState extends State<EmulatorScreen>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('Network link (debug)',
+                Text('Link over Wi-Fi · Experimental',
                     style: Theme.of(context).textTheme.titleMedium),
                 const SizedBox(height: 8),
                 const Text('Both phones on the same Wi-Fi. One hosts; the other '
-                    'joins with the host IP (same port). Then open the Cable Club '
-                    'in each game.'),
+                    'joins (pick it from the list below, or type the IP). Then open '
+                    'the Cable Club in each game. Runs slower than a local link.'),
                 const SizedBox(height: 12),
                 SegmentedButton<bool>(
                   segments: const [
@@ -581,56 +585,120 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                         value: false, label: Text('Join'), icon: Icon(Icons.login)),
                   ],
                   selected: {host},
-                  onSelectionChanged: (s) => setSheet(() => host = s.first),
+                  onSelectionChanged: (s) => setSheet(() {
+                    host = s.first;
+                    if (host) {
+                      found = null;
+                      _discovery.stopDiscovery();
+                    } else {
+                      found = _discovery.discover(); // browse while on the Join tab
+                    }
+                  }),
                 ),
                 const SizedBox(height: 12),
                 if (host) ...[
-                  const Text('Join from the other phone at:'),
+                  const Text('Other phones on this Wi-Fi will see this one in their '
+                      'Join list. Or share your IP:'),
                   if (localIps.isEmpty)
                     const Text('(no Wi-Fi address found)')
                   else
                     for (final ip in localIps)
                       SelectableText('$ip : $_netPort',
                           style: Theme.of(context).textTheme.titleMedium),
-                ] else
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    onPressed: () {
+                      Navigator.pop(context);
+                      _startNetLink('127.0.0.1', true);
+                    },
+                    icon: const Icon(Icons.wifi_tethering),
+                    label: const Text('Start hosting'),
+                  ),
+                ] else ...[
+                  const Text('Nearby hosts:'),
+                  const SizedBox(height: 4),
+                  SizedBox(
+                    height: 140,
+                    child: StreamBuilder<List<DiscoveredHost>>(
+                      stream: found,
+                      builder: (context, snap) {
+                        final hosts = snap.data ?? const <DiscoveredHost>[];
+                        if (hosts.isEmpty) {
+                          return const Center(
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                    width: 16, height: 16,
+                                    child: CircularProgressIndicator(strokeWidth: 2)),
+                                SizedBox(width: 10),
+                                Text('Searching…'),
+                              ],
+                            ),
+                          );
+                        }
+                        return ListView(
+                          children: [
+                            for (final h in hosts)
+                              ListTile(
+                                key: Key('wifiHost_${h.host}'),
+                                leading: const Icon(Icons.smartphone),
+                                title: Text(h.name),
+                                subtitle: Text('${h.host} : ${h.port}'),
+                                onTap: () {
+                                  Navigator.pop(context);
+                                  _startNetLink(h.host, false, port: h.port);
+                                },
+                              ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                  const Divider(),
                   TextField(
                     controller: ipController,
                     keyboardType: TextInputType.number,
-                    autofocus: true,
                     decoration: const InputDecoration(
-                        labelText: "Host's IP address",
+                        labelText: "Or enter the host's IP",
                         hintText: 'e.g. 192.168.0.42'),
                   ),
-                const SizedBox(height: 8),
-                const Text('Port: $_netPort'),
-                const SizedBox(height: 16),
-                FilledButton.icon(
-                  onPressed: () {
-                    final ip = ipController.text.trim();
-                    if (!host && ip.isEmpty) return;
-                    Navigator.pop(context);
-                    _startNetLink(host ? '127.0.0.1' : ip, host);
-                  },
-                  icon: const Icon(Icons.link),
-                  label: Text(host ? 'Start hosting' : 'Connect'),
-                ),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: () {
+                      final ip = ipController.text.trim();
+                      if (ip.isEmpty) return;
+                      Navigator.pop(context);
+                      _startNetLink(ip, false);
+                    },
+                    icon: const Icon(Icons.link),
+                    label: const Text('Connect'),
+                  ),
+                ],
               ],
             ),
           ),
         ),
       ),
     );
+    await _discovery.stopDiscovery(); // browsing stops when the sheet closes
     ipController.dispose();
   }
 
-  Future<void> _startNetLink(String host, bool isHost) async {
+  Future<void> _startNetLink(String host, bool isHost, {int? port}) async {
     final core = _gbaCore;
     if (core == null) return;
+    final p = port ?? _netPort;
     await _wifi.acquire();
-    if (!core.linkNet(host, _netPort, isHost: isHost)) {
+    if (!core.linkNet(host, p, isHost: isHost)) {
       await _wifi.release();
       _toast('Could not open the network link');
       return;
+    }
+    // Host: advertise on the LAN so a joiner finds us without typing an IP (M3).
+    if (isHost) {
+      final name = _core.title.isEmpty ? widget.game.name : _core.title;
+      await _discovery.advertise(name: name, port: p);
     }
     setState(() {
       _netActive = true;
@@ -660,6 +728,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _netPoll?.cancel();
     _netPoll = null;
     _gbaCore?.linkNetDestroy();
+    await _discovery.stopAdvertise(); // stop advertising when the host leaves
     await _wifi.release();
     if (mounted) {
       setState(() {
@@ -708,6 +777,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       _gbaCore?.linkNetDestroy(); // detach + join the socket thread while the core runs
       _wifi.release();
     }
+    _discovery.dispose(); // stop any advertise/browse + close the channel stream
     _session.removeListener(_onSessionChanged);
     _session.dispose(); // stops the thread, flushes the save, frees the frame
     super.dispose();

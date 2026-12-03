@@ -1,6 +1,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- Cartridge rumble -> phone vibration (M3). -->
     <uses-permission android:name="android.permission.VIBRATE"/>
+    <!-- Wi-Fi link play (v2.0): LAN TCP sockets for the link, plus mDNS/NSD host
+         discovery and the multicast lock that keeps discovery reliable. Declared
+         explicitly so the release build doesn't depend on a plugin's manifest
+         merge for INTERNET. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
     <application
         android:label="Pocket"
         android:name="${applicationName}"
