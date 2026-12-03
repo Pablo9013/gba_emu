@@ -338,6 +338,47 @@ static void run_disconnect_test(const char* rom, const char* workdir) {
 	teardown_linked(a, b, &px);
 }
 
+// --- frame-count skew: two consoles that ran for different lengths -----------
+// Real phones have unrelated absolute frame counters when they link (one has
+// been on far longer). The old §5a drift bound compared those raw counters, so
+// the host read itself as thousands of frames "ahead" of a fresh joiner and
+// parked for minutes — the on-device link freeze. The desktop suite missed it
+// because both cores start at frame 0 together; here we deliberately run the host
+// solo first to build a skew, then link, and assert it connects and keeps running.
+
+static void run_net_frameskew_test(const char* rom, const char* workdir) {
+	printf("--- frame-count skew: link two cores with very different frame counts ---\n");
+	char sa[1024], sb[1024];
+	snprintf(sa, sizeof(sa), "%s/skew_A.sav", workdir);
+	snprintf(sb, sizeof(sb), "%s/skew_B.sav", workdir);
+	GbaEmu* a = start_rom(rom, sa); // host — started first and left to run
+	if (!a) { CHECK(0, "create + start host"); return; }
+	sleep_ms(3000); // host races ahead in absolute frames while the guest doesn't exist
+	GbaEmu* b = start_rom(rom, sb); // guest — brand new, near frame 0
+	if (!b) { CHECK(0, "create + start guest"); gba_destroy(a); return; }
+	uint32_t fa = gba_frame_count(a), fb = gba_frame_count(b);
+	printf("       at link: host frame=%u guest frame=%u (skew=%u)\n", fa, fb, fa - fb);
+	struct Proxy px;
+	CHECK(gba_link_net_create(a, 1, "127.0.0.1", HOST_PORT) == GBA_OK, "host link");
+	proxy_start(&px, 5, 0);
+	sleep_ms(50);
+	CHECK(gba_link_net_create(b, 0, "127.0.0.1", PROXY_PORT) == GBA_OK, "guest link");
+	int green = wait_both_green(a, b, 8000);
+	CHECK(green, "both go green despite the frame-count skew");
+	if (green) {
+		uint32_t fa0 = gba_frame_count(a);
+		sleep_ms(1000);
+		// The telltale of the old bug: the host would be parked in the drift bound
+		// and its frame counter wouldn't move. It must keep running immediately.
+		CHECK(gba_frame_count(a) > fa0 + 30, "host keeps running right after linking (not drift-parked)");
+	}
+	gba_link_net_destroy(a);
+	gba_link_net_destroy(b);
+	proxy_stop(&px);
+	gba_destroy(a);
+	gba_destroy(b);
+}
+
 // --- Normal (8/32) mode: the guest must ACK these too ------------------------
 // Multiplayer isn't the only SIO mode: a Pokémon Cable Club runs a Normal-mode
 // handshake before the Multiplayer trade. The guest must reply to Normal
@@ -577,6 +618,7 @@ int main(int argc, char** argv) {
 	run_drift_test(argv[1], argv[2]);
 	run_disconnect_test(argv[1], argv[2]);
 	run_net_normal_test(argv[2]); // n32 owner/child ROMs in the workdir, if present
+	run_net_frameskew_test(argv[1], argv[2]);
 	run_reset_teardown_test(argv[1], argv[2]);
 	if (argc >= 4) { // plain (non-linking) ROM provided: exercise the ping engine
 		run_ping_test(argv[3], argv[2], 5);

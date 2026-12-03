@@ -207,45 +207,29 @@ after a mode change / reset (the driver drops any ACK whose `seq` it isn't await
 The strict desktop ROM asserts the *same-cycle* invariant on top of this, over many
 thousands of transfers under injected delay + jitter.
 
-### 5a. Frame-drift bound (positive back-pressure)
+### 5a. Frame-drift bound — **removed** (superseded by §5)
 
-§5's clamp holds the *guest* behind the host's grants, but nothing yet bounds the
-*host's* lead — during a long idle stretch (grants flowing, no transfers) or when
-one phone simply runs the emulator faster/slower than the other (CPU, thermal
-throttling, battery saver), the host can run arbitrarily far ahead. When the next
-transfer comes the guest stalls hard catching up, and a game with an SIO timeout
-could give up. So we also bound the two cores by **frames**:
+An earlier M2 revision added a second, frame-based throttle on top of §5: before
+starting a video frame, a core parked while `myFrame − peerFrame > AHEAD_LIMIT`,
+to stop the host running arbitrarily far ahead during idle gaps or a CPU/speed
+mismatch.
 
-So — like mGBA's in-process lockstep, which bounds the two cores by **cycles** —
-we bound them by **frames** across the network:
+**It was removed** because it compared **absolute** video-frame counters — which
+are completely unrelated between two phones that ran independently before linking.
+A host that had been on longer (frame ~55 000) read a freshly-joined guest
+(frame ~35 000) as *20 000 frames behind*, so it parked itself and the whole link
+froze for minutes. (The desktop test never caught it: both cores start at frame 0
+together. The `frame-count skew` case now does — it runs the host solo first to
+build the skew, then links.)
 
-- Each side piggybacks its current `frame` on every `TRANSFER`, `TRANSFER_ACK`
-  and `KEEPALIVE`, so each always knows the peer's recent frame (staleness ≤ one
-  message, i.e. ≤ RTT during play, ≤ `KEEPALIVE_MS` while idle).
-- **Rule:** before the emulation thread starts a new video frame, if
-  `myFrame − peerFrame > AHEAD_LIMIT`, it **parks** until a newer peer `frame`
-  lands that brings it back inside the limit.
-- **Servicing always wins over the bound.** The guest never parks on this rule
-  while it owes the host an exchange — an incoming `TRANSFER` is waiting, or one is
-  mid-completion. Skipping that would deadlock: the host is blocked on the guest's
-  ACK, so if the guest parked (instead of servicing + ACKing) the host's frame —
-  and thus the guest's view of the peer frame — would freeze, and the guest would
-  park forever. (This bit the first implementation; the desktop test reproduced it
-  intermittently at low RTT.)
-- `AHEAD_LIMIT = 6` frames (~100 ms) with `KEEPALIVE_MS = 50`. The limit must clear
-  the keep-alive staleness so two *synced* 60 fps cores don't throttle each other:
-  at 50 ms the peer frame is ~3 frames stale, so the limit sits a few frames above
-  that. During active play transfers refresh the peer frame every frame, so the
-  bound only governs idle / speed-mismatch stretches. (The earlier `≈2` with a
-  500 ms keep-alive deadlocked synced cores — each read the other as 30 frames
-  ahead and parked; both constants were resized together to fix it.)
-
-This is **symmetric** and distinct from §4's ACK wait: §4 blocks a single transfer
-on its reply; §5a throttles the whole emulation so neither core can outrun the
-other by more than `AHEAD_LIMIT` frames even between transfers. The desktop test's
-slowed-peer run confirms it: with one core at 0.5×, `|frameA − frameB|` stayed ≤ 7
-and neither side timed a transfer out. The wake path shares §6's `linkError` path,
-so a disconnect can never leave a frame-throttled thread parked forever.
+§5 already does the job correctly and *relatively*: the guest is clamped to the
+host's cycle grants through the **offset anchored at the first transfer**, so the
+absolute difference is absorbed; the host is paced by blocking on each transfer's
+ACK (§4); and during idle the guest follows the host's keep-alive grants within
+~`KEEPALIVE_MS`. Neither side can outrun the other. The slowed-peer desktop run
+confirms it — with one core at 0.5×, `|frameA − frameB|` stayed **≤ 3** (tighter
+than the old bound's ≤ 7). The `frame` field still rides on every message (now
+sent **relative to link attach**), reserved for diagnostics / future UI.
 
 ---
 

@@ -166,6 +166,9 @@ struct GbaEmu {
 	_Atomic int netAttached;       // 1 once netSio is the SIO peripheral
 	int netRole;                   // emu-thread/setup: 0 host, 1 guest
 	uint32_t netSeq;               // emu-thread: next transfer seq (host)
+	uint32_t netFrameBase;         // emu-thread: frameCount at link attach — frames are sent
+	                               // RELATIVE to this so the §5a bound compares like-for-like
+	                               // (two phones have unrelated absolute frame counts)
 	_Atomic uint32_t netXfers;     // completed transfers this side serviced (any thread may read)
 	_Atomic int netNeedsTeardown;  // set when a reset/load-state detached the link; Dart finishes the teardown
 	uint32_t netRecvData;          // emu-thread: partner's word for the pending finish
@@ -699,6 +702,13 @@ static bool netReady(GbaEmu* emu) {
 	return emu->netLink && GbaNetLinkState(emu->netLink) == GBA_NET_READY;
 }
 
+// Our video frame RELATIVE to link attach (§5a). Absolute frame counts differ
+// between two phones that have been running independently, so the drift bound
+// must compare frames-since-link, not raw counters.
+static uint32_t netRelFrame(GbaEmu* emu) {
+	return atomic_load(&emu->frameCount) - emu->netFrameBase;
+}
+
 // SIO driver vtable. The driver struct is emu->netSio; recover emu with EMU_FROM.
 static bool netDrvInit(struct GBASIODriver* d) { (void) d; return true; }
 static void netDrvDeinit(struct GBASIODriver* d) { (void) d; }
@@ -749,7 +759,7 @@ static bool netDrvStart(struct GBASIODriver* d) {
 	// guest samples its own register at the mapped cycle (§5 cycle-exact lockstep).
 	uint32_t cycle = (uint32_t) mTimingCurrentTime(&sio->p->timing);
 	GbaNetLinkSendTransfer(emu->netLink, seq, netWireMode(mode),
-			emu->netSendLatched, atomic_load(&emu->frameCount), cycle);
+			emu->netSendLatched, netRelFrame(emu), cycle);
 	uint32_t acked = 0xFFFFFFFF;
 	GbaNetLinkWaitAck(emu->netLink, seq, &acked, NULL);
 	emu->netRecvData = acked;
@@ -767,7 +777,7 @@ static bool netDrvStart(struct GBASIODriver* d) {
 static void netGuestSampleAck(GbaEmu* emu, struct GBASIO* sio) {
 	emu->netSendLatched = netReadSend(sio, sio->mode);
 	GbaNetLinkSendAck(emu->netLink, emu->netPendingSeq,
-			emu->netSendLatched, atomic_load(&emu->frameCount));
+			emu->netSendLatched, netRelFrame(emu));
 	atomic_fetch_add(&emu->netXfers, 1);
 }
 
@@ -870,36 +880,13 @@ static void netPumpGuest(GbaEmu* emu) {
 	mTimingSchedule(&sio->p->timing, &sio->completeEvent, when);
 }
 
-// §5a frame-drift bound: don't start a new frame while more than AHEAD_LIMIT
-// frames ahead of the peer's last-reported frame. Symmetric; the fast side paces
-// itself to the slow one. Never stalls on a link that isn't ready.
-static void netDriftThrottle(GbaEmu* emu) {
-	if (!atomic_load(&emu->netAttached) || !emu->netLink) {
-		return;
-	}
-	struct GBASIO* sio = emu->netSio.p;
-	while (atomic_load(&emu->runState) == RS_RUNNING) {
-		if (GbaNetLinkState(emu->netLink) != GBA_NET_READY) {
-			break;
-		}
-		// Never park the guest while it owes the host an exchange: a TRANSFER is
-		// waiting, or one is mid-completion (completeEvent still scheduled). The
-		// host blocks on that ACK, so parking here would freeze its frame — and
-		// thus our peer frame — and we'd never wake. Transfer servicing always
-		// wins over the drift bound; the bound only governs the idle gaps.
-		if (emu->netRole == 1 && (GbaNetLinkHasPending(emu->netLink) ||
-				(sio && mTimingIsScheduled(&sio->p->timing, &sio->completeEvent)))) {
-			break;
-		}
-		uint32_t mine = atomic_load(&emu->frameCount);
-		uint32_t peer = GbaNetLinkPeerFrame(emu->netLink);
-		if ((int32_t) (mine - peer) <= GBA_NET_AHEAD_LIMIT) {
-			break;
-		}
-		struct timespec ts = { 0, 2 * 1000000L };
-		nanosleep(&ts, NULL);
-	}
-}
+// (Removed: §5a frame-drift throttle. It compared ABSOLUTE frame counters, which
+// are unrelated between two phones that ran independently before linking — the
+// host would read itself as thousands of frames "ahead" of a freshly-joined guest
+// and park for minutes. The cycle-exact lockstep (§5) supersedes it: the guest is
+// paced to the host's cycle grants through the offset anchored at the first
+// transfer — properly synchronized — and the host is paced by blocking on each
+// transfer's ACK, so neither can outrun the other.)
 
 // Attach/detach the net SIO driver on this (the emu's own) thread.
 static void netService(GbaEmu* emu) {
@@ -911,6 +898,7 @@ static void netService(GbaEmu* emu) {
 	if (op == 1) {
 		emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, &emu->netSio);
 		atomic_store(&emu->linkPlayerId, emu->netRole);
+		emu->netFrameBase = atomic_load(&emu->frameCount); // §5a: frames sent relative to here
 		atomic_store(&emu->netAttached, 1);
 	} else {
 		emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, NULL);
@@ -1121,9 +1109,8 @@ static void* emuThreadMain(void* arg) {
 		linkService(emu);
 #ifndef _WIN32
 		netService(emu);      // network link attach/detach (v2.0 M2)
-		netDriftThrottle(emu); // §5a: pace to the peer before starting a frame
 		if (atomic_load(&emu->runState) != RS_RUNNING) {
-			continue; // a detach/stop landed while throttling
+			continue; // a detach/stop landed
 		}
 #endif
 
@@ -1154,7 +1141,7 @@ static void* emuThreadMain(void* arg) {
 			// Piggyback our frame on keep-alives too, for the §5a drift bound, and
 			// our cycle for the §5 idle-gap grants (so the peer can keep advancing
 			// between SIO bursts).
-			GbaNetLinkSetFrame(emu->netLink, atomic_load(&emu->frameCount));
+			GbaNetLinkSetFrame(emu->netLink, netRelFrame(emu));
 			if (emu->netSio.p) {
 				GbaNetLinkSetCycle(emu->netLink,
 						(uint32_t) mTimingCurrentTime(&emu->netSio.p->p->timing));
