@@ -28,6 +28,7 @@ import 'state_slots_sheet.dart';
 import 'video.dart';
 import 'wifi_lock.dart';
 import 'wifi_discovery.dart';
+import '../emulator/save_backup.dart';
 
 class EmulatorScreen extends StatefulWidget {
   const EmulatorScreen({
@@ -688,6 +689,32 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   Future<void> _startNetLink(String host, bool isHost, {int? port}) async {
     final core = _gbaCore;
     if (core == null) return;
+    // M4 safety: cheats can desync a link and corrupt a trade/battle — warn first.
+    if ((_cheats?.active.isNotEmpty ?? false) && mounted) {
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Cheats are on'),
+          content: const Text(
+              'Active cheats can desync a Wi-Fi link and corrupt a trade or '
+              'battle. For a safe session, turn them off first.'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, true), child: const Text('Link anyway')),
+          ],
+        ),
+      );
+      if (go != true) return;
+    }
+    // M4 safety: snapshot the battery save before the session so an interrupted
+    // trade can be rolled back (restore via the game's "Restore save backup").
+    try {
+      final store = await SaveBackupStore.open();
+      await store.backup(widget.game.id, widget.game.save,
+          label: 'before Wi-Fi link session');
+    } catch (_) {/* best effort — never block linking on a backup hiccup */}
     final p = port ?? _netPort;
     await _wifi.acquire();
     if (!core.linkNet(host, p, isHost: isHost)) {
@@ -715,13 +742,41 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         return;
       }
       final st = c.netState;
+      if (st == NetLinkState.lost && _netState != NetLinkState.lost) {
+        _onLinkLost(); // M4: surface a proper "Connection lost" dialog
+        return;
+      }
       if (st != _netState) {
         if (st == NetLinkState.ready) _toast('Link connected');
         if (st == NetLinkState.rejected) _toast('Link rejected (version/role mismatch)');
-        if (st == NetLinkState.lost) _toast('Link lost');
       }
       setState(() => _netState = st); // also refreshes the live speed readout
     });
+  }
+
+  // M4: the Wi-Fi link dropped mid-session. Tell the player clearly and point them
+  // at the pre-session save backup in case a trade was interrupted, then tear the
+  // dead link down.
+  Future<void> _onLinkLost() async {
+    _netPoll?.cancel();
+    _netPoll = null;
+    if (mounted) setState(() => _netState = NetLinkState.lost);
+    if (mounted) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Connection lost'),
+          content: const Text(
+              'The Wi-Fi link dropped. If a trade was in progress it may not have '
+              'completed — your save was backed up before the session, so you can '
+              'roll it back from the game’s “Restore save backup” menu if needed.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+          ],
+        ),
+      );
+    }
+    await _stopNetLink();
   }
 
   Future<void> _stopNetLink() async {

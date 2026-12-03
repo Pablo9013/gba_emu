@@ -10,6 +10,7 @@ import 'cloud/cloud_manager.dart';
 import 'cloud/cloud_sync.dart' show ConflictChoice;
 import 'emulator/game_library.dart';
 import 'emulator/gba_core.dart';
+import 'emulator/save_backup.dart';
 import 'emulator/save_states.dart';
 import 'input/controller_mappings.dart';
 import 'ui/cloud_dialogs.dart';
@@ -346,6 +347,62 @@ class _LibraryScreenState extends State<LibraryScreen> {
     } catch (_) {
       if (mounted) _snack('Could not import that save file');
     }
+  }
+
+  // M4: restore a battery save from a backup (made before each link session).
+  // Safe here — the game isn't running against the save from the library.
+  Future<void> _restoreBackup(GameFiles game) async {
+    final store = await SaveBackupStore.open();
+    final backups = await store.list(game.id);
+    if (!mounted) return;
+    if (backups.isEmpty) {
+      _snack('No save backups yet for “${game.name}”. One is made before each link session.');
+      return;
+    }
+    final chosen = await showModalBottomSheet<SaveBackup>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+              child: Text('Restore save backup — ${game.name}',
+                  style: Theme.of(ctx).textTheme.titleMedium),
+            ),
+            for (final b in backups)
+              ListTile(
+                leading: const Icon(Icons.restore_outlined),
+                title: Text(_fmtBackupTime(b.createdAt)),
+                subtitle: b.label.isEmpty ? null : Text(b.label),
+                onTap: () => Navigator.pop(ctx, b),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    final ok = await _confirm(
+      'Restore this backup?',
+      'This replaces the current battery save for “${game.name}” with the backup '
+      'from ${_fmtBackupTime(chosen.createdAt)}. The game will restart from the title screen.',
+      'Restore',
+    );
+    if (!ok) return;
+    try {
+      await store.restore(chosen, game.save);
+      if (!mounted) return;
+      _play(game, resume: false); // boot fresh so the restored battery save loads
+    } catch (_) {
+      if (mounted) _snack('Could not restore that backup');
+    }
+  }
+
+  static String _fmtBackupTime(DateTime t) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${t.year}-${two(t.month)}-${two(t.day)} ${two(t.hour)}:${two(t.minute)}';
   }
 
   Future<bool> _confirm(String title, String body, String confirmLabel) async {
@@ -890,6 +947,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 _exportSave(game);
               case 'import':
                 _importSave(game);
+              case 'restore':
+                _restoreBackup(game);
               case 'patch':
                 _applyPatch(game);
               case 'delete':
@@ -909,6 +968,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
             const PopupMenuItem(value: 'rename', child: _MenuRow(Icons.drive_file_rename_outline, 'Rename')),
             const PopupMenuItem(value: 'export', child: _MenuRow(Icons.upload_file_outlined, 'Export save')),
             const PopupMenuItem(value: 'import', child: _MenuRow(Icons.download_outlined, 'Import save')),
+            const PopupMenuItem(value: 'restore', child: _MenuRow(Icons.restore_outlined, 'Restore save backup…')),
             const PopupMenuItem(value: 'patch', child: _MenuRow(Icons.auto_fix_high_outlined, 'Apply patch (IPS/UPS/BPS)…')),
             const PopupMenuDivider(),
             const PopupMenuItem(value: 'delete', child: _MenuRow(Icons.delete_outline, 'Delete')),
