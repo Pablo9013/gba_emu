@@ -757,16 +757,24 @@ static bool netDrvStart(struct GBASIODriver* d) {
 	return true;
 }
 
+// Guest: the scheduled completion fires at the cycle mapped from the host's
+// transfer (§5), so our send register now holds exactly the word our ROM meant
+// for THIS transfer. Sample it here (not at poll time) and reply — the cycle-exact
+// ACK. Called from EVERY finish* so Normal 8/32 transfers get ACK'd too, not just
+// Multiplayer; otherwise the host blocks on WaitAck forever and both sides wedge
+// (the Cable Club's connect handshake uses Normal mode before the Multiplayer
+// trade, so skipping it froze the guest the instant it linked).
+static void netGuestSampleAck(GbaEmu* emu, struct GBASIO* sio) {
+	emu->netSendLatched = netReadSend(sio, sio->mode);
+	GbaNetLinkSendAck(emu->netLink, emu->netPendingSeq,
+			emu->netSendLatched, atomic_load(&emu->frameCount));
+	atomic_fetch_add(&emu->netXfers, 1);
+}
+
 static void netDrvFinishMulti(struct GBASIODriver* d, uint16_t data[4]) {
 	GbaEmu* emu = EMU_FROM(d, netSio);
-	// Guest: this fires at the scheduled cycle mapped from the host's transfer, so
-	// SIOMLT_SEND now holds exactly the word our ROM meant for THIS transfer (§5).
-	// Sample it here (not at poll time) and reply — that is the cycle-exact ACK.
 	if (emu->netRole == 1) {
-		emu->netSendLatched = netReadSend(d->p, GBA_SIO_MULTI);
-		GbaNetLinkSendAck(emu->netLink, emu->netPendingSeq,
-				emu->netSendLatched, atomic_load(&emu->frameCount));
-		atomic_fetch_add(&emu->netXfers, 1);
+		netGuestSampleAck(emu, d->p);
 	}
 	uint16_t me = (uint16_t) emu->netSendLatched;
 	uint16_t peer = (uint16_t) emu->netRecvData;
@@ -777,10 +785,18 @@ static void netDrvFinishMulti(struct GBASIODriver* d, uint16_t data[4]) {
 	data[3] = 0xFFFF;
 }
 static uint8_t netDrvFinishN8(struct GBASIODriver* d) {
-	return (uint8_t) EMU_FROM(d, netSio)->netRecvData;
+	GbaEmu* emu = EMU_FROM(d, netSio);
+	if (emu->netRole == 1) {
+		netGuestSampleAck(emu, d->p);
+	}
+	return (uint8_t) emu->netRecvData; // slave receives the master's word
 }
 static uint32_t netDrvFinishN32(struct GBASIODriver* d) {
-	return EMU_FROM(d, netSio)->netRecvData;
+	GbaEmu* emu = EMU_FROM(d, netSio);
+	if (emu->netRole == 1) {
+		netGuestSampleAck(emu, d->p);
+	}
+	return emu->netRecvData;
 }
 
 static void netGrantEventCb(struct mTiming* t, void* context, uint32_t late);

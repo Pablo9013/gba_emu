@@ -338,6 +338,54 @@ static void run_disconnect_test(const char* rom, const char* workdir) {
 	teardown_linked(a, b, &px);
 }
 
+// --- Normal (8/32) mode: the guest must ACK these too ------------------------
+// Multiplayer isn't the only SIO mode: a Pokémon Cable Club runs a Normal-mode
+// handshake before the Multiplayer trade. The guest must reply to Normal
+// transfers as well, or the host blocks on WaitAck forever and both sides freeze
+// (this is what wedged the guest the instant it linked on-device). Loads the
+// n32 owner ROM on the host and the n32 child ROM on the guest and asserts the
+// host keeps clocking transfers with the link alive.
+
+static void run_net_normal_test(const char* workdir) {
+	char owner[1024], child[1024], sa[1024], sb[1024];
+	snprintf(owner, sizeof(owner), "%s/n32owner.gba", workdir);
+	snprintf(child, sizeof(child), "%s/n32child.gba", workdir);
+	FILE* f = fopen(owner, "rb");
+	if (!f) { return; } // ROMs not generated: skip (keeps older run commands working)
+	fclose(f);
+	printf("--- Normal-32 link: guest must ACK Normal transfers too ---\n");
+	snprintf(sa, sizeof(sa), "%s/n32_A.sav", workdir);
+	snprintf(sb, sizeof(sb), "%s/n32_B.sav", workdir);
+	GbaEmu* a = start_rom(owner, sa);
+	GbaEmu* b = start_rom(child, sb);
+	if (!a || !b) { CHECK(0, "create + start n32 cores"); return; }
+	struct Proxy px;
+	CHECK(gba_link_net_create(a, 1, "127.0.0.1", HOST_PORT) == GBA_OK, "host link (n32 owner)");
+	proxy_start(&px, 5, 0);
+	sleep_ms(50);
+	CHECK(gba_link_net_create(b, 0, "127.0.0.1", PROXY_PORT) == GBA_OK, "guest link (n32 child)");
+	int ready = wait_both_ready(a, b, 5000);
+	CHECK(ready, "both reach READY");
+	if (ready) {
+		uint32_t fc0 = gba_frame_count(a);
+		sleep_ms(2000); // owner clocks Normal-32 transfers the guest must ACK
+		uint32_t df = gba_frame_count(a) - fc0;
+		uint32_t xfers = gba_link_net_transfers(a);
+		printf("       host +%u frames over 2s; link A=%d B=%d; transfers=%u\n",
+				df, gba_link_net_state(a), gba_link_net_state(b), xfers);
+		// The transfer count is the time-independent proof: each one means the host's
+		// WaitAck returned, i.e. the guest ACK'd it. Before the fix the first Normal
+		// transfer is never ACK'd — the host parks in WaitAck and this stays ~0.
+		CHECK(gba_link_net_state(a) == 1, "link stays READY through Normal-mode traffic");
+		CHECK(xfers > 20, "host keeps clocking + the guest ACKs Normal transfers (not stalled)");
+	}
+	gba_link_net_destroy(a);
+	gba_link_net_destroy(b);
+	proxy_stop(&px);
+	gba_destroy(a);
+	gba_destroy(b);
+}
+
 // --- reset-while-linked must not wedge the game ------------------------------
 // A game reset (or save-state load) can't carry a live link: the reloaded game
 // re-enters a stale SIO handshake and hangs forever (no cable-timeout in the
@@ -528,6 +576,7 @@ int main(int argc, char** argv) {
 	run_net_multi(argv[1], argv[2], 25, 5);  // RTT ~50ms + jitter
 	run_drift_test(argv[1], argv[2]);
 	run_disconnect_test(argv[1], argv[2]);
+	run_net_normal_test(argv[2]); // n32 owner/child ROMs in the workdir, if present
 	run_reset_teardown_test(argv[1], argv[2]);
 	if (argc >= 4) { // plain (non-linking) ROM provided: exercise the ping engine
 		run_ping_test(argv[3], argv[2], 5);

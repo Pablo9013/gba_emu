@@ -339,6 +339,7 @@ static bool handle_msg(GbaNetLink* link, const uint8_t* buf, size_t len) {
 			link->inbox[link->inTail] = t;
 			link->inTail = next;
 		}
+		pthread_cond_broadcast(&link->grantCv); // wake a guest parked at a grant boundary
 		pthread_mutex_unlock(&link->mtx);
 		return true;
 	}
@@ -630,8 +631,12 @@ void GbaNetLinkWaitGrant(GbaNetLink* link, uint32_t beyond, int timeoutMs) {
 	deadline.tv_sec += timeoutMs / 1000 + deadline.tv_nsec / 1000000000L;
 	deadline.tv_nsec %= 1000000000L;
 	pthread_mutex_lock(&link->mtx);
-	// Wrap-aware: wait until a grant lands strictly after `beyond`.
+	// Wrap-aware: wait until a grant lands strictly after `beyond`. Also return the
+	// instant a TRANSFER is pending so the guest never parks while it owes the host
+	// an ACK — that would be a mutual deadlock (host blocked on the ACK, its cycle
+	// clock frozen, so no grant ever advances to wake us).
 	while ((int32_t) (atomic_load(&link->peerGrant) - beyond) <= 0 &&
+			link->inHead == link->inTail &&
 			atomic_load(&link->state) == GBA_NET_READY &&
 			!atomic_load(&link->stopping)) {
 		if (pthread_cond_timedwait(&link->grantCv, &link->mtx, &deadline) == ETIMEDOUT) {
