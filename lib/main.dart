@@ -624,7 +624,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
               child: CircleButton(
                   key: const Key('linkTwoGames'),
                   icon: Icons.cable,
-                  tooltip: 'Link two games',
+                  tooltip: 'Link two games on this phone (full speed)',
                   onPressed: () => _linkTwoGames()),
             ),
           CircleButton(

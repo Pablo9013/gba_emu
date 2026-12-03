@@ -481,11 +481,12 @@ class _EmulatorScreenState extends State<EmulatorScreen>
               ListTile(
                 leading: Icon(_netActive ? Icons.link_off : Icons.wifi_tethering),
                 title: Text(_netActive
-                    ? 'Network link: disconnect'
-                    : 'Network link (debug)'),
+                    ? 'Link over Wi-Fi: disconnect'
+                    : 'Link over Wi-Fi · Experimental'),
                 subtitle: Text(_netActive
                     ? _netStatusText()
-                    : 'Host or join another phone over Wi-Fi'),
+                    : 'Play with another phone over Wi-Fi. Experimental — runs '
+                        'slower than a local two-game link.'),
                 onTap: () {
                   Navigator.pop(context);
                   if (_netActive) {
@@ -793,7 +794,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         child: Row(mainAxisSize: MainAxisSize.min, children: [
           Icon(Icons.circle, size: 10, color: color),
           const SizedBox(width: 6),
-          Text('Link: ${_netStatusText()}',
+          Text('Wi-Fi link (exp): ${_netStatusText()}',
               style: const TextStyle(
                   color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
         ]),
