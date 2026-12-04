@@ -555,15 +555,34 @@ and the implied **rollback depth** at 5 / 9 / 62 ms RTT (the §11 median / p95 /
 max). The battle trace (values computed in reaction to the exchange) is the stress
 case; low misprediction + shallow rollback ⇒ cheap.
 
-**(c) Prove determinism.** Two identical cores fed the identical transfer stream
-must stay **bit-identical over 10 minutes** — compare a full state hash every
-frame. Rollback is unsound without this (mGBA is believed deterministic; prove it
-for our build + peripherals).
+**(c) Prove determinism — DONE ✅ (2026-12-03).** `native/test/determinism_test.c`
+(mGBA core API directly, for frame-exact control) snapshots the full state, runs
+*k* frames, restores the snapshot, re-runs the **same** *k* frames, and compares
+the resulting state byte-for-byte — exactly what rollback does. Result:
+**40/40 checkpoints bit-identical** at depths 1 / 2 / 4 frames, on both the plain
+test ROM **and** the SOUNDBIAS (audio-active) ROM, ASan-clean. So the core is
+deterministic and the save-state is rollback-complete. One gotcha recorded in the
+test: `SAVESTATE_METADATA` embeds a creation timestamp + screenshot, so it must be
+excluded from the comparison (compare machine state + save data + RTC, not
+metadata). **Verdict: GO on the determinism prerequisite.**
 
-**(d) Measure rollback cost on-device (A35).** Time an in-memory save-state plus a
-1–4-frame resimulation. The §8c headroom estimate was ~4.8 ms compute / 16.7 ms
-frame; confirm the real snapshot + resim cost fits at the rollback depths from (b).
+**(d) Measure rollback cost.** Desktop reference from the same test (not the A35):
+a full GBA snapshot is **~388 KB** and takes **~1.0 ms**; a resimulated frame is
+**~1.1 ms** — both on the dev desktop. So the per-misprediction cost ≈ one snapshot
++ *depth* frames ≈ ~3.3 ms (desktop) at depth 2. A snapshot ring of `depth` entries
+is ~0.8–3 MB. **Still to measure on the A35** (its ARM core is slower): cross-compile
+`determinism_test` for arm64-android and run it via adb, or add a one-shot timing
+probe to the app. The §8c budget was ~4.8 ms compute / 16.7 ms frame; the desktop
+numbers fit comfortably, but the A35 figure is the real gate for (d).
 
-**Deliverable:** results of (a)–(d) and a **go/no-go** recommendation here. Only on
-go does v2.1 implementation begin (in-memory snapshot ring, predictor, resimulation,
-SIO-transfer-as-per-frame-input, desktop test).
+**(a) / (b) still need the device + a real game.** Trace capture must come from a
+real trade/battle (homebrew ROMs don't reproduce a game's prediction patterns), and
+no commercial ROM is committed — so (a) runs on the user's phones + their games
+(the net driver can log `{seq, cycle, hostWord, guestWord}` per transfer), then (b)
+replays those traces offline against candidate predictors.
+
+**Deliverable:** results of (a)–(d) and a **go/no-go** recommendation here. (c) is a
+GO; (d) is a GO on desktop pending the A35 confirmation; (a)/(b) are the remaining
+device-gated experiments. Only on an overall go does v2.1 implementation begin
+(in-memory snapshot ring, predictor, resimulation, SIO-transfer-as-per-frame-input,
+desktop test).

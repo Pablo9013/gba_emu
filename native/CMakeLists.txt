@@ -110,6 +110,13 @@ if(GBA_BRIDGE_TESTS)
 	target_link_libraries(bridge_timing_test PRIVATE gbabridge Threads::Threads)
 	add_executable(link_test test/link_test.c)
 	target_link_libraries(link_test PRIVATE gbabridge Threads::Threads)
+	# v2.1 rollback feasibility: snapshot+resim determinism (uses the mGBA core API
+	# directly, so it needs mgba's headers + link, unlike the bridge-API tests).
+	add_executable(determinism_test test/determinism_test.c)
+	target_include_directories(determinism_test PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(determinism_test PRIVATE ${MGBA_DEFINES})
+	target_link_libraries(determinism_test PRIVATE mgba gbabridge Threads::Threads)
 	if(NOT WIN32)
 		add_executable(net_link_test test/net_link_test.c)
 		target_link_libraries(net_link_test PRIVATE gbabridge Threads::Threads)
