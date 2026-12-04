@@ -575,9 +575,9 @@ at predict time), *best-of-both* (oracle: right if either would be — an achiev
 the desktop cost reference below (~1 ms snapshot + ~1.1 ms/resim ⇒ ~2 ms per
 depth-1 rollback) that's ~0.36 ms average overhead per 16.7 ms frame (~2 %); the
 trade is ~0.08 ms (~0.5 %). **Verdict: GO on the predictor prerequisite** — the
-mirror-local predictor keeps rollback rare even in battle. The remaining unknown is
-whether a snapshot+resim is still ~2 ms on the **A35** (step d), which is now the
-sole gate.
+mirror-local predictor keeps rollback rare even in battle. The remaining unknown was
+whether a snapshot+resim is still ~2 ms on the **A35** (step d) — now measured at
+**2.04 ms**, so the gate is cleared.
 
 **(c) Prove determinism — DONE ✅ (2026-12-03).** `native/test/determinism_test.c`
 (mGBA core API directly, for frame-exact control) snapshots the full state, runs
@@ -590,23 +590,42 @@ test: `SAVESTATE_METADATA` embeds a creation timestamp + screenshot, so it must 
 excluded from the comparison (compare machine state + save data + RTC, not
 metadata). **Verdict: GO on the determinism prerequisite.**
 
-**(d) Measure rollback cost.** Desktop reference from the same test (not the A35):
-a full GBA snapshot is **~388 KB** and takes **~1.0 ms**; a resimulated frame is
-**~1.1 ms** — both on the dev desktop. So the per-misprediction cost ≈ one snapshot
-+ *depth* frames ≈ ~3.3 ms (desktop) at depth 2. A snapshot ring of `depth` entries
-is ~0.8–3 MB. **Still to measure on the A35** (its ARM core is slower): cross-compile
-`determinism_test` for arm64-android and run it via adb, or add a one-shot timing
-probe to the app. The §8c budget was ~4.8 ms compute / 16.7 ms frame; the desktop
-numbers fit comfortably, but the A35 figure is the real gate for (d).
+**(d) Measure rollback cost — DONE ✅ (2026-12-04).** Ran the in-app **Rollback
+timing probe** (⚙ menu → `GBA_CMD_ROLLBACK_PROBE`: snapshots, times 30 snaps + 16
+`runFrame`s, then load-state restores — non-destructive) on the real gate device, a
+**Samsung Galaxy A35 (SM-A356E, Cortex-A55 "a35x")**, in the FireRed link room:
 
-**(a) / (b) still need the device + a real game.** Trace capture must come from a
-real trade/battle (homebrew ROMs don't reproduce a game's prediction patterns), and
-no commercial ROM is committed — so (a) runs on the user's phones + their games
-(the net driver can log `{seq, cycle, hostWord, guestWord}` per transfer), then (b)
-replays those traces offline against candidate predictors.
+| | desktop ref | **A35 (gate)** |
+|---|---|---|
+| snapshot size | ~388 KB | **516 KB** (128 KB flash save + state) |
+| snapshot time | ~1.0 ms | **0.21 ms** |
+| resim / frame | ~1.1 ms | **1.83 ms** |
+| cost / mispredict @ depth 1 | ~2 ms | **2.04 ms** |
+| @ depth 2 / 3 / 4 | — | **3.86 / 5.69 / 7.51 ms** |
 
-**Deliverable:** results of (a)–(d) and a **go/no-go** recommendation here. (c) is a
-GO; (d) is a GO on desktop pending the A35 confirmation; (a)/(b) are the remaining
-device-gated experiments. Only on an overall go does v2.1 implementation begin
-(in-memory snapshot ring, predictor, resimulation, SIO-transfer-as-per-frame-input,
-desktop test).
+The A35 runs a GBA frame in **1.83 ms** (≈9× real-time headroom in a 16.7 ms
+budget), and its snapshot is actually *faster* than the desktop VFile path. Even the
+deepest rollback we'd see (depth ≈4 at the §11 p-max 62 ms RTT) costs 7.51 ms — so a
+frame that both runs *and* rolls back worst-case is 1.83 + 7.51 ≈ **9.3 ms, under
+budget**. A depth-4 snapshot ring is ~2 MB. (Probe run with the Wi-Fi link
+**disconnected first** — otherwise the 16 timed `runFrame`s block on lockstep SIO
+and measure network latency, not CPU; the link room still gives representative
+memory/IO state.)
+
+**(a) / (b) done on device + real game.** Trace capture came from a real FireRed
+trade/battle (no commercial ROM committed); see (a)/(b) above.
+
+**Deliverable — overall verdict: GO ✅ (2026-12-04).** All four parts pass:
+- **(a)** real idle/trade/battle traces captured;
+- **(b)** mirror-local predictor → rollback on only ~3.7 % (trade) / ~17.8 %
+  (battle) of frames;
+- **(c)** snapshot+resim is bit-identical (deterministic, rollback-complete);
+- **(d)** A35 depth-1 rollback = 2.04 ms, and even depth-4 battle frames stay under
+  the 16.7 ms budget.
+
+Combined worst case (battle, every mispredict at depth 4): 0.178 × 7.51 ≈ **1.3 ms
+average overhead/frame (~8 %)**; typical (trade, depth 1): ~0.08 ms. Rollback is
+feasible on the gate device with comfortable margin. **v2.1 implementation may now
+begin**: in-memory snapshot ring, mirror-local predictor (+ adaptive fallback),
+resimulation, SIO-transfer-as-per-frame-input, desktop test — built behind the
+existing cadence (milestones, tag, stop/report).
