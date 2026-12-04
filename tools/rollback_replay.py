@@ -103,8 +103,103 @@ def analyze(path, label):
     print(f"  top remote values: {[(hex(v), c) for v, c in top]}")
 
 
+# --- M0: combined value+timing rollback model --------------------------------
+# Rollback resims whole FRAMES (snapshot/runFrame are per-frame), so the per-frame
+# trigger rate is what drives cost. A frame triggers a rollback if, vs prediction,
+# EITHER a transfer's remote word was wrong (value) OR the frame's transfer schedule
+# was wrong (timing). Predictors (both implementable with the host's §5 per-transfer
+# cycle stamps as ground truth):
+#   value  = mirror-local: remote word == our own word this transfer.
+#   timing = repeat-last-frame: this frame's (count, active/idle gap signature)
+#            equals the previous frame's. Count differing => a different number of
+#            SIO events resimulated => divergent state => rollback, regardless of
+#            the words involved.
+# A35 per-rollback cost at depth d (frames resimulated), measured in §12(d):
+A35_COST_MS = {1: 2.04, 2: 3.86, 3: 5.69, 4: 7.51}
+A35_FRAME_MS = 1.83          # one resim frame on the A35
+BUDGET_MS = 16.74            # 1/59.73 s
+# Confirmation lag L (frames) by RTT (§11 median / p95 / max). A rollback resims ~L
+# frames, so depth == L for an isolated mispredict.
+RTT_FRAMES = {"5ms (median)": 1, "9ms (p95)": 1, "62ms (max)": 4}
+
+
+def analyze_m0(path, label):
+    rows = load(path)
+    n = len(rows)
+    if n < 2:
+        print(f"\n{label}: too short"); return
+    cyc = [r[0] for r in rows]
+    w0 = [r[2] for r in rows]
+    w1 = [r[3] for r in rows]
+    wgaps = [((cyc[i] - cyc[i - 1]) % WRAP) for i in range(1, n)]
+
+    # group transfers into frames
+    cum, frame_of = 0, [0]
+    for g in wgaps:
+        cum += g
+        frame_of.append(int(cum // FRAME))
+    nf = frame_of[-1] + 1
+
+    # per-frame transfer list + intra-frame gap signature (active '.' / idle 'I')
+    val_wrong = [False] * nf          # value mispredict in this frame
+    sig = [[] for _ in range(nf)]     # list of gap-regime chars (prev-gap based)
+    cnt = [0] * nf
+    for i in range(n):
+        f = frame_of[i]
+        cnt[f] += 1
+        if w1[i] != w0[i]:            # mirror-local value mispredict
+            val_wrong[f] = True
+        if i > 0:
+            sig[f].append('.' if wgaps[i - 1] < 60000 else 'I')
+    fsig = [(cnt[f], ''.join(sig[f])) for f in range(nf)]
+
+    # timing mispredict: schedule != previous frame's schedule
+    tim_wrong = [False] * nf
+    for f in range(1, nf):
+        if fsig[f] != fsig[f - 1]:
+            tim_wrong[f] = True
+
+    combined = [val_wrong[f] or tim_wrong[f] for f in range(nf)]
+    rv = 100 * sum(val_wrong) / nf
+    rt = 100 * sum(tim_wrong) / nf
+    rc = 100 * sum(combined) / nf
+
+    print(f"\n{'=' * 66}\n{label}  ({nf} frames, {n} transfers)\n{'=' * 66}")
+    print(f"  value-only (mirror-local)        : {rv:5.2f}% of frames")
+    print(f"  timing-only (repeat-last-frame)  : {rt:5.2f}% of frames")
+    print(f"  COMBINED value+timing            : {rc:5.2f}% of frames")
+
+    # consecutive-mispredict run lengths (burstiness of rollbacks)
+    runl, cur = [], 0
+    for f in range(nf):
+        if combined[f]:
+            cur += 1
+        elif cur:
+            runl.append(cur); cur = 0
+    if cur:
+        runl.append(cur)
+    if runl:
+        rl = sorted(runl)
+        print(f"  rollback bursts: count={len(rl)} mean={statistics.mean(rl):.1f} "
+              f"median={rl[len(rl)//2]} p95={rl[int(len(rl)*0.95)]} max={rl[-1]}")
+
+    # A35 overhead at each RTT (depth == L; each mispredict frame = one L-deep rollback)
+    print("  A35 cost (depth=L per rollback):")
+    for rtt, L in RTT_FRAMES.items():
+        cost = A35_COST_MS[L]
+        avg = rc / 100 * cost
+        peak = A35_FRAME_MS + cost
+        pct = 100 * avg / BUDGET_MS
+        verdict = "OK" if peak < BUDGET_MS and pct < 50 else "TIGHT"
+        print(f"    RTT {rtt:<12} depth {L}: avg +{avg:4.2f} ms/frame "
+              f"({pct:4.1f}% of budget), worst frame {peak:4.2f} ms  [{verdict}]")
+
+
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        sys.exit("usage: python tools/rollback_replay.py <trace.csv> [more.csv ...]")
-    for p in sys.argv[1:]:
-        analyze(p, p)
+        sys.exit("usage: python tools/rollback_replay.py [--m0] <trace.csv> [more ...]")
+    args = sys.argv[1:]
+    m0 = '--m0' in args
+    files = [a for a in args if a != '--m0']
+    for p in files:
+        (analyze_m0 if m0 else analyze)(p, p)

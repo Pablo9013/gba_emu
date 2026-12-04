@@ -715,3 +715,39 @@ transfer**, not a per-frame input.
 - **M4 — de-experimental + release.** Only if M3 passes both scenarios: drop the
   Experimental label, update README, tag `v2.1.0`. Otherwise it stays Experimental
   and we document the residuals.
+
+### 13.4 M0 results — combined value+timing rollback (DONE ✅, 2026-12-04)
+
+`tools/rollback_replay.py --m0` models the per-frame rollback trigger as *value*
+(mirror-local) **OR** *timing* (repeat-last-frame schedule: transfer count + the
+active/idle intra-frame gap signature; a count mismatch = a different number of SIO
+events resimulated = divergent state = rollback). Rollback resims whole frames, so
+per-frame rate drives cost; depth == the RTT confirmation lag L (an isolated
+mispredict resims ~L frames).
+
+**Correction to §13.0's alarm:** at the *frame* granularity, timing is a steady
+rhythm, not chaos — almost every frame is **9 transfers** (8–9 tight ~19,222 cy
+slots + one ~127,000 cy inter-frame gap ≈ one 280,896 cy frame). The earlier
+"~98 % of frames surprised" was an artifact of comparing every gap to one global
+cadence; the long gap is regular and once-per-frame. So timing adds only a little
+over value-only:
+
+| scenario | value-only | timing-only | **combined** | A35 @ depth 1 (5–9 ms RTT) | A35 @ depth 4 (62 ms RTT) |
+|---|---|---|---|---|---|
+| idle | 0.0 % | 21.6 % | **21.6 %** | +0.44 ms/fr (2.6 %) | +1.62 ms/fr (9.7 %) |
+| trade | 3.7 % | 1.4 % | **5.0 %** | +0.10 ms/fr (0.6 %) | +0.38 ms/fr (2.3 %) |
+| battle | 17.8 % | 4.9 % | **20.4 %** | +0.42 ms/fr (2.5 %) | +1.53 ms/fr (9.2 %) |
+
+Worst single frame (run + deepest rollback) = 1.83 + 7.51 = **9.34 ms < 16.74 ms
+budget** in every scenario/RTT. Rollback bursts (consecutive mispredicted frames)
+are mostly short (median 2–3), but battle has a **max 92-frame burst** (~1.5 s) —
+sustained full rollback, still real-time per frame, and exactly the window the M2
+adaptive fallback is meant to detect and ride out. (Idle's 21.6 % is count flicker
+between 8/9/10 transfers while standing still; irrelevant to full-speed play and
+still within budget.)
+
+**M0 gate: GO.** Combined value+timing fits the A35 budget with comfortable margin
+at all tested RTTs — no predictor redesign needed. Timing prediction is real but
+cheap because the rhythm is per-frame-stable, and the host's §5 cycle stamps give
+the guest ground truth to confirm against. Cleared to proceed to **M1** on
+"continue".
