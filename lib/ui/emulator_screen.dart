@@ -10,6 +10,9 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 
 import '../emulator/cheats.dart';
 import '../emulator/game_library.dart';
@@ -119,6 +122,11 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   bool _netActive = false;
   static const int _netPort = 47821;
   GbaCore? get _gbaCore => _core is GbaCore ? _core as GbaCore : null;
+
+  // v2.1 rollback study: recording every link transfer to a CSV for offline
+  // analysis. Null path = not recording.
+  String? _tracePath;
+  bool get _tracing => _tracePath != null;
 
   @override
   void initState() {
@@ -499,6 +507,39 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                   }
                 },
               ),
+            // v2.1 rollback study tooling (debug). The trace toggle only makes
+            // sense while a link is live (that's when transfers happen); the
+            // timing probe just needs a running core.
+            if (_gbaCore != null && _netActive)
+              SwitchListTile(
+                secondary: Icon(_tracing ? Icons.fiber_manual_record : Icons.fiber_manual_record_outlined,
+                    color: _tracing ? Colors.red : null),
+                title: const Text('Record link trace'),
+                subtitle: Text(_tracing
+                    ? 'Recording — ${_gbaCore!.netTraceCount} transfers. Turn off to export.'
+                    : 'Log every link transfer to a file for the rollback study.'),
+                value: _tracing,
+                onChanged: (on) async {
+                  if (on) {
+                    await _startTrace();
+                  } else {
+                    Navigator.pop(context);
+                    await _stopTraceAndShare();
+                    return;
+                  }
+                  setSheet(() {});
+                },
+              ),
+            if (_gbaCore != null)
+              ListTile(
+                leading: const Icon(Icons.speed),
+                title: const Text('Rollback timing probe'),
+                subtitle: const Text('Measure snapshot size/time + resim cost on this device'),
+                onTap: () {
+                  Navigator.pop(context);
+                  _runRollbackProbe();
+                },
+              ),
             ListTile(
               leading: const Icon(Icons.restart_alt),
               title: const Text('Reset game'),
@@ -782,6 +823,11 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   Future<void> _stopNetLink() async {
     _netPoll?.cancel();
     _netPoll = null;
+    // v2.1: flush+close any trace before the driver detaches (no transfers after).
+    if (_tracing) {
+      _gbaCore?.netTraceStop();
+      _tracePath = null;
+    }
     _gbaCore?.linkNetDestroy();
     await _discovery.stopAdvertise(); // stop advertising when the host leaves
     await _wifi.release();
@@ -791,6 +837,111 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         _netState = NetLinkState.none;
       });
     }
+  }
+
+  // --- v2.1 rollback study tooling (debug) ----------------------------------
+
+  /// Starts recording every link transfer to a per-session CSV under
+  /// `<docs>/gba/link_traces/`. See docs/rollback-study-howto.md.
+  Future<void> _startTrace() async {
+    final core = _gbaCore;
+    if (core == null) return;
+    final docs = await getApplicationDocumentsDirectory();
+    final dir = Directory(p.join(docs.path, 'gba', 'link_traces'));
+    await dir.create(recursive: true);
+    final ts = DateTime.now()
+        .toIso8601String()
+        .replaceAll(':', '-')
+        .replaceAll('.', '-');
+    final path = p.join(dir.path, '${widget.game.id}-$ts.csv');
+    core.netTraceStart(path);
+    setState(() => _tracePath = path);
+  }
+
+  /// Stops the active trace and offers it via the OS share sheet.
+  Future<void> _stopTraceAndShare() async {
+    final core = _gbaCore;
+    final path = _tracePath;
+    if (core == null || path == null) return;
+    final count = core.netTraceCount;
+    core.netTraceStop();
+    setState(() => _tracePath = null);
+    if (!mounted) return;
+    try {
+      await Share.shareXFiles([XFile(path, mimeType: 'text/csv')],
+          subject: 'Pocket link trace',
+          text: 'GBA link transfer trace ($count transfers) — rollback study.');
+    } catch (_) {
+      _toast('Trace saved: ${p.basename(path)}');
+    }
+  }
+
+  /// Runs the A35 rollback timing probe on-device and shows the results, with a
+  /// share button. See docs/rollback-study-howto.md step (d).
+  Future<void> _runRollbackProbe() async {
+    final core = _gbaCore;
+    if (core == null) return;
+    _toast('Measuring…');
+    try {
+      final ev = await _session.awaitCommand(GbaCmd.rollbackProbe,
+          timeout: const Duration(seconds: 10));
+      if (!ev.ok) {
+        _toast('Probe failed');
+        return;
+      }
+    } on TimeoutException {
+      _toast('Probe timed out');
+      return;
+    }
+    final r = core.rollbackProbe;
+    final kb = (r.bytes / 1024).toStringAsFixed(0);
+    final frameMs = (r.frameUs / 1000);
+    final summary = StringBuffer()
+      ..writeln('Pocket rollback timing probe')
+      ..writeln('device: ${Platform.operatingSystem}')
+      ..writeln('game: ${widget.game.name} (${widget.game.gameCode})')
+      ..writeln('snapshot: ${r.bytes} bytes (~$kb KB)')
+      ..writeln('snapshot time: ${(r.snapUs / 1000).toStringAsFixed(2)} ms')
+      ..writeln('resim: ${frameMs.toStringAsFixed(2)} ms/frame');
+    for (var d = 1; d <= 4; d++) {
+      final cost = (r.snapUs + d * r.frameUs) / 1000;
+      summary.writeln('rollback depth $d: ~${cost.toStringAsFixed(2)} ms '
+          '(1 snapshot + $d frame${d == 1 ? '' : 's'})');
+    }
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Rollback timing probe'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Snapshot: ${r.bytes} bytes (~$kb KB)'),
+              Text('Snapshot time: ${(r.snapUs / 1000).toStringAsFixed(2)} ms'),
+              Text('Resim: ${frameMs.toStringAsFixed(2)} ms/frame'),
+              const SizedBox(height: 8),
+              const Text('Estimated cost per mispredict:'),
+              for (var d = 1; d <= 4; d++)
+                Text('  depth $d: '
+                    '~${((r.snapUs + d * r.frameUs) / 1000).toStringAsFixed(2)} ms'),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Share.share(summary.toString(),
+                subject: 'Pocket rollback timing probe'),
+            child: const Text('Share'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _enterEditMode() {

@@ -44,6 +44,10 @@ abstract final class GbaCmd {
   static const setCheats = 4;
   static const peek = 5;
   static const poke = 6;
+
+  /// v2.1 study: measure snapshot size/time + resim cost on-device. Results are
+  /// read back via [GbaCore.rollbackProbe] once the ack event lands.
+  static const rollbackProbe = 7;
 }
 
 /// Result of a completed command (see [GbaCore.pollEvent]).
@@ -115,6 +119,9 @@ typedef _LinkPlayers = int Function(Pointer<_GbaLink>);
 typedef _NetCreateC = Int32 Function(Pointer<_GbaEmu>, Int32, Pointer<Utf8>, Int32);
 typedef _NetCreate = int Function(Pointer<_GbaEmu>, int, Pointer<Utf8>, int);
 typedef _NetPartnerC = Pointer<Utf8> Function(Pointer<_GbaEmu>);
+// v2.1 study tooling: trace capture + rollback cost probe.
+typedef _VoidPathC = Void Function(Pointer<_GbaEmu>, Pointer<Utf8>);
+typedef _VoidPath = void Function(Pointer<_GbaEmu>, Pointer<Utf8>);
 
 DynamicLibrary _openBridge() {
   if (Platform.isAndroid || Platform.isLinux) {
@@ -172,7 +179,13 @@ class _Bindings {
         linkNetPingStart = lib.lookupFunction<_VoidEmuC, _VoidEmu>('gba_link_net_ping_start'),
         linkNetRttPct = lib.lookupFunction<_SetIntC, _SetInt>('gba_link_net_rtt_pct'),
         linkNetPingCount = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_ping_count'),
-        linkNetTookReset = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_took_reset');
+        linkNetTookReset = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_took_reset'),
+        linkNetTraceStart = lib.lookupFunction<_VoidPathC, _VoidPath>('gba_link_net_trace_start'),
+        linkNetTraceStop = lib.lookupFunction<_VoidEmuC, _VoidEmu>('gba_link_net_trace_stop'),
+        linkNetTraceCount = lib.lookupFunction<_FrameCountC, _IntEmu>('gba_link_net_trace_count'),
+        rollbackProbeBytes = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_rollback_probe_bytes'),
+        rollbackProbeSnapUs = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_rollback_probe_snap_us'),
+        rollbackProbeFrameUs = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_rollback_probe_frame_us');
 
   final _CreateC create;
   final _VoidEmu destroy;
@@ -218,6 +231,12 @@ class _Bindings {
   final _SetInt linkNetRttPct;
   final _IntEmu linkNetPingCount;
   final _IntEmu linkNetTookReset;
+  final _VoidPath linkNetTraceStart;
+  final _VoidEmu linkNetTraceStop;
+  final _IntEmu linkNetTraceCount;
+  final _IntEmu rollbackProbeBytes;
+  final _IntEmu rollbackProbeSnapUs;
+  final _IntEmu rollbackProbeFrameUs;
 }
 
 /// A snapshot of emulation performance for the on-screen overlay.
@@ -577,6 +596,33 @@ class GbaCore implements EmuCore {
   /// avoid a frozen stale handshake and asks us to finish the teardown
   /// ([linkNetDestroy]). Self-clearing: reports each teardown exactly once.
   bool get netTookReset => _bindings.linkNetTookReset(_check()) != 0;
+
+  /// v2.1 study: start recording every link transfer (emulated cycle, both
+  /// 16-bit words, SIO mode) as CSV to [path]. One file per session; call
+  /// [netTraceStop] to flush and close. No-op if there's no active net link.
+  void netTraceStart(String path) {
+    final p = path.toNativeUtf8();
+    try {
+      _bindings.linkNetTraceStart(_check(), p);
+    } finally {
+      malloc.free(p);
+    }
+  }
+
+  /// Stops and closes the link-transfer trace started by [netTraceStart].
+  void netTraceStop() => _bindings.linkNetTraceStop(_check());
+
+  /// Transfers written to the active trace so far (0 if not recording).
+  int get netTraceCount => _bindings.linkNetTraceCount(_check());
+
+  /// Results of the last [GbaCmd.rollbackProbe]: full-snapshot size (bytes),
+  /// snapshot time (µs), and single-frame resimulation time (µs). Read once the
+  /// probe's ack arrives via [pollEvent]. All 0 before the first probe.
+  ({int bytes, int snapUs, int frameUs}) get rollbackProbe => (
+        bytes: _bindings.rollbackProbeBytes(_check()),
+        snapUs: _bindings.rollbackProbeSnapUs(_check()),
+        frameUs: _bindings.rollbackProbeFrameUs(_check()),
+      );
 
   /// Which cartridge peripherals a game has, from mGBA's override database,
   /// looked up by its 4-char game code. Doesn't need a running core.

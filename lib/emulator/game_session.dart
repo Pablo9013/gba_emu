@@ -7,6 +7,7 @@
 // Ticker, listens for new frames (it's a ChangeNotifier), routes input, and
 // forwards app-lifecycle changes. Toasts are delivered via [onToast].
 
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -44,6 +45,9 @@ class GameSession extends ChangeNotifier {
   // Pending state commands by request id: (success message, failure message).
   int _nextRequestId = 1;
   final Map<int, (String, String)> _pending = {};
+  // Command acks awaited by a caller (e.g. the v2.1 rollback probe), resolved in
+  // [drainEvents]. Separate from toast-only _pending.
+  final Map<int, Completer<GbaEvent>> _awaited = {};
 
   int _lastSeq = -1;
   bool _decoding = false;
@@ -92,6 +96,22 @@ class GameSession extends ChangeNotifier {
   /// reset) so they share this session's monotonic counter.
   int newRequestId() => _nextRequestId++;
 
+  /// Issues [cmd] and completes when its ack arrives (via [drainEvents]), or
+  /// throws [TimeoutException] after [timeout]. Used by one-shot debug tools that
+  /// need the result (e.g. the v2.1 rollback timing probe); keep the display tick
+  /// running so events are drained.
+  Future<GbaEvent> awaitCommand(int cmd,
+      {String? path, Duration timeout = const Duration(seconds: 5)}) {
+    final id = _nextRequestId++;
+    final completer = Completer<GbaEvent>();
+    _awaited[id] = completer;
+    core.request(cmd, path: path, id: id);
+    return completer.future.timeout(timeout, onTimeout: () {
+      _awaited.remove(id);
+      throw TimeoutException('command $cmd ($id) timed out');
+    });
+  }
+
   // --- display loop (call from the screen's Ticker) -------------------------
 
   /// Drains command results, then grabs the newest frame (if it changed) and
@@ -131,6 +151,7 @@ class GameSession extends ChangeNotifier {
     for (GbaEvent? e = core.pollEvent(); e != null; e = core.pollEvent()) {
       final msgs = _pending.remove(e.id);
       if (msgs != null) onToast?.call(e.ok ? msgs.$1 : msgs.$2);
+      _awaited.remove(e.id)?.complete(e);
     }
   }
 

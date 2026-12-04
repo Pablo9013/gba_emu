@@ -112,6 +112,32 @@ built-in HLE BIOS when present. **About** page (library menu) shows the app
 version and mGBA's MPL-2.0 licence in full, with a link to its source — satisfying
 MPL-2.0. v0.5 is feature-complete and the release APK builds.
 
+**v2.0 (in progress, branch `feature/link-v2`): link-cable play.** Two games can
+be linked for trades and battles. **The headline, full-speed path is two games on
+one phone** (local in-process lockstep via mGBA's `GBASIOLockstep*`). **Linking two
+phones over Wi-Fi** is also supported but labelled **Experimental** — it's bound by
+network round-trip time, so it runs slower (a live "~N% speed" chip shows how much),
+and finding a host is automatic over the LAN (Android NSD/mDNS, `_gbapocket._tcp`,
+with a manual-IP fallback). The net link is a custom `GBASIODriver` over TCP with
+**cycle-exact lockstep** (the host stamps each transfer with its emulated cycle and
+grants; the guest clamps to the grant and samples SIO at the mapped cycle), which
+fixed the "Communication error" slip real trades hit; design in
+`docs/link-protocol.md`. **Session safety (M4):** the battery save is backed up
+before every link session (restore via the per-game "Restore save backup" menu),
+cheats raise a desync warning before linking, and a dropped link surfaces a clear
+"Connection lost" dialog. A real Pokémon FireRed Wi-Fi trade completed end-to-end;
+`native/test/net_link_test.c` soaks a strict counter-verify ROM (1,000,013 transfers,
+zero slips) clean under ASan/TSan.
+
+**Deferred to a v2.0.x update:** the two *advanced* M4 parts — reconnect-within-30s
+and pause propagation across the link — need new protocol messages and state resync;
+the pre-session save backup is the safety net until then. **v2.1 (study only, no
+implementation yet): rollback netcode** to make the Wi-Fi path feel full-speed. The
+determinism prerequisite is proven (snapshot + resimulate is bit-identical,
+`native/test/determinism_test.c`); the remaining go/no-go gates are device-measured
+(real-game transfer traces + A35 snapshot/resim cost), captured with the in-game
+debug tooling described in `docs/rollback-study-howto.md`.
+
 ```
 lib/input/
   controller_profile.dart    GbaAction, InputTrigger (key/axis), per-device profile

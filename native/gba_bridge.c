@@ -165,12 +165,23 @@ struct GbaEmu {
 	_Atomic int netOp;             // 0 none, 1 attach, 2 detach
 	_Atomic int netAttached;       // 1 once netSio is the SIO peripheral
 	int netRole;                   // emu-thread/setup: 0 host, 1 guest
+	// v2.1 study: optional per-session trace of every link transfer, written by the
+	// host (it holds both words after the ACK). The emu thread lazily opens/closes
+	// the file by reading netTraceOn; the path is set before the flag is raised.
+	_Atomic int netTraceOn;        // Dart sets; emu thread opens/closes accordingly
+	char netTracePath[512];        // set before netTraceOn is raised
+	FILE* netTraceFile;            // emu-thread only
+	_Atomic uint32_t netTraceCount; // transfers written this session (Dart reads)
 	uint32_t netSeq;               // emu-thread: next transfer seq (host)
 	uint32_t netFrameBase;         // emu-thread: frameCount at link attach — frames are sent
 	                               // RELATIVE to this so the §5a bound compares like-for-like
 	                               // (two phones have unrelated absolute frame counts)
 	_Atomic uint32_t netXfers;     // completed transfers this side serviced (any thread may read)
 	_Atomic int netNeedsTeardown;  // set when a reset/load-state detached the link; Dart finishes the teardown
+	// v2.1 rollback probe results (GBA_CMD_ROLLBACK_PROBE), read by Dart.
+	_Atomic int probeSnapBytes;    // full-state snapshot size
+	_Atomic int probeSnapUs;       // µs to take one snapshot (avg)
+	_Atomic int probeFrameUs;      // µs to resimulate one frame (avg)
 	uint32_t netRecvData;          // emu-thread: partner's word for the pending finish
 	uint32_t netSendLatched;       // emu-thread: our word for the pending finish
 	// Cycle-exact lockstep (§5), guest-side. netCycleOffset maps a host emulated
@@ -398,6 +409,39 @@ static void runCommand(GbaEmu* emu, const Command* c) {
 	case GBA_CMD_POKE:
 		ok = pokeMemory(emu, c->path);
 		break;
+	case GBA_CMD_ROLLBACK_PROBE: {
+		// v2.1 (d): measure snapshot + resim cost on *this* device, non-destructively
+		// (snapshot the state, time snapshots + frames, then restore). State flags
+		// exclude METADATA (its timestamp isn't part of the machine state).
+		const int SFLAGS = SAVESTATE_SAVEDATA | SAVESTATE_RTC;
+		struct VFile* keep = VFileMemChunk(NULL, 0);
+		mCoreSaveStateNamed(emu->core, keep, SFLAGS); // to restore afterwards
+		ssize_t sz = keep->size(keep);
+		struct VFile* scratch = VFileMemChunk(NULL, 0);
+		const int N = 30;
+		int64_t t0 = nowNanos();
+		for (int i = 0; i < N; ++i) {
+			scratch->truncate(scratch, 0);
+			scratch->seek(scratch, 0, SEEK_SET);
+			mCoreSaveStateNamed(emu->core, scratch, SFLAGS);
+		}
+		int64_t snapNs = (nowNanos() - t0) / N;
+		const int F = 16;
+		t0 = nowNanos();
+		for (int i = 0; i < F; ++i) {
+			emu->core->runFrame(emu->core);
+		}
+		int64_t frameNs = (nowNanos() - t0) / F;
+		keep->seek(keep, 0, SEEK_SET);
+		mCoreLoadStateNamed(emu->core, keep, SAVESTATE_RTC); // undo the F frames
+		scratch->close(scratch);
+		keep->close(keep);
+		atomic_store(&emu->probeSnapBytes, (int) sz);
+		atomic_store(&emu->probeSnapUs, (int) (snapNs / 1000));
+		atomic_store(&emu->probeFrameUs, (int) (frameNs / 1000));
+		ok = 1;
+		break;
+	}
 	default:
 		ok = 0;
 		break;
@@ -709,6 +753,38 @@ static uint32_t netRelFrame(GbaEmu* emu) {
 	return atomic_load(&emu->frameCount) - emu->netFrameBase;
 }
 
+// v2.1 study trace: append one transfer (host side, which holds both words) to the
+// CSV, lazily opening/closing the file as recording toggles. Emu-thread only; a
+// no-op unless recording. fflush each line so a trace is intact even if the app is
+// killed before the session ends.
+static void netTraceWrite(GbaEmu* emu, uint32_t cycle, uint8_t mode, uint16_t w0, uint16_t w1) {
+	int want = atomic_load(&emu->netTraceOn);
+	if (want && !emu->netTraceFile) {
+		emu->netTraceFile = fopen(emu->netTracePath, "w");
+		atomic_store(&emu->netTraceCount, 0);
+		if (emu->netTraceFile) {
+			fprintf(emu->netTraceFile, "cycle,mode,word0,word1\n");
+		}
+	} else if (!want && emu->netTraceFile) {
+		fclose(emu->netTraceFile);
+		emu->netTraceFile = NULL;
+	}
+	if (emu->netTraceFile) {
+		fprintf(emu->netTraceFile, "%u,%u,%u,%u\n", cycle, (unsigned) mode, w0, w1);
+		fflush(emu->netTraceFile);
+		atomic_fetch_add(&emu->netTraceCount, 1);
+	}
+}
+
+// Close the trace file if open (emu thread): called on link detach / shutdown so a
+// session that stops recording without a further transfer still flushes + closes.
+static void netTraceClose(GbaEmu* emu) {
+	if (emu->netTraceFile) {
+		fclose(emu->netTraceFile);
+		emu->netTraceFile = NULL;
+	}
+}
+
 // SIO driver vtable. The driver struct is emu->netSio; recover emu with EMU_FROM.
 static bool netDrvInit(struct GBASIODriver* d) { (void) d; return true; }
 static void netDrvDeinit(struct GBASIODriver* d) { (void) d; }
@@ -764,6 +840,9 @@ static bool netDrvStart(struct GBASIODriver* d) {
 	GbaNetLinkWaitAck(emu->netLink, seq, &acked, NULL);
 	emu->netRecvData = acked;
 	atomic_fetch_add(&emu->netXfers, 1);
+	// v2.1 study: host records {cycle, mode, hostWord, guestWord} per transfer.
+	netTraceWrite(emu, cycle, netWireMode(mode),
+			(uint16_t) emu->netSendLatched, (uint16_t) acked);
 	return true;
 }
 
@@ -904,6 +983,8 @@ static void netService(GbaEmu* emu) {
 		emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, NULL);
 		atomic_store(&emu->netAttached, 0);
 		atomic_store(&emu->linkPlayerId, -1);
+		atomic_store(&emu->netTraceOn, 0); // end any trace with the session
+		netTraceClose(emu);
 	}
 }
 
@@ -924,6 +1005,8 @@ static void netDetachForReset(GbaEmu* emu) {
 	atomic_store(&emu->netOp, 0); // cancel any pending attach/detach request
 	emu->netOffsetSet = false;
 	atomic_store(&emu->netNeedsTeardown, 1);
+	atomic_store(&emu->netTraceOn, 0);
+	netTraceClose(emu);
 }
 
 #endif // !_WIN32
@@ -1827,3 +1910,26 @@ int gba_link_net_ping_count(GbaEmu* emu) { (void) emu; return 0; }
 uint32_t gba_link_net_transfers(GbaEmu* emu) { (void) emu; return 0; }
 int gba_link_net_took_reset(GbaEmu* emu) { (void) emu; return 0; }
 #endif
+
+// v2.1 study trace control (platform-agnostic: only touches emu flags; the host's
+// netDrvStart does the actual recording, which is compiled out on Windows).
+void gba_link_net_trace_start(GbaEmu* emu, const char* path) {
+	if (!emu || !path) {
+		return;
+	}
+	snprintf(emu->netTracePath, sizeof(emu->netTracePath), "%s", path);
+	atomic_store(&emu->netTraceOn, 1); // after the path, so the emu thread sees both
+}
+void gba_link_net_trace_stop(GbaEmu* emu) {
+	if (emu) {
+		atomic_store(&emu->netTraceOn, 0);
+	}
+}
+uint32_t gba_link_net_trace_count(GbaEmu* emu) {
+	return emu ? atomic_load(&emu->netTraceCount) : 0;
+}
+
+// v2.1 rollback probe results (filled by GBA_CMD_ROLLBACK_PROBE).
+int gba_rollback_probe_bytes(GbaEmu* emu) { return emu ? atomic_load(&emu->probeSnapBytes) : 0; }
+int gba_rollback_probe_snap_us(GbaEmu* emu) { return emu ? atomic_load(&emu->probeSnapUs) : 0; }
+int gba_rollback_probe_frame_us(GbaEmu* emu) { return emu ? atomic_load(&emu->probeFrameUs) : 0; }

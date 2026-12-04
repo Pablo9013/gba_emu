@@ -70,6 +70,10 @@ enum {
 	// race the core.
 	GBA_CMD_PEEK       = 5,
 	GBA_CMD_POKE       = 6,
+	// v2.1 rollback feasibility probe (debug): times a full-state snapshot and a
+	// resimulated frame on-device, non-destructively (restores the snapshot after).
+	// Read the numbers with gba_rollback_probe_* below once the event lands.
+	GBA_CMD_ROLLBACK_PROBE = 7,
 };
 
 // Result of a completed command, returned by gba_poll_event().
@@ -257,6 +261,21 @@ GBA_API int gba_link_net_ping_count(GbaEmu* emu);
 // clocks, guest completes). A correctness/throughput counter for the strict
 // desktop test; 0 when no link. Read from any thread.
 GBA_API uint32_t gba_link_net_transfers(GbaEmu* emu);
+
+// --- v2.1 study tooling (debug) ---------------------------------------------
+// Record every link transfer (host side) to `path` as CSV "cycle,mode,word0,word1"
+// for the rollback feasibility study (docs/rollback-study-howto.md). Start writes
+// a fresh file; stop closes it (the file also closes when the link detaches).
+GBA_API void gba_link_net_trace_start(GbaEmu* emu, const char* path);
+GBA_API void gba_link_net_trace_stop(GbaEmu* emu);
+GBA_API uint32_t gba_link_net_trace_count(GbaEmu* emu); // transfers written so far
+
+// Rollback cost probe: queue GBA_CMD_ROLLBACK_PROBE, then once its event lands read
+// these — full-state snapshot size (bytes), time to take one snapshot (µs), and
+// time to resimulate one frame (µs), measured on THIS device.
+GBA_API int gba_rollback_probe_bytes(GbaEmu* emu);
+GBA_API int gba_rollback_probe_snap_us(GbaEmu* emu);
+GBA_API int gba_rollback_probe_frame_us(GbaEmu* emu);
 
 // Returns 1 (once) if a game reset or save-state load just force-detached the
 // link — a live link can't survive either, so the core drops the SIO driver to
