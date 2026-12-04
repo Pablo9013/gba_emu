@@ -628,4 +628,90 @@ average overhead/frame (~8 %)**; typical (trade, depth 1): ~0.08 ms. Rollback is
 feasible on the gate device with comfortable margin. **v2.1 implementation may now
 begin**: in-memory snapshot ring, mirror-local predictor (+ adaptive fallback),
 resimulation, SIO-transfer-as-per-frame-input, desktop test — built behind the
-existing cadence (milestones, tag, stop/report).
+existing cadence (milestones, tag, stop/report). The milestone plan is §13.
+
+## 13. v2.1 — rollback implementation plan (approved GO, 2026-12-04)
+
+The §12 study returned an overall **GO**. This is the approved build plan. Same
+cadence as v2.0: do milestones **in order**; after each → analyze clean, tests
+pass, release build succeeds, commit, tag `v2.1.0-m<N>`, **STOP** with a short
+report + on-device checklist, wait for "continue". Every milestone has a
+**go/no-go gate**; a failed gate means stop and redesign, not push forward.
+
+### 13.0 A correction to the study headline: value-only vs value+timing
+
+The §12(b) rates — **3.7 % (trade) / 17.8 % (battle)** of frames needing a
+rollback — are **VALUE mispredictions only**. That metric assigned each *actual*
+transfer to its *actual* frame and asked only whether the remote **word** changed;
+it assumed transfer **timing** was predicted perfectly. Timing is a separate,
+harder prediction, and the guest genuinely needs it because the host owns the
+transfer clock. Trace timing analysis shows:
+
+- inter-transfer gaps are **bimodal**: ~19,222 cy (active transfer slot, ~1.15 ms)
+  or ~127,000 cy (idle slot, ~7.6 ms), almost nothing between;
+- the stream **switches regime on ~22 % of transfers** (trade and battle alike);
+- a naive fixed-cadence timing predictor mispredicts the next gap ~11 % of the
+  time and leaves **~91–99 % of frames with a >¼-frame timing surprise**.
+
+So the real **combined (value OR timing)** rollback rate is higher than
+3.7 %/17.8 %, and **M0 measures it before any engine code**. The lever that makes
+timing tractable: the host already stamps every transfer with its emulated cycle
+(§5 cycle-exact lockstep), so the guest has **ground-truth host timing** to predict
+against and correct to. The rollback **input unit is therefore `(cycle, word)` per
+transfer**, not a per-frame input.
+
+### 13.1 Where each required property is handled
+
+1. **Transfer timing prediction (not just values).** Measured in M0 (combined
+   value+timing rate + depth distribution); designed into the `(cycle, word)` input
+   unit and the timing predictor in M0/M1; the guest predicts the host's transfer
+   cycles and confirms against the host's §5 stamps.
+2. **Silent resimulation.** M1: resim frames discard audio samples and skip the
+   framebuffer present; **audio is emitted only on confirmed frames** — never
+   speculative ones — so a mispredict can never double audio or crackle.
+3. **Automatic fallback.** M2: a sliding-window monitor of mispredict rate + depth;
+   above threshold the live session switches to the **synchronous driver** at a
+   point both sides agree on (no desync at the switch), and back when it recovers;
+   the mode is shown in the speed chip.
+4. **Tests.** M1 desktop: strict counter link ROM, **millions of transfers, state
+   hashes compared between both sides every N frames, zero desyncs**. M2: a
+   **delay/jitter harness** over the desktop transport (5 / 9 / 62 ms + jitter).
+   M3 device: a **trade and a battle between the two phones at full speed**.
+5. **"Experimental" label stays** on Wi-Fi link through M1–M3; only M4 may drop it,
+   and only after M3 passes on device.
+
+### 13.2 Design decisions (locked)
+
+- **Audio = confirmed-only.** Zero double-audio / crackle, at the cost of ~16–67 ms
+  (one prediction horizon) of added audio latency. Accepted.
+- **M0 gate fail = hard stop + redesign.** If the combined value+timing rollback
+  rate is too high to fit the A35 budget (2.04 ms @depth 1 … 7.51 ms @depth 4 in a
+  16.7 ms frame) with margin, stop and redesign the predictor / rollback
+  granularity and report — **no engine code on a shaky foundation.**
+
+### 13.3 Milestones
+
+- **M0 — design + measure combined value+timing rollback (offline, no gameplay
+  code).** Extend `tools/rollback_replay.py` with a timing predictor; report the
+  **combined per-frame rollback rate and depth distribution** for idle / trade /
+  battle. Write this section's architecture (coupled two-cores, `(cycle, word)`
+  input, guest predicts host value + cycle, snapshot ring, resim loop).
+  **Hard gate:** combined rate × A35 cost fits the budget with margin, else stop
+  and redesign (13.2).
+- **M1 — core rollback engine (desktop-only, offline transport).** In-memory
+  snapshot ring (`SAVESTATE_SAVEDATA|SAVESTATE_RTC`, exclude `METADATA` — the §12(c)
+  gotcha); SIO-transfer-as-input; mirror-local value + timing predictor; resim loop
+  (restore → replay confirmed + corrected → fast-forward). Silent resim (property
+  2). **Gate:** strict-ROM desktop test — millions of transfers, both-side state
+  hashes every N frames, **zero desyncs**; resim audio/video path verified silent.
+- **M2 — network integration + adaptive fallback (property 3).** Wire rollback into
+  the net driver; delay/jitter harness (property 4); auto fallback to the sync
+  driver and back, shown in the speed chip. **Gate:** clean bi-directional
+  switching under the harness, zero desyncs through a switch.
+- **M3 — on-device (properties 2-verify, 4-device, 5).** Verify no double-audio /
+  crackle on real rollbacks; a full **trade AND battle** between the two phones at
+  full speed, zero desync/freeze. Experimental label stays. **Gate:** both
+  scenarios pass on device.
+- **M4 — de-experimental + release.** Only if M3 passes both scenarios: drop the
+  Experimental label, update README, tag `v2.1.0`. Otherwise it stays Experimental
+  and we document the residuals.
