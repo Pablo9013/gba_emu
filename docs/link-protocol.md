@@ -548,33 +548,36 @@ process, cycle-accurate — ground truth), log every transfer: emulated cycle + 
 16-bit words. Capture three sessions: idle in the link room, a full trade, a link
 battle.
 
-**(b) Replay against candidate predictors (offline) — DONE (trade + idle) ✅
-(2026-12-04).** First device traces from a real Pokémon FireRed session (host /
+**(b) Replay against candidate predictors (offline) — DONE (idle + trade + battle)
+✅ (2026-12-04).** Device traces from a real Pokémon FireRed session (host /
 player 0; `cycle,mode,word0,word1` = emulated cycle, SIO mode, host word, guest
 word). Replayed offline (`tools/rollback_replay.py`). All transfers were mode 1
-(multiplayer), ~8.7 transfers/frame, ~520/s.
+(multiplayer), ~8–9 transfers/frame, ~490–540/s. Predictors on the REMOTE word:
+*repeat-last* (= remote[n-1]), *mirror-local* (= our own word this transfer, known
+at predict time), *best-of-both* (oracle: right if either would be — an achievable
+**lower bound** for an adaptive predictor, not a free win).
 
-- **Full trade** (66,201 transfers, ~127 s, ~7,594 frames): 84 % of remote words
-  are `0x0000`; the rest are the handshake set `0x961E / 0xCAFE / 0x0011`.
-  - *repeat-last-word* predictor: **20.5 %** per-transfer mispredict → **44.8 %**
-    of frames need a rollback. Workable but not great.
-  - ***mirror-local* predictor** (predict remote word = our own word that transfer;
-    our own word is known at predict time): **1.36 %** per-transfer →
-    **3.7 %** of frames need a rollback. The two games run a near-symmetric trade
-    protocol, so `word0==word1` on **98.6 %** of transfers — the predictor exploits
-    exactly that.
-  - *best-of-both*: 0.92 % / 3.1 % of frames.
-- **Idle in link room** (3,591 transfers, ~6.7 s): a fixed 4-value cycle
-  `0x0000→0x961E→0xCAFE→0x0011`. *repeat-last* mispredicts 44 % (value changes
-  every ~2 transfers) but *mirror-local* is **0 %** (`word0==word1` 100 %).
+| scenario | transfers | `w0==w1` | repeat-last /frame | **mirror-local /frame** | best-of /frame |
+|---|---|---|---|---|---|
+| idle (link room) | 3,591 | 100 % | 100 % | **0 %** | 0 % |
+| full trade | 66,201 | 98.6 % | 44.8 % | **3.7 %** | 3.1 % |
+| link battle | 53,862 | 92.3 % | 25.3 % | **17.8 %** | 14.0 % |
 
-**Implication:** with the mirror-local predictor, a real trade pays a rollback on
-only **~3.7 % of frames**. At the desktop cost reference below (~1 ms snapshot +
-~1.1 ms/resim ⇒ ~2 ms per depth-1 rollback) that is ~0.08 ms average overhead per
-16.7 ms frame — negligible. **Verdict: GO on the predictor prerequisite**, with one
-caveat — the **battle trace is still outstanding** and is the real stress case
-(battle inputs are chosen in reaction to the exchange, so `word0==word1` symmetry
-may not hold as strongly). Capture it before the final sign-off.
+- The two games run a near-symmetric protocol, so the remote word usually equals
+  our own (`w0==w1`) — that's what mirror-local exploits. Idle is a fixed 4-value
+  cycle `0x0000→0x961E→0xCAFE→0x0011`; both trade and battle are ~84–92 % `0x0000`.
+- **Battle is the stress case** (reactive inputs ⇒ symmetry drops to 92.3 %): the
+  realistic single-predictor cost is **~17.8 % of frames needing a rollback**
+  (repeat-last would be worse at 25.3 %; an adaptive predictor could approach the
+  14 % oracle).
+
+**Implication:** worst realistic case (battle) is ~18 % of frames rolled back. At
+the desktop cost reference below (~1 ms snapshot + ~1.1 ms/resim ⇒ ~2 ms per
+depth-1 rollback) that's ~0.36 ms average overhead per 16.7 ms frame (~2 %); the
+trade is ~0.08 ms (~0.5 %). **Verdict: GO on the predictor prerequisite** — the
+mirror-local predictor keeps rollback rare even in battle. The remaining unknown is
+whether a snapshot+resim is still ~2 ms on the **A35** (step d), which is now the
+sole gate.
 
 **(c) Prove determinism — DONE ✅ (2026-12-03).** `native/test/determinism_test.c`
 (mGBA core API directly, for frame-exact control) snapshots the full state, runs
