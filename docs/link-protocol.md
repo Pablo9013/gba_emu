@@ -805,3 +805,59 @@ and the link ROM latched a spurious error → the engine now owns the warmup.
 maximal and realistic misprediction, zero desync at scale, memory-clean, silent
 resim, worst burst within budget. Cleared to proceed to **M2** (live-net
 integration + delay/jitter harness + adaptive fallback) on "continue".
+
+### 13.6 M2 results — two-peer rollback + adaptive fallback, desktop (DONE ✅, 2026-12-04)
+
+**Built:** `native/test/net_rollback_test.c` (+ `net_rollback_test` CMake target) —
+two independent cores, each running its own M1 rollback engine as clock owner,
+linked through an in-process **delay + jitter transport**. Both peers speculate and
+roll back **concurrently**; each sends the words its core produced to the other,
+confirms when they arrive, and rolls back on a mispredict. Deterministic +
+single-threaded for reproducibility (the real sockets are covered by
+`net_link_test`, the synchronous driver's oracle). Also added a fixed-cadence link
+ROM (`tools/make_test_rom.py --link-rbfix`, see below) and three small engine
+accessors (`rbHeadLocal`, `rbFrameRemote`, `rbRestoreConfirmed`).
+
+**Why a new ROM:** on a GBA link the SIO send word is an *output that depends on
+received words*, and the plain `strict` ROM's **transfer count per frame is
+input-dependent** (a slip triggers a full-screen repaint that eats cycles → fewer
+transfers that frame). Two independently-speculating peers would then disagree on how
+many transfers a frame holds and their per-transfer indices would drift. `--link-rbfix`
+clocks a **fixed K=4 transfers/frame gated by VCOUNT**, independent of the received
+words, so both peers' transfer indices stay aligned through arbitrary mispredictions
+— the precondition for index-paired two-peer rollback. Verified: exactly 4.0
+transfers/frame, and it passes the full M1 engine suite.
+
+**Desync oracle (two, independent):** (1) each peer's link ROM latches its committed
+state RED forever on any slip → a GREEN committed state proves that peer never
+desynced; (2) every 256 frames the peers **exchange a hash of their committed
+partner-word stream and compare** — a mismatch is a desync. (Full machine-state
+hashes can't be compared across two *different* games — each phone runs its own cart
+— so the exchanged hash is over the agreed I/O history, which is what a real link can
+actually cross-check.)
+
+**Gate (all pass):**
+- *RTT sweep* **0 / 5 / 10 / 20 / 50 ms RTT + jitter**, realistic mispredicts: both
+  peers roll back concurrently, commits in order, **exchanged hashes match every
+  time (0 mismatches)**, both committed states GREEN. Confirm-lag L scales with RTT
+  (2 → 4 frames), so higher RTT = deeper rollback, as expected.
+- *Worst burst* (mispredict **every** transfer, 4,000 frames at 20 ms RTT): both
+  peers roll back every frame, 0 mismatches, GREEN.
+- *Automatic fallback* — a good → **bad window** → good schedule: a windowed
+  mispredict monitor drives both peers to **fall back to SYNCHRONOUS** during the
+  bad window (modelled as the engine predicting truth → no speculation/rollback, the
+  synchronous driver's behaviour), then **switch back to ROLLBACK** when it recovers.
+  Both switched both ways, **zero desync across either switch**, GREEN after. The
+  mode is the value the live speed chip will show.
+- *Memory* — ASan + UBSan clean; the harness and engine add **zero leaks** (the
+  residual 102,144 B / 756 allocs is exactly 14 cores × the pre-existing per-core
+  mGBA teardown — 7 scenarios × 2 cores).
+- *Scale* — the full suite at 40,000 frames/scenario = **~1.63M transfers**
+  (5 × 319,984 sweep + 31,976 burst), **0 hash mismatches** across all RTTs, GREEN.
+
+**M2 gate: PASS.** Two real
+peers, both speculating and rolling back concurrently over a delay/jitter transport
+across the full RTT sweep + worst burst, with exchanged-hash desync detection and a
+bidirectional automatic fallback — all with zero desync. Remaining for shipping
+(M3): wire this into the live net driver + Dart, the speed-chip "Rollback / Sync
+(fallback)" indicator, and on-device trade+battle between the two phones.

@@ -23,6 +23,7 @@ typedef struct {
 	uint32_t firstTransfer;      // global index of this frame's first transfer
 	uint16_t nTransfers;
 	uint16_t used[RB_MAX_TF];     // remote word used for each transfer this frame
+	uint16_t local[RB_MAX_TF];    // our own (local) word sent on each transfer
 	uint8_t* state;              // snapshot at END of this frame
 	size_t cap, len;
 	uint64_t hash;
@@ -129,6 +130,7 @@ static uint16_t rbRemoteFor(RollbackEngine* e, uint16_t own) {
 			: e->predict(e->ctx, gi, own);
 	if (e->curInFrame < RB_MAX_TF) {
 		e->curSlot->used[e->curInFrame] = remote;
+		e->curSlot->local[e->curInFrame] = own;
 	}
 	e->curInFrame++;
 	return remote;
@@ -268,6 +270,23 @@ int rbStep(RollbackEngine* e) {
 
 void rbRestoreConfirmed(RollbackEngine* e) {
 	restore_from(e->core, e->confState, e->confLen);
+}
+
+int rbHeadLocal(const RollbackEngine* e, uint32_t* firstTransfer, const uint16_t** words) {
+	if (e->head < 0) return 0;
+	const RbSlot* s = &e->ring[(uint32_t) e->head % e->R];
+	if (firstTransfer) *firstTransfer = s->firstTransfer;
+	if (words) *words = s->local;
+	return s->nTransfers;
+}
+
+uint32_t rbConfirmLag(const RollbackEngine* e) { return (uint32_t) e->L; }
+
+int rbFrameRemote(const RollbackEngine* e, uint32_t frame, const uint16_t** words) {
+	const RbSlot* s = &e->ring[frame % e->R];
+	if (s->frameIndex != frame) return -1; // scrolled out of the ring
+	if (words) *words = s->used;
+	return s->nTransfers;
 }
 
 uint32_t rbHeadFrame(const RollbackEngine* e) { return (uint32_t) (e->head + 1); }

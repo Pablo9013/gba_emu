@@ -123,6 +123,12 @@ if(GBA_BRIDGE_TESTS)
 		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
 	target_compile_definitions(rollback_test PRIVATE ${MGBA_DEFINES})
 	target_link_libraries(rollback_test PRIVATE mgba Threads::Threads)
+	# v2.1 M2 two-peer rollback over a desktop delay/jitter transport.
+	add_executable(net_rollback_test test/net_rollback_test.c rollback.c)
+	target_include_directories(net_rollback_test PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(net_rollback_test PRIVATE ${MGBA_DEFINES})
+	target_link_libraries(net_rollback_test PRIVATE mgba Threads::Threads)
 	if(NOT WIN32)
 		add_executable(net_link_test test/net_link_test.c)
 		target_link_libraries(net_link_test PRIVATE gbabridge Threads::Threads)

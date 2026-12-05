@@ -58,6 +58,17 @@ int rbStep(RollbackEngine* e);
 // into that state if any committed frame ever desynced).
 void rbRestoreConfirmed(RollbackEngine* e);
 
+// The local words our core produced on the current speculative HEAD frame (to send
+// to the peer). Returns the transfer count; *firstTransfer = the first global index,
+// *words = pointer to that many local words. Valid until the next rbStep.
+int rbHeadLocal(const RollbackEngine* e, uint32_t* firstTransfer, const uint16_t** words);
+uint32_t rbConfirmLag(const RollbackEngine* e);
+
+// The remote (partner) words committed for a given frame — for a cross-peer
+// desync hash. Returns the transfer count and sets *words, or -1 if the frame has
+// already scrolled out of the ring.
+int rbFrameRemote(const RollbackEngine* e, uint32_t frame, const uint16_t** words);
+
 uint32_t rbHeadFrame(const RollbackEngine* e);       // speculative head (frames advanced)
 uint32_t rbConfirmedFrame(const RollbackEngine* e);  // last committed frame + 1
 uint64_t rbTransfers(const RollbackEngine* e);        // total transfers serviced (committed path)

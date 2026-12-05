@@ -356,6 +356,130 @@ def _build_strict() -> bytes:
     return _pack_rom(code, b"LINK STRICT\0", b"ZLKS")
 
 
+def _build_rbfix() -> bytes:
+    """FIXED-CADENCE strict link ROM for the v2.1 rollback two-peer test (M2).
+
+    Same counter-verify as `strict` (send an incrementing counter; every received
+    word must be the partner's previous + 1; slip latches RED), BUT it clocks a
+    FIXED K transfers per video frame, gated by VCOUNT — independent of the received
+    words and of the repaint cost. The plain `strict` ROM's transfer *count per
+    frame* depends on the received data (a slip triggers a full-screen repaint that
+    eats cycles → fewer transfers that frame), so two independently-speculating
+    peers would disagree on how many transfers a frame holds and their per-transfer
+    indices would drift. A fixed cadence keeps both peers' transfer indices aligned
+    through arbitrary mispredictions — the precondition for index-paired rollback.
+
+    Both peers run this as the clock owner (the net rollback driver clears the slave
+    bit for each). K = 4 transfers/frame: do K at the start of the active period,
+    then idle through vblank into the next frame.
+    """
+    MULTI, START, SLAVE = 0x2000, 0x80, 0x04
+    GREEN, RED = 0x03E0, 0x001F
+    K = 4
+    GE, LT = 0xA, 0xB
+    code = [
+        dp_imm(MOV, 0, 0, 0x04000000),      # 0:  r0 = I/O base
+        dp_imm(ADD, 1, 0, 0x100),           # 1:  r1 = 0x04000100
+        dp_imm(MOV, 2, 0, 0x400),           # 2
+        dp_imm(ORR, 2, 2, 0x3),             # 3
+        strh_imm(2, 0, 0x00),               # 4:  DISPCNT = mode 3 + BG2
+        dp_imm(MOV, 2, 0, 0x00),            # 5
+        strh_imm(2, 1, 0x34),               # 6:  RCNT = 0
+        dp_imm(MOV, 4, 0, 0x00),            # 7:  counter = 0
+        dp_imm(MOV, 5, 0, 0x00),            # 8:  expected = 0
+        dp_imm(MOV, 6, 0, 0x00),            # 9:  seeded = 0
+        dp_imm(MOV, 10, 0, RED),            # 10: colour = RED
+        dp_imm(MOV, 9, 0, 0x1),             # 11: dirty = 1
+        dp_imm(MOV, 7, 0, 0x00),            # 12: per-frame transfer count = 0
+        dp_imm(MOV, 2, 0, MULTI),           # 13
+        strh_imm(2, 1, 0x28),               # 14: SIOCNT = multi
+        strh_imm(4, 1, 0x2A),               # 15: SIOMLT_SEND = 0
+        # loop: (16)
+        dp_imm(MOV, 2, 0, MULTI),           # 16
+        strh_imm(2, 1, 0x28),               # 17: refresh SIOCNT
+        ldrh_imm(2, 1, 0x28),               # 18: r2 = SIOCNT
+        dp_imm(TST, 0, 2, SLAVE, s=1),      # 19: slave? (both are owner; guard)
+        0,                                  # 20: bne framewait (patched)
+        dp_imm(CMP, 0, 7, K, s=1),          # 21: done K transfers this frame?
+        0,                                  # 22: bge framewait (patched)
+        strh_imm(4, 1, 0x2A),               # 23: SIOMLT_SEND = counter
+        dp_imm(MOV, 3, 0, MULTI | START),   # 24
+        strh_imm(3, 1, 0x28),               # 25: start
+        # spin: (26)
+        ldrh_imm(3, 1, 0x28),               # 26
+        dp_imm(TST, 0, 3, START, s=1),      # 27: busy?
+        0,                                  # 28: bne spin (patched)
+        ldrh_imm(8, 1, 0x22),               # 29: r8 = SIOMULTI1 (remote)
+        # verify: (30)
+        dp_imm(MOV, 2, 0, 0xFF),            # 30
+        dp_imm(ORR, 2, 2, 0xFF00),          # 31: r2 = 0xFFFF
+        dp_reg(CMP, 0, 8, 2, s=1),          # 32: sentinel?
+        0,                                  # 33: beq advance (patched)
+        dp_imm(AND, 8, 8, 0xFF),            # 34
+        dp_imm(CMP, 0, 6, 0x00, s=1),       # 35: seeded?
+        0,                                  # 36: beq seed (patched)
+        # do_verify: (37)
+        dp_reg(CMP, 0, 8, 5, s=1),          # 37: r8 == expected?
+        0,                                  # 38: bne slip (patched)
+        dp_imm(ADD, 5, 8, 0x1),             # 39
+        dp_imm(AND, 5, 5, 0xFF),            # 40
+        0,                                  # 41: b advance (patched)
+        # seed: (42)
+        dp_imm(ADD, 5, 8, 0x1),             # 42
+        dp_imm(AND, 5, 5, 0xFF),            # 43
+        dp_imm(MOV, 6, 0, 0x1),             # 44
+        dp_imm(MOV, 10, 0, GREEN),          # 45
+        dp_imm(MOV, 9, 0, 0x1),             # 46
+        0,                                  # 47: b advance (patched)
+        # slip: (48)
+        dp_imm(MOV, 10, 0, RED),            # 48
+        dp_imm(MOV, 9, 0, 0x1),             # 49
+        # advance: (50)
+        dp_imm(ADD, 4, 4, 0x1),             # 50
+        dp_imm(AND, 4, 4, 0xFF),            # 51
+        strh_imm(4, 1, 0x2A),               # 52: publish counter
+        dp_imm(ADD, 7, 7, 0x1),             # 53: frame transfer count++
+        dp_imm(CMP, 0, 9, 0x00, s=1),       # 54: dirty?
+        0,                                  # 55: beq loop (patched)
+        dp_imm(MOV, 9, 0, 0x00),            # 56
+        dp_imm(MOV, 11, 0, 0x06000000),     # 57
+        dp_imm(MOV, 12, 0, 0x12C00),        # 58
+        dp_reg(ORR, 3, 10, 10, LSL, 16),    # 59
+        # fill: (60)
+        str_post(3, 11, 4),                 # 60
+        dp_imm(SUB, 12, 12, 0x4, s=1),      # 61
+        0,                                  # 62: bne fill (patched)
+        0,                                  # 63: b loop (patched)
+        # framewait: (64) K done — wait for vblank (VCOUNT >= 160) ...
+        ldrh_imm(2, 0, 0x06),               # 64: r2 = VCOUNT
+        dp_imm(AND, 2, 2, 0xFF),            # 65
+        dp_imm(CMP, 0, 2, 160, s=1),        # 66
+        0,                                  # 67: blt framewait (patched)
+        # waitactive: (68) ... then for the next frame's active period (VCOUNT < 160)
+        ldrh_imm(2, 0, 0x06),               # 68
+        dp_imm(AND, 2, 2, 0xFF),            # 69
+        dp_imm(CMP, 0, 2, 160, s=1),        # 70
+        0,                                  # 71: bge waitactive (patched)
+        dp_imm(MOV, 7, 0, 0x00),            # 72: reset per-frame transfer count
+        0,                                  # 73: b loop (patched)
+    ]
+    code[20] = branch(NE, CODE + 20 * 4, CODE + 64 * 4)   # -> framewait
+    code[22] = branch(GE, CODE + 22 * 4, CODE + 64 * 4)   # -> framewait
+    code[28] = branch(NE, CODE + 28 * 4, CODE + 26 * 4)   # -> spin
+    code[33] = branch(EQ, CODE + 33 * 4, CODE + 50 * 4)   # -> advance
+    code[36] = branch(EQ, CODE + 36 * 4, CODE + 42 * 4)   # -> seed
+    code[38] = branch(NE, CODE + 38 * 4, CODE + 48 * 4)   # -> slip
+    code[41] = branch(AL, CODE + 41 * 4, CODE + 50 * 4)   # -> advance
+    code[47] = branch(AL, CODE + 47 * 4, CODE + 50 * 4)   # -> advance
+    code[55] = branch(EQ, CODE + 55 * 4, CODE + 16 * 4)   # -> loop
+    code[62] = branch(NE, CODE + 62 * 4, CODE + 60 * 4)   # -> fill
+    code[63] = branch(AL, CODE + 63 * 4, CODE + 16 * 4)   # -> loop
+    code[67] = branch(LT, CODE + 67 * 4, CODE + 64 * 4)   # -> framewait
+    code[71] = branch(GE, CODE + 71 * 4, CODE + 68 * 4)   # -> waitactive
+    code[73] = branch(AL, CODE + 73 * 4, CODE + 16 * 4)   # -> loop
+    return _pack_rom(code, b"LINK RBFIX\0", b"ZLRF")
+
+
 def build_link(mode: str = "multi") -> bytes:
     """A link-cable test ROM.
 
@@ -375,6 +499,8 @@ def build_link(mode: str = "multi") -> bytes:
         return _build_n32_child()
     if mode == "strict":
         return _build_strict()
+    if mode == "rbfix":
+        return _build_rbfix()
     if mode != "multi":
         raise ValueError(f"unsupported link mode {mode!r}")
     MULTI = 0x2000            # SIOCNT multiplayer mode
@@ -453,12 +579,16 @@ if __name__ == "__main__":
     n32_owner = "--link-n32-owner" in args
     n32_child = "--link-n32-child" in args
     strict = "--link-strict" in args
-    flags = ("--soundbias", "--link", "--link-n32-owner", "--link-n32-child", "--link-strict")
+    rbfix = "--link-rbfix" in args
+    flags = ("--soundbias", "--link", "--link-n32-owner", "--link-n32-child",
+             "--link-strict", "--link-rbfix")
     args = [a for a in args if a not in flags]
     if n32_owner:
         data, kind, default = build_link("n32owner"), " (link cable, normal-32 owner)", "link_n32_owner.gba"
     elif n32_child:
         data, kind, default = build_link("n32child"), " (link cable, normal-32 child)", "link_n32_child.gba"
+    elif rbfix:
+        data, kind, default = build_link("rbfix"), " (link cable, fixed-cadence rollback)", "link_rbfix.gba"
     elif strict:
         data, kind, default = build_link("strict"), " (link cable, strict counter-verify)", "link_strict.gba"
     elif link:
