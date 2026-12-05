@@ -858,6 +858,32 @@ actually cross-check.)
 **M2 gate: PASS.** Two real
 peers, both speculating and rolling back concurrently over a delay/jitter transport
 across the full RTT sweep + worst burst, with exchanged-hash desync detection and a
-bidirectional automatic fallback — all with zero desync. Remaining for shipping
-(M3): wire this into the live net driver + Dart, the speed-chip "Rollback / Sync
+bidirectional automatic fallback — all with zero desync.
+
+### 13.6.1 Pre-M3 hardening (2026-12-04)
+
+Extra stress runs before wiring to the live driver:
+- **Variable / input-dependent cadence** (`--link-rbvar`): a link ROM that clocks a
+  *bursty, data-driven* number of transfers per frame (K = 1 + ((frame+counter) & 3)
+  → 1–4/frame, with idle gaps to vblank) instead of the fixed 4. This breaks the
+  fixed-cadence assumption on purpose — now the per-frame transfer count varies and a
+  mispredicted speculative frame has a *different* count than its committed version,
+  which the engine's rollback must reconcile. Result: the single-core ground-truth
+  oracle is still **bit-identical (0 mismatches)**, and the full two-peer suite
+  (sweep + burst + fallback) is **0 mismatches, GREEN** — the index pairing survives
+  variable cadence because both peers still compute the same committed counts.
+- **Local determinism vs a no-speculation replay** — this *is* the M1 gate (ground
+  truth = perfect prediction = no speculation), re-confirmed on the variable ROM.
+- **Asymmetric latency** — per-direction delays (e.g. 10 ms fwd / 50 ms rev and the
+  reverse): confirm-lag sized to the slower direction, hash exchange crosses at
+  different times each way; **0 mismatches**.
+- **Deferred, honestly:** (a) a true *stall / flow-control* test — the deterministic
+  harness confirms at a fixed lag with prefilled deterministic words (it tests
+  rollback correctness, not delivery back-pressure), so flow-control belongs with the
+  live net driver in M3; (b) a cross-compiled *ARM micro-benchmark* — no arm64
+  toolchain/qemu on the dev box, and §12(d) already measured the A35 snapshot/resim
+  cost directly; the real on-device burst timing is part of M3.
+
+**Remaining for shipping
+(M3):** wire this into the live net driver + Dart, the speed-chip "Rollback / Sync
 (fallback)" indicator, and on-device trade+battle between the two phones.

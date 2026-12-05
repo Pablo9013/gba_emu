@@ -204,15 +204,23 @@ static void peer_reset_stats(struct Peer* p) {
 
 // Run one scenario: two peers linked at the given RTT/jitter for `frames`, with the
 // given predictor. Returns 0 on success (fills checks via CHECK).
-static void run_scenario(const char* rom, const char* label, int rttMs, int jitterMs,
-		uint32_t frames, RbPredictFn predict) {
-	double oneWayMs = rttMs / 2.0;
-	int delayFrames = (int) (oneWayMs / 16.74 + 0.5);
+// rttRevMs < 0 => symmetric (reverse = forward). Otherwise the B->A direction uses
+// rttRevMs, modelling asymmetric latency.
+static void run_scenario(const char* rom, const char* label, int rttMs, int rttRevMs,
+		int jitterMs, uint32_t frames, RbPredictFn predict) {
+	int rev = rttRevMs < 0 ? rttMs : rttRevMs;
+	int delayFwd = (int) (rttMs / 2.0 / 16.74 + 0.5);
+	int delayRev = (int) (rev / 2.0 / 16.74 + 0.5);
 	int jitFrames = (int) (jitterMs / 16.74 + 0.5);
-	int L = delayFrames + jitFrames + 2;   // confirm lag must cover the worst delivery
+	int maxDelay = delayFwd > delayRev ? delayFwd : delayRev;
+	int L = maxDelay + jitFrames + 2;      // confirm lag must cover the worst delivery
 	int R = L + 3;
-	printf("--- %s: RTT %dms (one-way %.1fms, jitter %dms) -> delay %d fr, lag %d, %u frames ---\n",
-			label, rttMs, oneWayMs, jitterMs, delayFrames, L, frames);
+	if (rttRevMs < 0)
+		printf("--- %s: RTT %dms (jitter %dms) -> delay %d fr, lag %d, %u frames ---\n",
+				label, rttMs, jitterMs, delayFwd, L, frames);
+	else
+		printf("--- %s: asymmetric RTT %dms fwd / %dms rev (jitter %dms) -> delay %d/%d fr, lag %d, %u frames ---\n",
+				label, rttMs, rttRevMs, jitterMs, delayFwd, delayRev, L, frames);
 
 	struct Peer* A = calloc(1, sizeof(*A));
 	struct Peer* B = calloc(1, sizeof(*B));
@@ -232,9 +240,9 @@ static void run_scenario(const char* rom, const char* label, int rttMs, int jitt
 
 	struct Link* AtoB = calloc(1, sizeof(*AtoB));
 	struct Link* BtoA = calloc(1, sizeof(*BtoA));
-	AtoB->delayFrames = BtoA->delayFrames = delayFrames;
+	AtoB->delayFrames = delayFwd; BtoA->delayFrames = delayRev;
 	AtoB->jitterFrames = BtoA->jitterFrames = jitFrames;
-	AtoB->rng = 0x1234 + (uint32_t) oneWayMs; BtoA->rng = 0x9876 + (uint32_t) oneWayMs;
+	AtoB->rng = 0x1234 + (uint32_t) rttMs; BtoA->rng = 0x9876 + (uint32_t) rev;
 
 	for (int64_t t = 0; t < (int64_t) frames; ++t) {
 		deliver_words(A, BtoA, t);
@@ -342,13 +350,16 @@ int main(int argc, char** argv) {
 	const char* rom = argv[1];
 
 	// RTT sweep (0/5/10/20/50 ms RTT) with jitter, realistic mispredicts.
-	run_scenario(rom, "sweep", 0, 0, N, predict_realistic);
-	run_scenario(rom, "sweep", 5, 2, N, predict_realistic);
-	run_scenario(rom, "sweep", 10, 3, N, predict_realistic);
-	run_scenario(rom, "sweep", 20, 5, N, predict_realistic);
-	run_scenario(rom, "sweep", 50, 10, N, predict_realistic);
+	run_scenario(rom, "sweep", 0, -1, 0, N, predict_realistic);
+	run_scenario(rom, "sweep", 5, -1, 2, N, predict_realistic);
+	run_scenario(rom, "sweep", 10, -1, 3, N, predict_realistic);
+	run_scenario(rom, "sweep", 20, -1, 5, N, predict_realistic);
+	run_scenario(rom, "sweep", 50, -1, 10, N, predict_realistic);
 	// Sustained worst-burst pattern (mispredict every transfer) at mid RTT + jitter.
-	run_scenario(rom, "burst", 20, 5, 4000, predict_wrong);
+	run_scenario(rom, "burst", 20, -1, 5, 4000, predict_wrong);
+	// Asymmetric latency: one direction much slower than the other.
+	run_scenario(rom, "asym", 10, 50, 8, N, predict_realistic);
+	run_scenario(rom, "asym", 50, 5, 8, N, predict_realistic);
 	// Automatic fallback to synchronous and back.
 	run_fallback(rom);
 
