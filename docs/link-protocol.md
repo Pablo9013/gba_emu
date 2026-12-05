@@ -751,3 +751,57 @@ at all tested RTTs — no predictor redesign needed. Timing prediction is real b
 cheap because the rhythm is per-frame-stable, and the host's §5 cycle stamps give
 the guest ground truth to confirm against. Cleared to proceed to **M1** on
 "continue".
+
+### 13.5 M1 results — core rollback engine, desktop (DONE ✅, 2026-12-04)
+
+**Built:** `native/rollback.c` + `rollback.h` — a standalone rollback engine (uses
+the mGBA core API directly, like `determinism_test`, for frame-exact control), and
+`native/test/rollback_test.c` (+ a `rollback_test` CMake target under
+`GBA_BRIDGE_TESTS`). Desktop-only; the live-net integration is M2.
+
+**Engine design:**
+- **Snapshot ring** of per-frame states (`SAVESTATE_SAVEDATA|SAVESTATE_RTC`, no
+  METADATA — the §12(c) gotcha).
+- A **Multiplayer SIO driver** (player 0 / clock owner) that injects an
+  engine-supplied remote word per transfer and records the local word — so a resim
+  can replay the frame with corrected words. Modelled on the bridge's net driver but
+  synchronous (the word comes from the engine, not a socket).
+- A **global, reproducible transfer counter** (saved per frame, reset before a
+  resim) so a transfer's identity is stable across rollbacks — robust to transfers
+  that span a frame boundary.
+- A **confirmed line separate from the speculative line**: a rollback always
+  restarts from the committed end-of-(C−1) state, never from a speculative ring slot.
+- **Commit = the only audio/video emission point**, fired exactly once per frame in
+  order, never on a speculative or resimulated frame (property 2 — confirmed-only
+  audio; the gate is unit-tested by commit-order/count).
+
+**Desktop test + gate (strict counter-verify link ROM):**
+- *Correctness* — a ground-truth core (perfect prediction) vs a rollback core that
+  **mispredicts every transfer** (maximal stress), lag L=4. Over 4,000 frames /
+  3,996 rollbacks: **every committed frame is bit-identical to the ground truth
+  (0 hash mismatches)**; the self-checking ROM stays GREEN; commits fire once/frame
+  in order; depth bounded at exactly L+1 resim/commit; no per-frame cost creep.
+- *Soak* — single-pass, realistic 1/16 mispredict, 250,000 frames = **1,102,781
+  transfers / 64,615 rollbacks**: the ROM latches its committed state RED forever on
+  any desync, and it stayed **GREEN** → **zero desync over 1.1M transfers**.
+- *Memory* — ASan + UBSan clean; the engine adds **zero leaks** (the only residual
+  is the pre-existing per-core mGBA teardown gap — exactly 3× `determinism_test`'s
+  single-core 7,296 B). The UBSan misaligned-read in vendored
+  `cart/unlicensed.c` is the known benign warning (see test README).
+- *92-frame worst burst* (user request) — reproduced the battle's worst burst (every
+  frame rolls back at depth L+1): per-frame cost is **flat** (no creep, bounded
+  depth), and the real-game A35 projection is **12.24 ms/frame < 16.74 ms budget**.
+  (Raw desktop ms isn't the gate — the strict ROM's per-frame work isn't a real game
+  frame; §12(d)'s measured A35 resim/snapshot costs are.)
+
+**Three real bugs found + fixed** (recorded so M2 doesn't repeat them): (1) a
+per-frame transfer-index base that miscounted transfers spanning a frame boundary →
+replaced with the saved/restored global counter; (2) rolling back from a speculative
+ring slot instead of the confirmed line → corrupted ~24% of committed frames; (3)
+warming the core up *before* installing the driver let mGBA complete empty transfers
+and the link ROM latched a spurious error → the engine now owns the warmup.
+
+**M1 gate: PASS.** Snapshot+resim rollback reconstructs ground truth exactly under
+maximal and realistic misprediction, zero desync at scale, memory-clean, silent
+resim, worst burst within budget. Cleared to proceed to **M2** (live-net
+integration + delay/jitter harness + adaptive fallback) on "continue".
