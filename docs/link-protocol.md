@@ -887,3 +887,41 @@ Extra stress runs before wiring to the live driver:
 **Remaining for shipping
 (M3):** wire this into the live net driver + Dart, the speed-chip "Rollback / Sync
 (fallback)" indicator, and on-device trade+battle between the two phones.
+
+### 13.7 M3 plan — live-driver integration (proposed)
+
+M3 is where rollback meets real sockets and a real game. Unlike M0–M2 it is a large
+native refactor **plus** a device-gated final gate, so it splits into a
+desktop-verifiable half and an on-device half.
+
+**The hard part:** today's net SIO driver (`gba_bridge.c` `netDrvStart` →
+`GbaNetLinkWaitAck`) is *synchronous* — the host emulation thread **blocks** on each
+transfer's ACK (§5). Rollback is the opposite: never block; predict the partner word,
+run on, snapshot every frame, and reconcile when the real word arrives late. So the
+emu-thread control flow is replaced, not tweaked:
+- **M3a (native engine wiring, desktop-testable):** drive the core through the M1
+  rollback engine on the emulation thread; feed predicted partner words at each
+  transfer; deliver real words from the network thread as they arrive; roll back on
+  mispredict. Reuse `rollback.c`. Unlike the deterministic harness, the live path has
+  real **flow control** (bounded speculation ahead of confirmed) — the stall case
+  deferred in §13.6.1 lands here.
+- **M3b (protocol, desktop-testable):** extend `link-protocol` with speculative
+  input + correction + the periodic I/O-history hash (desync tripwire); keep the
+  synchronous driver as the fallback target.
+- **M3c (adaptive fallback live):** port the §13.6 windowed-mispredict controller;
+  switch the live session between rollback and the synchronous driver at an agreed
+  frame, no desync.
+- **M3d (desktop proxy test):** run M3a–c through `net_link_test`'s existing TCP
+  **delay/jitter proxy** (two cores, real sockets) with the strict + rbvar ROMs —
+  the same gate as M2 but over real sockets with flow control. This is the last
+  fully-desktop-verifiable checkpoint.
+- **M3e (Dart + UI):** the net channel reports the mode; the speed chip shows
+  **"Rollback"** vs **"Sync (fallback)"** alongside the live speed %.
+- **M3f (device gate — needs the two phones):** a full **trade** and a **battle**
+  between the phones at full speed, no desync/freeze, clean audio, speed chip shows
+  ~full speed + the right mode; capture the real A35 rollback burst timing.
+
+Risk: M3a is the single largest piece of the whole v2.1 effort (it rewrites the live
+emu-thread SIO path). It is desktop-verifiable via M3d before any device time, so the
+device-gated work (M3f) only starts once M3d is green. **Experimental** label stays
+until M3f passes (M4).
