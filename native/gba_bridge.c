@@ -202,6 +202,13 @@ struct GbaEmu {
 	// detach. See docs/link-protocol.md §13.7.
 	_Atomic int netRollback;       // Dart/host sets; emu thread reads
 	struct RollbackEngine* rbEngine; // emu-thread only; NULL unless rollback is live
+	uint32_t rbSentHi;             // emu-thread: highest local gi already sent to peer +1
+	uint64_t rbCommitHash;         // emu-thread: running committed partner-word hash
+	uint32_t rbCommitFrame;        // emu-thread: last committed frame
+	uint32_t rbLastHashFrame;      // emu-thread: last frame whose hash we shipped
+	_Atomic uint32_t rbDesyncs;    // exchanged-hash mismatches detected (0 = healthy)
+	uint32_t rbPeerHashSeqSeen;    // emu-thread: last peer-hash seq we compared
+	uint64_t rbHashAt[512];        // emu-thread: our committed hash at frame k*256 (ring)
 };
 
 // Recover the GbaEmu that embeds a peripheral source from the source pointer.
@@ -975,6 +982,101 @@ static void netPumpGuest(GbaEmu* emu) {
 // transfer — properly synchronized — and the host is paced by blocking on each
 // transfer's ACK, so neither can outrun the other.)
 
+// --- v2.1 M3a: rollback engine callbacks + run path (emu thread) -------------
+#define RB_HASH_EVERY 256u
+#define RB_HASH_RING  512u
+
+// Predict the partner's word: mirror-local (remote == our own word this transfer).
+// §13.4: the two games run a near-symmetric protocol, so this is right ~98% in a
+// trade. (A timing predictor is unnecessary here — flow control + the engine's
+// per-transfer indices handle timing; value prediction is what rolls back.)
+static uint16_t rbPredictCb(void* ctx, uint32_t gi, uint16_t own) {
+	(void) ctx; (void) gi;
+	return own;
+}
+
+// Truth = the partner's real word for gi, delivered over the net. The run loop's
+// rbPendingConfirm flow-control gate guarantees it is present before a confirm; the
+// mirror fallback should never fire (defensive only).
+static uint16_t rbTruthCb(void* ctx, uint32_t gi) {
+	GbaEmu* emu = ctx;
+	uint16_t w = 0;
+	if (emu->netLink) {
+		GbaNetLinkGetWord(emu->netLink, gi, &w);
+	}
+	return w;
+}
+
+// A frame is now confirmed (final). Accumulate the committed partner-word hash — the
+// desync tripwire. Machine state isn't comparable across two different games, but
+// both peers see the same agreed cable traffic, so these hashes must match.
+static void rbCommitCb(void* ctx, uint32_t frame, uint64_t stateHash) {
+	GbaEmu* emu = ctx;
+	(void) stateHash;
+	const uint16_t* w;
+	int n = rbFrameRemote(emu->rbEngine, frame, &w);
+	for (int i = 0; i < n; ++i) {
+		emu->rbCommitHash = (emu->rbCommitHash ^ (w[i] & 0xFF)) * 1099511628211ULL;
+		emu->rbCommitHash = (emu->rbCommitHash ^ (w[i] >> 8)) * 1099511628211ULL;
+	}
+	emu->rbCommitFrame = frame;
+	if (frame % RB_HASH_EVERY == 0) {
+		emu->rbHashAt[(frame / RB_HASH_EVERY) % RB_HASH_RING] = emu->rbCommitHash;
+	}
+}
+
+// Drive one emulated frame through the rollback engine (replaces runOneFrame when
+// rollback is live). Returns true if it had to stall for the partner (wait, not
+// compute — the caller excludes that from the fps/compute overlay).
+static bool runRollbackFrame(GbaEmu* emu) {
+	bool stalled = false;
+	// Flow control: never confirm a frame whose partner words haven't arrived yet.
+	uint32_t maxGi;
+	int guard = 0;
+	while (rbPendingConfirm(emu->rbEngine, &maxGi) &&
+			(int32_t) (GbaNetLinkRecvHi(emu->netLink) - maxGi) < 0 &&
+			GbaNetLinkState(emu->netLink) == GBA_NET_READY &&
+			atomic_load(&emu->runState) == RS_RUNNING) {
+		stalled = true;
+		struct timespec ts = { 0, 500000 }; // 0.5 ms; the net thread fills the ring
+		nanosleep(&ts, NULL);
+		if (++guard > 20000) break; // ~10s: partner vanished — let liveness tear down
+	}
+	if (atomic_load(&emu->runState) != RS_RUNNING) {
+		return stalled;
+	}
+	rbStep(emu->rbEngine);
+	atomic_store(&emu->netXfers, (uint32_t) rbTransfers(emu->rbEngine)); // committed count
+
+	// Stream this frame's freshly-produced local words to the peer (by global gi).
+	uint32_t firstGi; const uint16_t* lw;
+	int n = rbHeadLocal(emu->rbEngine, &firstGi, &lw);
+	for (int i = 0; i < n; ++i) {
+		uint32_t gi = firstGi + (uint32_t) i;
+		if ((int32_t) (gi - emu->rbSentHi) >= 0) {
+			GbaNetLinkSendWord(emu->netLink, gi, lw[i]);
+			emu->rbSentHi = gi + 1;
+		}
+	}
+	// Ship our committed hash periodically; compare any the peer has sent.
+	if (emu->rbCommitFrame && emu->rbCommitFrame != emu->rbLastHashFrame &&
+			emu->rbCommitFrame % RB_HASH_EVERY == 0) {
+		GbaNetLinkSendHash(emu->netLink, emu->rbCommitFrame, emu->rbCommitHash);
+		emu->rbLastHashFrame = emu->rbCommitFrame;
+	}
+	uint32_t pf, pseq; uint64_t ph;
+	if (GbaNetLinkGetPeerHash(emu->netLink, &pf, &ph, &pseq) && pseq != emu->rbPeerHashSeqSeen) {
+		emu->rbPeerHashSeqSeen = pseq;
+		if (pf % RB_HASH_EVERY == 0 && pf <= emu->rbCommitFrame) {
+			uint64_t mine = emu->rbHashAt[(pf / RB_HASH_EVERY) % RB_HASH_RING];
+			if (mine != ph) {
+				atomic_fetch_add(&emu->rbDesyncs, 1);
+			}
+		}
+	}
+	return stalled;
+}
+
 // Attach/detach the net SIO driver on this (the emu's own) thread.
 static void netService(GbaEmu* emu) {
 	int op = atomic_load(&emu->netOp);
@@ -983,12 +1085,36 @@ static void netService(GbaEmu* emu) {
 	}
 	atomic_store(&emu->netOp, 0);
 	if (op == 1) {
-		emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, &emu->netSio);
+		if (atomic_load(&emu->netRollback)) {
+			// Rollback mode (M3a): the engine installs its OWN Multiplayer SIO driver
+			// and drives the core speculatively. warmup=0 — the game is already past
+			// boot (in the link room) when we attach, so the current state is the
+			// confirmed baseline. L is a fixed lag covering the §11 RTT range; R the
+			// snapshot ring. predict = mirror-local, truth = delivered partner words.
+			const int L = 6, R = L + 3;
+			emu->rbSentHi = 0;
+			emu->rbCommitHash = 1469598103934665603ULL;
+			emu->rbCommitFrame = 0;
+			emu->rbLastHashFrame = 0;
+			emu->rbPeerHashSeqSeen = 0;
+			atomic_store(&emu->rbDesyncs, 0);
+			emu->rbEngine = rbCreate(emu->core, R, L, 0,
+					rbPredictCb, rbTruthCb, rbCommitCb, emu);
+		}
+		if (!emu->rbEngine) {
+			// Synchronous v2.0 path (flag off, or engine create failed → safe fallback).
+			emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, &emu->netSio);
+		}
 		atomic_store(&emu->linkPlayerId, emu->netRole);
 		emu->netFrameBase = atomic_load(&emu->frameCount); // §5a: frames sent relative to here
 		atomic_store(&emu->netAttached, 1);
 	} else {
-		emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, NULL);
+		if (emu->rbEngine) {
+			rbDestroy(emu->rbEngine); // also detaches its SIO driver (setPeripheral NULL)
+			emu->rbEngine = NULL;
+		} else {
+			emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, NULL);
+		}
 		atomic_store(&emu->netAttached, 0);
 		atomic_store(&emu->linkPlayerId, -1);
 		atomic_store(&emu->netTraceOn, 0); // end any trace with the session
@@ -1007,7 +1133,12 @@ static void netDetachForReset(GbaEmu* emu) {
 	if (!emu->netLink || !atomic_load(&emu->netAttached)) {
 		return;
 	}
-	emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, NULL);
+	if (emu->rbEngine) {
+		rbDestroy(emu->rbEngine); // detaches the engine's SIO driver too
+		emu->rbEngine = NULL;
+	} else {
+		emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, NULL);
+	}
 	atomic_store(&emu->netAttached, 0);
 	atomic_store(&emu->linkPlayerId, -1);
 	atomic_store(&emu->netOp, 0); // cancel any pending attach/detach request
@@ -1210,8 +1341,18 @@ static void* emuThreadMain(void* arg) {
 		emu->core->setKeys(emu->core, atomic_load(&emu->keys) & 0x3FF);
 		int64_t frameStart = nowNanos();
 		// Run one frame. When linked this steps the core in slices and may park
-		// mid-frame to stay in lockstep with the partner.
-		bool linkParked = runOneFrame(emu);
+		// mid-frame to stay in lockstep with the partner. In rollback mode the engine
+		// drives the core speculatively instead (M3a); stalls for the partner count as
+		// wait, not compute.
+		bool linkParked;
+#ifndef _WIN32
+		if (emu->rbEngine) {
+			linkParked = runRollbackFrame(emu);
+		} else
+#endif
+		{
+			linkParked = runOneFrame(emu);
+		}
 		if (atomic_load(&emu->runState) != RS_RUNNING) {
 			continue; // stop/pause/detach requested while slicing or parked
 		}
@@ -1930,6 +2071,11 @@ void gba_link_net_set_rollback(GbaEmu* emu, int on) {
 }
 int gba_link_net_rollback_active(GbaEmu* emu) {
 	return emu ? atomic_load(&emu->netRollback) : 0;
+}
+// Count of exchanged-hash mismatches (desyncs) detected this rollback session; 0 is
+// healthy. The strict link ROM's red latch is the other, independent oracle.
+int gba_link_net_rollback_desyncs(GbaEmu* emu) {
+	return emu ? (int) atomic_load(&emu->rbDesyncs) : 0;
 }
 
 // v2.1 study trace control (platform-agnostic: only touches emu flags; the host's

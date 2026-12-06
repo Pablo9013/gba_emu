@@ -289,6 +289,20 @@ int rbFrameRemote(const RollbackEngine* e, uint32_t frame, const uint16_t** word
 	return s->nTransfers;
 }
 
+// Flow control for the live link: the gi range the NEXT rbStep will confirm. The
+// caller must have the partner's words up to *maxGiExclusive before stepping, else
+// the confirm would read an undelivered word. Returns 0 if the next step confirms
+// nothing yet (still filling the first `confirmLag` frames) — step freely then.
+int rbPendingConfirm(const RollbackEngine* e, uint32_t* maxGiExclusive) {
+	int64_t nextHead = e->head + 1;
+	if (nextHead < e->L) return 0; // no confirm until the pipeline fills
+	uint32_t C = (uint32_t) (nextHead - e->L);
+	const RbSlot* s = &e->ring[C % e->R];
+	if (s->frameIndex != C) return 0; // not in ring yet: don't gate
+	if (maxGiExclusive) *maxGiExclusive = s->firstTransfer + s->nTransfers;
+	return 1;
+}
+
 uint32_t rbHeadFrame(const RollbackEngine* e) { return (uint32_t) (e->head + 1); }
 uint32_t rbConfirmedFrame(const RollbackEngine* e) { return e->confirmed; }
 uint64_t rbTransfers(const RollbackEngine* e) { return e->transfers; }
