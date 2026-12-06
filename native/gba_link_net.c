@@ -36,6 +36,7 @@ struct OutMsg {
 	uint32_t frame;
 	uint32_t cycle; // TRANSFER/KEEPALIVE: wrapping 32-bit emulated-cycle stamp / grant (§5)
 	uint8_t reason; // BYE/HELLO_REJECT
+	uint64_t hash;  // RBHASH: committed I/O-history hash (§13 rollback desync tripwire)
 };
 
 #define OUTBOX_CAP 64
@@ -95,9 +96,20 @@ struct GbaNetLink {
 	uint32_t pingSeq;        // net thread only
 	uint16_t rttSamples[2048]; // ring, mutex-guarded
 	uint32_t rttWritten;    // total samples recorded (mutex-guarded)
+
+	// v2.1 M3 rollback exchange (symmetric; each peer streams the words its core
+	// produced, tagged by GLOBAL transfer index gi — TCP is in-order so gi arrives
+	// monotonically). The net thread writes rbWord[gi % RB_WORD_RING] then publishes
+	// rbRecvHi (release); the emu thread reads rbRecvHi (acquire) then the word.
+	uint16_t rbWord[16384];
+	_Atomic uint32_t rbRecvHi;        // highest received gi + 1 (0 = none yet)
+	_Atomic uint64_t rbPeerHash;      // latest committed-I/O-history hash from the peer
+	_Atomic uint32_t rbPeerHashFrame; // the frame that hash covers
+	_Atomic uint32_t rbPeerHashSeq;   // increments on each new peer hash (so emu notices)
 };
 
 #define RTT_SAMPLE_CAP 2048
+#define RB_WORD_RING 16384
 
 // --- small helpers ----------------------------------------------------------
 
@@ -227,6 +239,19 @@ static bool send_outmsg(GbaNetLink* link, const struct OutMsg* m) {
 		put_u32(buf + 9, m->frame);
 		len = 13;
 		break;
+	case GBA_NET_MSG_RBWORD: // {gi (seq), word (low 16 of data)}
+		buf[0] = m->type;
+		put_u32(buf + 1, m->seq);
+		put_u16(buf + 5, (uint16_t) m->data);
+		len = 7;
+		break;
+	case GBA_NET_MSG_RBHASH: // {frame, hash (64-bit)}
+		buf[0] = m->type;
+		put_u32(buf + 1, m->frame);
+		put_u32(buf + 5, (uint32_t) m->hash);
+		put_u32(buf + 9, (uint32_t) (m->hash >> 32));
+		len = 13;
+		break;
 	case GBA_NET_MSG_KEEPALIVE:
 		buf[0] = m->type;
 		put_u32(buf + 1, m->frame);
@@ -256,6 +281,8 @@ static int msg_needed(const uint8_t* buf, size_t avail) {
 	case GBA_NET_MSG_KEEPALIVE:    return 9;
 	case GBA_NET_MSG_TRANSFER_ACK: return 13;
 	case GBA_NET_MSG_TRANSFER:     return 18;
+	case GBA_NET_MSG_RBWORD:       return 7;
+	case GBA_NET_MSG_RBHASH:       return 13;
 	case GBA_NET_MSG_HELLO:
 		if (avail < 9) return 0;         // need the fixed prefix to know nameLen
 		return 9 + buf[8];
@@ -341,6 +368,23 @@ static bool handle_msg(GbaNetLink* link, const uint8_t* buf, size_t len) {
 		}
 		pthread_cond_broadcast(&link->grantCv); // wake a guest parked at a grant boundary
 		pthread_mutex_unlock(&link->mtx);
+		return true;
+	}
+	case GBA_NET_MSG_RBWORD: {
+		// Speculative rollback word: store by gi, publish the high-water mark. gi is
+		// monotonic (each peer streams in order), so everything < rbRecvHi is present.
+		uint32_t gi = get_u32(buf + 1);
+		uint16_t word = get_u16(buf + 5);
+		link->rbWord[gi % RB_WORD_RING] = word;
+		atomic_store(&link->rbRecvHi, gi + 1); // release: publishes the word write above
+		return true;
+	}
+	case GBA_NET_MSG_RBHASH: {
+		uint32_t frame = get_u32(buf + 1);
+		uint64_t hash = (uint64_t) get_u32(buf + 5) | ((uint64_t) get_u32(buf + 9) << 32);
+		atomic_store(&link->rbPeerHash, hash);
+		atomic_store(&link->rbPeerHashFrame, frame);
+		atomic_fetch_add(&link->rbPeerHashSeq, 1);
 		return true;
 	}
 	case GBA_NET_MSG_TRANSFER_ACK: {
@@ -690,6 +734,47 @@ void GbaNetLinkSendAck(GbaNetLink* link, uint32_t seq, uint32_t data, uint32_t f
 	struct OutMsg m = { .type = GBA_NET_MSG_TRANSFER_ACK, .seq = seq, .data = data, .frame = frame };
 	atomic_store(&link->myFrame, frame);
 	outbox_push(link, &m);
+}
+
+// --- v2.1 M3 rollback word/hash exchange ------------------------------------
+
+void GbaNetLinkSendWord(GbaNetLink* link, uint32_t gi, uint16_t word) {
+	struct OutMsg m = { .type = GBA_NET_MSG_RBWORD, .seq = gi, .data = word };
+	outbox_push(link, &m);
+}
+
+// Returns 1 and fills *out if the peer's word for global index `gi` has arrived.
+// Words arrive in gi order, so any gi < rbRecvHi is present in the ring.
+int GbaNetLinkGetWord(GbaNetLink* link, uint32_t gi, uint16_t* out) {
+	uint32_t hi = atomic_load(&link->rbRecvHi); // acquire: see the word write below
+	if (hi == 0 || (int32_t) (gi - hi) >= 0) {
+		return 0; // not delivered yet
+	}
+	if (out) *out = link->rbWord[gi % RB_WORD_RING];
+	return 1;
+}
+
+// Highest received gi + 1 (0 = none). Flow control: don't speculate so far ahead
+// that a to-be-confirmed transfer's word hasn't been delivered.
+uint32_t GbaNetLinkRecvHi(const GbaNetLink* link) {
+	return atomic_load(&((GbaNetLink*) link)->rbRecvHi);
+}
+
+void GbaNetLinkSendHash(GbaNetLink* link, uint32_t frame, uint64_t hash) {
+	struct OutMsg m = { .type = GBA_NET_MSG_RBHASH, .frame = frame, .hash = hash };
+	outbox_push(link, &m);
+}
+
+// Latest committed-I/O-history hash the peer sent, with its frame and a sequence
+// number that increments on each new hash (so the caller can tell when it changed).
+int GbaNetLinkGetPeerHash(const GbaNetLink* link, uint32_t* frame, uint64_t* hash, uint32_t* seq) {
+	GbaNetLink* l = (GbaNetLink*) link;
+	uint32_t s = atomic_load(&l->rbPeerHashSeq);
+	if (s == 0) return 0;
+	if (frame) *frame = atomic_load(&l->rbPeerHashFrame);
+	if (hash) *hash = atomic_load(&l->rbPeerHash);
+	if (seq) *seq = s;
+	return 1;
 }
 
 void GbaNetLinkAbortWaits(GbaNetLink* link) {

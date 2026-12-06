@@ -33,6 +33,8 @@ enum {
 	GBA_NET_MSG_HELLO_REJECT = 0x03,
 	GBA_NET_MSG_TRANSFER     = 0x10,
 	GBA_NET_MSG_TRANSFER_ACK = 0x11,
+	GBA_NET_MSG_RBWORD       = 0x12, // v2.1 M3: speculative rollback word {gi, word}
+	GBA_NET_MSG_RBHASH       = 0x13, // v2.1 M3: committed I/O-history hash {frame, hash}
 	GBA_NET_MSG_KEEPALIVE    = 0x20,
 	GBA_NET_MSG_BYE          = 0x2F,
 };
@@ -157,6 +159,18 @@ void GbaNetLinkSendAck(GbaNetLink* link, uint32_t seq, uint32_t data, uint32_t f
 // tearing the socket down). Used when the bridge detaches the driver so a host
 // blocked on an ACK unblocks, returns from start(), and can process the detach.
 void GbaNetLinkAbortWaits(GbaNetLink* link);
+
+// --- v2.1 M3 rollback exchange (emulation thread) ---------------------------
+// Rollback is symmetric: each peer streams the words its core produced, tagged by
+// GLOBAL transfer index `gi` (never blocks). The partner delivers them in order.
+void GbaNetLinkSendWord(GbaNetLink* link, uint32_t gi, uint16_t word);
+// 1 + *out if the peer's word for `gi` has arrived; 0 if not yet (flow-control).
+int GbaNetLinkGetWord(GbaNetLink* link, uint32_t gi, uint16_t* out);
+// Highest received gi + 1 (0 = none) — how far the peer's word stream has arrived.
+uint32_t GbaNetLinkRecvHi(const GbaNetLink* link);
+// Periodic committed-I/O-history hash exchange (desync tripwire, §13.6).
+void GbaNetLinkSendHash(GbaNetLink* link, uint32_t frame, uint64_t hash);
+int GbaNetLinkGetPeerHash(const GbaNetLink* link, uint32_t* frame, uint64_t* hash, uint32_t* seq);
 
 // --- RTT measurement (debug Link-test screen, §11) --------------------------
 // A self-contained synthetic ping load that needs no emulated game: the host
