@@ -262,6 +262,12 @@ GBA_API int gba_link_net_ping_count(GbaEmu* emu);
 // desktop test; 0 when no link. Read from any thread.
 GBA_API uint32_t gba_link_net_transfers(GbaEmu* emu);
 
+// v2.1 M3a: toggle GGPO-style rollback netcode for the active link. OFF by default;
+// when off the link uses the shipped v2.0 synchronous driver, unchanged. Set before
+// or during a session; the emu thread picks it up. `active` reads the current flag.
+GBA_API void gba_link_net_set_rollback(GbaEmu* emu, int on);
+GBA_API int gba_link_net_rollback_active(GbaEmu* emu);
+
 // --- v2.1 study tooling (debug) ---------------------------------------------
 // Record every link transfer (host side) to `path` as CSV "cycle,mode,word0,word1"
 // for the rollback feasibility study (docs/rollback-study-howto.md). Start writes

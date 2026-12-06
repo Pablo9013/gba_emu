@@ -45,6 +45,7 @@
 #ifndef _WIN32
 #include "gba_link_net.h" // v2.0 M2 network link (POSIX sockets only)
 #endif
+#include "rollback.h" // v2.1 M3a rollback engine (OFF by default)
 #include <mgba-util/audio-buffer.h>
 #include <mgba-util/audio-resampler.h>
 #include <mgba-util/crc32.h>
@@ -194,6 +195,13 @@ struct GbaEmu {
 	bool netOffsetSet;             // emu-thread
 	uint32_t netPendingSeq;        // emu-thread: seq to ACK when the scheduled finish fires
 	struct mTimingEvent netGrantEvent; // emu-thread: no-op stop at the grant boundary
+	// v2.1 M3a: rollback netcode (OFF by default — the shipped v2.0 synchronous path
+	// above is unchanged and is the fallback target). When netRollback is set, the
+	// emu thread drives the core through the rollback engine instead of the blocking
+	// synchronous driver. Engine is emu-thread-owned, created on attach, destroyed on
+	// detach. See docs/link-protocol.md §13.7.
+	_Atomic int netRollback;       // Dart/host sets; emu thread reads
+	struct RollbackEngine* rbEngine; // emu-thread only; NULL unless rollback is live
 };
 
 // Recover the GbaEmu that embeds a peripheral source from the source pointer.
@@ -1910,6 +1918,19 @@ int gba_link_net_ping_count(GbaEmu* emu) { (void) emu; return 0; }
 uint32_t gba_link_net_transfers(GbaEmu* emu) { (void) emu; return 0; }
 int gba_link_net_took_reset(GbaEmu* emu) { (void) emu; return 0; }
 #endif
+
+// v2.1 M3a: toggle rollback netcode for the active link. OFF by default — when off,
+// the emu thread uses the shipped v2.0 synchronous driver, entirely unchanged. The
+// emu thread reads this on each frame. Platform-agnostic (just a flag; the rollback
+// run path itself is POSIX, guarded in the emu loop).
+void gba_link_net_set_rollback(GbaEmu* emu, int on) {
+	if (emu) {
+		atomic_store(&emu->netRollback, on ? 1 : 0);
+	}
+}
+int gba_link_net_rollback_active(GbaEmu* emu) {
+	return emu ? atomic_load(&emu->netRollback) : 0;
+}
 
 // v2.1 study trace control (platform-agnostic: only touches emu flags; the host's
 // netDrvStart does the actual recording, which is compiled out on Windows).

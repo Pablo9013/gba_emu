@@ -51,7 +51,7 @@ if(NOT WIN32)
 	set(GBA_LINK_SRC gba_link_net.c)
 endif()
 
-add_library(gbabridge SHARED gba_bridge.c ${GBA_AUDIO_SRC} ${GBA_LINK_SRC})
+add_library(gbabridge SHARED gba_bridge.c rollback.c ${GBA_AUDIO_SRC} ${GBA_LINK_SRC})
 target_include_directories(gbabridge PRIVATE
 	"${MGBA_DIR}/include"
 	"${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
