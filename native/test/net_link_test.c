@@ -602,6 +602,71 @@ static void run_strict_soak(const char* rom, const char* workdir, uint32_t targe
 	teardown_linked(a, b, &px);
 }
 
+// --- v2.1 M3d: two live peers with ROLLBACK on, over the delay/jitter proxy ------
+// Same proxy + strict/fixed-cadence ROM, but each peer drives its core through the
+// rollback engine (gba_link_net_set_rollback before the link attaches). The gate:
+// both committed states stay GREEN (the ROM latches red on any slip), the exchanged
+// state-hash desync count is 0, and — unlike the RTT-bound synchronous driver — the
+// link runs at ~full speed (far more transfers than the sync oracle at the same RTT).
+static int setup_linked_rb(const char* rom, const char* workdir, int delayMs, int jitterMs,
+		GbaEmu** pa, GbaEmu** pb, struct Proxy* px) {
+	char saveA[1024], saveB[1024];
+	snprintf(saveA, sizeof(saveA), "%s/rb_A.sav", workdir);
+	snprintf(saveB, sizeof(saveB), "%s/rb_B.sav", workdir);
+	GbaEmu* a = start_rom(rom, saveA);
+	GbaEmu* b = start_rom(rom, saveB);
+	*pa = a; *pb = b;
+	if (!a || !b) { CHECK(0, "create + start two cores"); return 0; }
+	gba_link_net_set_rollback(a, 1); // must be set BEFORE the link attaches
+	gba_link_net_set_rollback(b, 1);
+	if (gba_link_net_create(a, 1, "127.0.0.1", HOST_PORT) != GBA_OK) { CHECK(0, "host link"); return 0; }
+	proxy_start(px, delayMs, jitterMs);
+	sleep_ms(50);
+	if (gba_link_net_create(b, 0, "127.0.0.1", PROXY_PORT) != GBA_OK) { CHECK(0, "guest link"); return 0; }
+	if (!wait_both_ready(a, b, 5000)) { CHECK(0, "both reach READY"); return 0; }
+	return wait_both_green(a, b, 10000);
+}
+
+static void run_rollback(const char* rom, const char* workdir, int delayMs, int jitterMs, int runMs) {
+	printf("--- ROLLBACK @ %dms one-way (RTT ~%dms, jitter %dms) ---\n",
+			delayMs, delayMs * 2, jitterMs);
+	GbaEmu *a, *b;
+	struct Proxy px;
+	int green = setup_linked_rb(rom, workdir, delayMs, jitterMs, &a, &b, &px);
+	if (!green && a && b) {
+		printf("       [diag] active A=%d B=%d; state A=%d B=%d; xfers A=%u B=%u; "
+				"greenA=%d greenB=%d; desync A=%d B=%d\n",
+				gba_link_net_rollback_active(a), gba_link_net_rollback_active(b),
+				gba_link_net_state(a), gba_link_net_state(b),
+				gba_link_net_transfers(a), gba_link_net_transfers(b),
+				center_is_green(a), center_is_green(b),
+				gba_link_net_rollback_desyncs(a), gba_link_net_rollback_desyncs(b));
+	}
+	CHECK(green, "both reach GREEN under rollback (speculate + reconcile)");
+	if (green) {
+		CHECK(gba_link_net_rollback_active(a) && gba_link_net_rollback_active(b),
+				"rollback is the active driver on both peers");
+		int64_t t0 = now_ms();
+		int slipped = 0;
+		for (int i = 0; i < runMs / 10; ++i) {
+			sleep_ms(10);
+			if (center_is_green(a) != 1 || center_is_green(b) != 1) { slipped = 1; break; }
+			if (gba_link_net_state(a) == 3 || gba_link_net_state(b) == 3) break;
+		}
+		int64_t dt = now_ms() - t0;
+		uint32_t xa = gba_link_net_transfers(a), xb = gba_link_net_transfers(b);
+		int da = gba_link_net_rollback_desyncs(a), db = gba_link_net_rollback_desyncs(b);
+		printf("       committed transfers A=%u B=%u over %ldms (%.0f/s); desyncs A=%d B=%d; rtt=%dms\n",
+				xa, xb, (long) dt, xa * 1000.0 / (dt ? dt : 1), da, db, gba_link_net_rtt(a));
+		CHECK(!slipped, "committed link stays GREEN (no desync) under rollback");
+		CHECK(da == 0 && db == 0, "exchanged state hashes match every time (zero desync)");
+		// Full-speed proof: the synchronous oracle is RTT-bound (~100 transfers at
+		// 25ms one-way); rollback should run near 60fps (~4 transfers/frame) regardless.
+		CHECK(xa > 500, "rollback runs at ~full speed (not RTT-bound like the sync driver)");
+	}
+	teardown_linked(a, b, &px);
+}
+
 int main(int argc, char** argv) {
 	setvbuf(stdout, NULL, _IONBF, 0); // unbuffered: see progress even if we hang
 	if (argc < 3) {
@@ -609,6 +674,17 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 	srand(1234);
+	// Fast iteration for M3d: GBA_RB_ONLY skips the v2.0 sync suite, runs rollback only.
+	int rbOnly = getenv("GBA_RB_ONLY") != NULL;
+	if (rbOnly && argc >= 6) {
+		run_rollback(argv[5], argv[2], 0, 0, 5000);
+		run_rollback(argv[5], argv[2], 2, 1, 5000);
+		run_rollback(argv[5], argv[2], 5, 2, 5000);
+		run_rollback(argv[5], argv[2], 10, 3, 5000);
+		run_rollback(argv[5], argv[2], 25, 5, 5000);
+		printf(failures ? "\n%d check(s) failed\n" : "\nall checks passed\n", failures);
+		return failures ? 1 : 0;
+	}
 	// Correctness across a range of latencies (RTT = 2x one-way).
 	run_net_multi(argv[1], argv[2], 0, 0);
 	run_net_multi(argv[1], argv[2], 2, 0);   // RTT ~4ms
@@ -637,6 +713,14 @@ int main(int argc, char** argv) {
 			int capMs = capStr ? (int) strtol(capStr, NULL, 10) : 180000;
 			run_strict_soak(argv[4], argv[2], (uint32_t) strtoul(soak, NULL, 10), capMs);
 		}
+	}
+
+	if (argc >= 6) { // rbfix ROM provided: v2.1 M3d rollback over the proxy
+		run_rollback(argv[5], argv[2], 0, 0, 5000);   // RTT ~0ms
+		run_rollback(argv[5], argv[2], 2, 1, 5000);   // RTT ~5ms + jitter
+		run_rollback(argv[5], argv[2], 5, 2, 5000);   // RTT ~10ms + jitter
+		run_rollback(argv[5], argv[2], 10, 3, 5000);  // RTT ~20ms + jitter
+		run_rollback(argv[5], argv[2], 25, 5, 5000);  // RTT ~50ms + jitter
 	}
 
 	printf(failures ? "\n%d check(s) failed\n" : "\nall checks passed\n", failures);

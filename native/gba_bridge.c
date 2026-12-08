@@ -1384,8 +1384,12 @@ static void* emuThreadMain(void* arg) {
 		float speed = atomic_load(&emu->speed);
 		bool unthrottled = atomic_load(&emu->unthrottled) != 0;
 		// A muted (inactive) linked game runs clock-timed at 1.0x, never audio-paced.
+		// Rollback also runs clock-timed: rbStep emulates several frames (speculate +
+		// resim) per step, so the core audio buffer would overrun a 1.0x audio drain
+		// and stall pacing. Confirmed-only audio emission is M3f; for now (and for the
+		// null-audio desktop test) rollback discards audio and paces by the clock.
 		bool audioDriven = audioOk && !unthrottled && speed == 1.0f &&
-				!atomic_load(&emu->audioMuted);
+				!atomic_load(&emu->audioMuted) && !emu->rbEngine;
 
 		if (audioDriven) {
 			if (!prevAudioDriven) {
