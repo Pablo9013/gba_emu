@@ -958,3 +958,39 @@ re-verifying the flag-off baseline:
 "Rollback"/"Sync (fallback)") and **M3f** (device-gated: on-device trade + battle,
 confirmed-only audio, real A35 burst timing). Device work hasn't started — it needs
 the two phones.
+
+### 13.8 M3-A: single-clock-owner rollback (redesign, 2026-12-08)
+
+Why: the M3a shortcut made **both** peers clock transfers (both `rbDrv` deviceId=0)
+and paired words by a per-peer **global transfer counter**. That's fine when nobody
+mispredicts (M3d is green with mirror-local on the counter ROM), but a real
+misprediction can change a game's SIO **cadence** (the variable-cadence ROM proves
+it: a slip → repaint → the VCOUNT-gated count shifts), so the two peers' global
+indices **diverge** and the pairing breaks → desync. Root-caused in session 2.
+
+Fix — one canonical cadence:
+- The **host owns the transfer sequence**. Transfer index `N` is the host's clock
+  count; the host stamps each with its emulated cycle `T_N` (§5). Both peers pair
+  words by `N` — so even when a value is **re-sent corrected** after a rollback, it
+  lands on the same `N` and can never mispair. This is the property both-owner lacked.
+- Both peers still **speculate on values** for full speed (predict the partner's word
+  for `N`, run on, roll back + **re-send** the corrected word when the real one
+  arrives — a word message for an existing `N` overrides; the receiver rolls back to
+  `N`). The guest additionally **predicts the host's cadence** (how many transfers a
+  frame holds and their cycles — it runs the same ROM, so "same as the last confirmed
+  frame" is a strong guess); a timing mispredict rolls back and re-aligns `N` to the
+  host's real stamps.
+- The **committed line** is the host's confirmed `(T_N, hostWord_N, guestWord_N)`
+  sequence — identical on both peers, so the exchanged state-hash matches.
+
+Transport: `RBWORD{N, word}` becomes **host-indexed and idempotent-override**; the
+host also sends `T_N` so the guest maps cycles (reuse §5's offset + clamp). The engine
+gains a **role** (host = owner/clocks; guest = slave/follows scheduled completions)
+and a committed-vs-speculative `N` that never inherits speculative cadence.
+
+**Gate (desktop, through the delay/jitter proxy):** the variable-cadence ROM + a
+test-only adversarial predictor that mispredicts randomly at **5 / 20 / 50 %**, at
+**0 / 5 / 10 / 20 / 50 ms RTT** → zero desync (state hashes compared), no deadlock,
+transfers/s reported per case. **Time-box: two focused sessions**; if A isn't green,
+stop and report (decide whether to ship v2.0's synchronous link as-is). Rollback
+stays test-only until A **and** B (§13.9) pass.
