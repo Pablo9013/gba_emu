@@ -209,6 +209,17 @@ struct GbaEmu {
 	_Atomic uint32_t rbDesyncs;    // exchanged-hash mismatches detected (0 = healthy)
 	uint32_t rbPeerHashSeqSeen;    // emu-thread: last peer-hash seq we compared
 	uint64_t rbHashAt[512];        // emu-thread: our committed hash at frame k*256 (ring)
+	// Adaptive fallback (M3c): a windowed mispredict monitor switches between full
+	// rollback and a SYNCHRONOUS mode (predict = the delivered word, paced by
+	// delivery — no speculation, no rollback, RTT-bound like the v2.0 driver). The
+	// committed line is identical in both modes, so a switch never desyncs.
+	_Atomic int rbSyncMode;        // 1 = synchronous fallback is active (shown in UI)
+	_Atomic int rbForceMode;       // test/override: -1 auto, 0 force rollback, 1 force sync
+	_Atomic int rbForceWrong;      // test hook: deliberately mispredict (induce a bad window)
+	uint32_t rbRollPrev;           // rollbacks at the last window tick
+	uint8_t rbMissWin[64];         // sliding window of per-frame rollback flags
+	int rbWinPos, rbWinSum;
+	uint32_t rbToSync, rbToRollback, rbFramesSync; // fallback stats
 };
 
 // Recover the GbaEmu that embeds a peripheral source from the source pointer.
@@ -991,8 +1002,20 @@ static void netPumpGuest(GbaEmu* emu) {
 // trade. (A timing predictor is unnecessary here — flow control + the engine's
 // per-transfer indices handle timing; value prediction is what rolls back.)
 static uint16_t rbPredictCb(void* ctx, uint32_t gi, uint16_t own) {
-	(void) ctx; (void) gi;
-	return own;
+	GbaEmu* emu = ctx;
+	if (atomic_load(&emu->rbForceWrong)) {
+		return own ^ 0x5A5A; // test hook: a deliberately wrong guess (a bad window)
+	}
+	if (atomic_load(&emu->rbSyncMode)) {
+		// Synchronous mode: predict the REAL delivered word → never mispredict, never
+		// roll back. Flow control keeps the head at the delivered frontier so this is
+		// present; if it just hasn't arrived, mirror-local is the safe guess.
+		uint16_t w;
+		if (emu->netLink && GbaNetLinkGetWord(emu->netLink, gi, &w)) {
+			return w;
+		}
+	}
+	return own; // mirror-local
 }
 
 // Truth = the partner's real word for gi, delivered over the net. The run loop's
@@ -1030,13 +1053,25 @@ static void rbCommitCb(void* ctx, uint32_t frame, uint64_t stateHash) {
 // compute — the caller excludes that from the fps/compute overlay).
 static bool runRollbackFrame(GbaEmu* emu) {
 	bool stalled = false;
-	// Flow control: never confirm a frame whose partner words haven't arrived yet.
+	int sync = atomic_load(&emu->rbSyncMode);
+	// Flow control. Always: never confirm a frame whose partner words haven't arrived.
+	// In SYNC mode, additionally keep the head at the delivered frontier (don't run
+	// ahead of the partner) so predictions are the real word — no speculation.
 	uint32_t maxGi;
 	int guard = 0;
-	while (rbPendingConfirm(emu->rbEngine, &maxGi) &&
-			(int32_t) (GbaNetLinkRecvHi(emu->netLink) - maxGi) < 0 &&
-			GbaNetLinkState(emu->netLink) == GBA_NET_READY &&
-			atomic_load(&emu->runState) == RS_RUNNING) {
+	for (;;) {
+		int need = 0;
+		if (rbPendingConfirm(emu->rbEngine, &maxGi) &&
+				(int32_t) (GbaNetLinkRecvHi(emu->netLink) - maxGi) < 0) {
+			need = 1;
+		}
+		if (sync && (int32_t) (GbaNetLinkRecvHi(emu->netLink) - emu->rbSentHi) < 0) {
+			need = 1; // sync: wait for the partner to catch up to our last-sent word
+		}
+		if (!need || GbaNetLinkState(emu->netLink) != GBA_NET_READY ||
+				atomic_load(&emu->runState) != RS_RUNNING) {
+			break;
+		}
 		stalled = true;
 		struct timespec ts = { 0, 500000 }; // 0.5 ms; the net thread fills the ring
 		nanosleep(&ts, NULL);
@@ -1045,8 +1080,32 @@ static bool runRollbackFrame(GbaEmu* emu) {
 	if (atomic_load(&emu->runState) != RS_RUNNING) {
 		return stalled;
 	}
+	uint32_t rollsBefore = rbRollbacks(emu->rbEngine);
 	rbStep(emu->rbEngine);
 	atomic_store(&emu->netXfers, (uint32_t) rbTransfers(emu->rbEngine)); // committed count
+
+	// Adaptive fallback controller: a sliding window of "did this frame roll back".
+	// Above a threshold → fall back to synchronous; below → return to rollback.
+	// rbForceMode overrides for testing (-1 auto, 0 rollback, 1 sync).
+	int rolled = (rbRollbacks(emu->rbEngine) != rollsBefore) ? 1 : 0;
+	emu->rbWinSum -= emu->rbMissWin[emu->rbWinPos];
+	emu->rbMissWin[emu->rbWinPos] = (uint8_t) rolled;
+	emu->rbWinSum += rolled;
+	emu->rbWinPos = (emu->rbWinPos + 1) % (int) sizeof(emu->rbMissWin);
+	int force = atomic_load(&emu->rbForceMode);
+	int want = sync;
+	if (force >= 0) {
+		want = force;
+	} else {
+		int pct = emu->rbWinSum * 100 / (int) sizeof(emu->rbMissWin);
+		if (!sync && pct > 50) want = 1;
+		else if (sync && pct < 15) want = 0;
+	}
+	if (want != sync) {
+		atomic_store(&emu->rbSyncMode, want);
+		if (want) emu->rbToSync++; else emu->rbToRollback++;
+	}
+	if (want) emu->rbFramesSync++;
 
 	// Stream this frame's freshly-produced local words to the peer (by global gi).
 	uint32_t firstGi; const uint16_t* lw;
@@ -1098,6 +1157,12 @@ static void netService(GbaEmu* emu) {
 			emu->rbLastHashFrame = 0;
 			emu->rbPeerHashSeqSeen = 0;
 			atomic_store(&emu->rbDesyncs, 0);
+			atomic_store(&emu->rbSyncMode, 0);
+			atomic_store(&emu->rbForceMode, -1); // auto
+			atomic_store(&emu->rbForceWrong, 0);
+			memset(emu->rbMissWin, 0, sizeof(emu->rbMissWin));
+			emu->rbWinPos = emu->rbWinSum = 0;
+			emu->rbToSync = emu->rbToRollback = emu->rbFramesSync = 0;
 			emu->rbEngine = rbCreate(emu->core, R, L, 0,
 					rbPredictCb, rbTruthCb, rbCommitCb, emu);
 		}
@@ -2080,6 +2145,20 @@ int gba_link_net_rollback_active(GbaEmu* emu) {
 // healthy. The strict link ROM's red latch is the other, independent oracle.
 int gba_link_net_rollback_desyncs(GbaEmu* emu) {
 	return emu ? (int) atomic_load(&emu->rbDesyncs) : 0;
+}
+// Current link mode for the speed chip: 0 = rollback (full speed), 1 = synchronous
+// fallback. -1 if no rollback session.
+int gba_link_net_rollback_mode(GbaEmu* emu) {
+	if (!emu || !emu->rbEngine) return -1;
+	return atomic_load(&emu->rbSyncMode);
+}
+// Test/debug overrides: force the fallback mode (-1 auto, 0 rollback, 1 sync) and
+// force mispredictions (induce a bad window to exercise the controller).
+void gba_link_net_rollback_force_mode(GbaEmu* emu, int mode) {
+	if (emu) atomic_store(&emu->rbForceMode, mode);
+}
+void gba_link_net_rollback_force_wrong(GbaEmu* emu, int on) {
+	if (emu) atomic_store(&emu->rbForceWrong, on ? 1 : 0);
 }
 
 // v2.1 study trace control (platform-agnostic: only touches emu flags; the host's

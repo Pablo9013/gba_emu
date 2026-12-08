@@ -269,6 +269,13 @@ GBA_API void gba_link_net_set_rollback(GbaEmu* emu, int on);
 GBA_API int gba_link_net_rollback_active(GbaEmu* emu);
 // Exchanged-hash desync count this rollback session (0 = healthy).
 GBA_API int gba_link_net_rollback_desyncs(GbaEmu* emu);
+// Current link mode for the speed chip: 0 = rollback (full speed), 1 = sync
+// fallback, -1 = no rollback session.
+GBA_API int gba_link_net_rollback_mode(GbaEmu* emu);
+// Test/debug: force the fallback mode (-1 auto, 0 rollback, 1 sync) and force
+// mispredictions (to exercise the auto-controller's bad-window path).
+GBA_API void gba_link_net_rollback_force_mode(GbaEmu* emu, int mode);
+GBA_API void gba_link_net_rollback_force_wrong(GbaEmu* emu, int on);
 
 // --- v2.1 study tooling (debug) ---------------------------------------------
 // Record every link transfer (host side) to `path` as CSV "cycle,mode,word0,word1"
