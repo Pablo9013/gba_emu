@@ -925,3 +925,36 @@ Risk: M3a is the single largest piece of the whole v2.1 effort (it rewrites the 
 emu-thread SIO path). It is desktop-verifiable via M3d before any device time, so the
 device-gated work (M3f) only starts once M3d is green. **Experimental** label stays
 until M3f passes (M4).
+
+### 13.7.1 M3a–M3d results (2026-12-08)
+
+Built behind `gba_link_net_set_rollback` (OFF by default — the shipped v2.0
+synchronous path is untouched and is the fallback target), in small commits each
+re-verifying the flag-off baseline:
+- **M3a** — flag scaffolding; symmetric word/hash transport in `gba_link_net.c`
+  (`RBWORD{gi,word}` streamed by global transfer index, `RBHASH{frame,hash}`); the
+  live run path on the emu thread: when the flag is on, `netService` creates the
+  rollback engine (its own Multiplayer SIO driver, warmup=0) instead of `netSio`, and
+  the emu loop drives `rbStep` via `runRollbackFrame` — predict mirror-local, stream
+  local words, confirm with delivered words, roll back on mispredict, present the
+  head. Flow control (`rbPendingConfirm` + `RecvHi`) stalls rather than confirm an
+  undelivered frame (the live back-pressure the deterministic harness lacked).
+  Rollback runs **clock-timed, not audio-driven** (one `rbStep` emulates several
+  frames; confirmed-only audio is M3f).
+- **M3d gate: PASS** — `net_link_test`'s TCP delay/jitter proxy, two live peers,
+  rollback on, fixed-cadence ROM, **0 / 5 / 10 / 20 / 50 ms RTT + jitter**: both
+  committed states stay GREEN, exchanged-hash desync count 0, and **~236 committed
+  transfers/s at every RTT** (full 60 fps × 4/frame) versus the synchronous driver's
+  RTT-bound ~100/s at 50 ms — rollback hides the latency. Full suite 100/100 (v2.0
+  sync + rollback), flag-off path unchanged.
+- **M3c (adaptive fallback): mechanism in place, WIP.** A SYNC mode (predict = the
+  delivered word → no speculation, RTT-bound) + a windowed mispredict controller +
+  `gba_link_net_rollback_mode` for the chip. The core rollback path and the M3d gate
+  are unaffected, but the forced-bad-window fallback test (`GBA_RB_FALLBACK`) still
+  trips a desync under heavy mispredicts — to debug before the fallback counts as
+  done.
+
+**Remaining:** finish M3c (fallback desync), then **M3e** (Dart/UI chip:
+"Rollback"/"Sync (fallback)") and **M3f** (device-gated: on-device trade + battle,
+confirmed-only audio, real A35 burst timing). Device work hasn't started — it needs
+the two phones.
