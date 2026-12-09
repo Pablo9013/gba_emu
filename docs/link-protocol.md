@@ -1022,9 +1022,9 @@ link.** What was built and why it stopped:
 **A future attempt must start from the FOLLOW mechanism, not more index tweaks.** The
 contiguous-counter **M3d** code is the best working baseline (green / zero-desync /
 ~236 transfers/s at 0–50 ms RTT under natural play; only the adversarial high-mispredict
-+ variable-cadence torture case is unsolved). The failed single-owner attempt is in
-`git stash` on `feature/link-v2` (message: "v2.1 M3-A canonical-index attempt — failed
-0 % midpoint gate"); the full session post-mortem is in
++ variable-cadence torture case is unsolved). The failed single-owner attempt is
+preserved on the **`archive/rollback-single-owner-attempt`** branch (one commit on top
+of the adversarial repro, d160a27); the full session post-mortem is in
 `memory/v2-1-rollback-session2-result.md`.
 
 **Code state of the shelf:**

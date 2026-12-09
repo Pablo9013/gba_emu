@@ -143,7 +143,7 @@ builds entirely** (CMake `GBA_ENABLE_ROLLBACK`, OFF by default) — not merely o
 runtime — so shipping code always uses the synchronous driver. A future attempt
 should start from the single-clock-owner **FOLLOW** mechanism; see
 `docs/link-protocol.md` §13.9 and `memory/v2-1-rollback-session2-result.md` (the
-failed attempt is preserved in a `git stash` on `feature/link-v2`).
+failed attempt is preserved on the `archive/rollback-single-owner-attempt` branch).
 
 ```
 lib/input/
