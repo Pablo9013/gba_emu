@@ -65,6 +65,7 @@ class _LinkedEmulatorScreenState extends State<LinkedEmulatorScreen>
   int _active = 0; // 0 = game A, 1 = game B
   Offset? _pipPos; // PiP top-left once dragged; null = default corner
   bool _bothView = false; // spectator: both games big, no gamepad
+  int _delayD = 0; // fixed-delay link spike (Phase A): input-delay in transfers
 
   final GamepadChannel _gamepad = GamepadChannel();
   InputRouter? _router;
@@ -115,8 +116,25 @@ class _LinkedEmulatorScreenState extends State<LinkedEmulatorScreen>
         label: 'before link session with ${widget.gameA.name}');
     if (!mounted) return;
     _link = _a.core.linkLocal(_b.core); // A = player 0, B = player 1
+    _applyLinkDelay(); // fixed-delay spike: 0 by default (shipped behaviour)
     _applyActiveAudio();
     _ticker.start();
+  }
+
+  // Fixed-delay link spike (Phase A, docs/link-protocol.md §14): apply the current
+  // input-delay to BOTH cores (they must match). Set it in the overworld before the
+  // Cable Club so the trade/battle starts with the delay already active.
+  void _applyLinkDelay() {
+    _a.core.linkSetDelay(_delayD);
+    _b.core.linkSetDelay(_delayD);
+  }
+
+  void _cycleLinkDelay() {
+    const steps = [0, 9, 18, 27];
+    final next = steps[(steps.indexOf(_delayD) + 1) % steps.length];
+    setState(() => _delayD = next);
+    _applyLinkDelay();
+    _toast('Link delay: D = $_delayD transfers (set in overworld, then trade)');
   }
 
   void _applySystemUi() {
@@ -228,6 +246,15 @@ class _LinkedEmulatorScreenState extends State<LinkedEmulatorScreen>
             leading: Icon(Icons.info_outline),
             title: Text('Save states & fast-forward are off while linked'),
             enabled: false,
+          ),
+          ListTile(
+            leading: const Icon(Icons.timer_outlined),
+            title: Text('Link delay (debug): D = $_delayD transfers'),
+            subtitle: const Text('Tap to cycle 0 → 9 → 18 → 27 (set here, then trade)'),
+            onTap: () {
+              Navigator.pop(context);
+              _cycleLinkDelay();
+            },
           ),
           ListTile(
             leading: const Icon(Icons.close),
