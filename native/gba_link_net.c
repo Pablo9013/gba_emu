@@ -106,6 +106,7 @@ struct GbaNetLink {
 	_Atomic uint64_t rbPeerHash;      // latest committed-I/O-history hash from the peer
 	_Atomic uint32_t rbPeerHashFrame; // the frame that hash covers
 	_Atomic uint32_t rbPeerHashSeq;   // increments on each new peer hash (so emu notices)
+	_Atomic int32_t rbPartnerFrontier; // §13.8: partner's confirmed-frame frontier (-1 none)
 };
 
 #define RTT_SAMPLE_CAP 2048
@@ -252,6 +253,11 @@ static bool send_outmsg(GbaNetLink* link, const struct OutMsg* m) {
 		put_u32(buf + 9, (uint32_t) (m->hash >> 32));
 		len = 13;
 		break;
+	case GBA_NET_MSG_RBFRONT: // {frontier frame} (int32, -1 = none, carried in m->frame)
+		buf[0] = m->type;
+		put_u32(buf + 1, m->frame);
+		len = 5;
+		break;
 	case GBA_NET_MSG_KEEPALIVE:
 		buf[0] = m->type;
 		put_u32(buf + 1, m->frame);
@@ -283,6 +289,7 @@ static int msg_needed(const uint8_t* buf, size_t avail) {
 	case GBA_NET_MSG_TRANSFER:     return 18;
 	case GBA_NET_MSG_RBWORD:       return 7;
 	case GBA_NET_MSG_RBHASH:       return 13;
+	case GBA_NET_MSG_RBFRONT:      return 5;
 	case GBA_NET_MSG_HELLO:
 		if (avail < 9) return 0;         // need the fixed prefix to know nameLen
 		return 9 + buf[8];
@@ -385,6 +392,12 @@ static bool handle_msg(GbaNetLink* link, const uint8_t* buf, size_t len) {
 		atomic_store(&link->rbPeerHash, hash);
 		atomic_store(&link->rbPeerHashFrame, frame);
 		atomic_fetch_add(&link->rbPeerHashSeq, 1);
+		return true;
+	}
+	case GBA_NET_MSG_RBFRONT: {
+		int32_t f = (int32_t) get_u32(buf + 1);
+		int32_t cur = atomic_load(&link->rbPartnerFrontier);
+		if (f > cur) atomic_store(&link->rbPartnerFrontier, f); // monotonic
 		return true;
 	}
 	case GBA_NET_MSG_TRANSFER_ACK: {
@@ -590,6 +603,7 @@ GbaNetLink* GbaNetLinkStart(enum GbaNetRole role, const char* host, int port,
 	snprintf(link->name, sizeof(link->name), "%s", name ? name : "");
 	atomic_store(&link->state, GBA_NET_CONNECTING);
 	atomic_store(&link->rttMs, -1);
+	atomic_store(&link->rbPartnerFrontier, -1);
 	pthread_mutex_init(&link->mtx, NULL);
 	pthread_cond_init(&link->ackCv, NULL);
 	pthread_cond_init(&link->grantCv, NULL);
@@ -763,6 +777,14 @@ uint32_t GbaNetLinkRecvHi(const GbaNetLink* link) {
 void GbaNetLinkSendHash(GbaNetLink* link, uint32_t frame, uint64_t hash) {
 	struct OutMsg m = { .type = GBA_NET_MSG_RBHASH, .frame = frame, .hash = hash };
 	outbox_push(link, &m);
+}
+
+void GbaNetLinkSendFrontier(GbaNetLink* link, int32_t frame) {
+	struct OutMsg m = { .type = GBA_NET_MSG_RBFRONT, .frame = (uint32_t) frame };
+	outbox_push(link, &m);
+}
+int32_t GbaNetLinkPartnerFrontier(const GbaNetLink* link) {
+	return atomic_load(&((GbaNetLink*) link)->rbPartnerFrontier);
 }
 
 // Latest committed-I/O-history hash the peer sent, with its frame and a sequence

@@ -1061,48 +1061,50 @@ static void rbCommitCb(void* ctx, uint32_t frame, uint64_t stateHash) {
 // Drive one emulated frame through the rollback engine (replaces runOneFrame when
 // rollback is live). Returns true if it had to stall for the partner (wait, not
 // compute — the caller excludes that from the fps/compute overlay).
-static bool runRollbackFrame(GbaEmu* emu) {
-	bool stalled = false;
-	int sync = atomic_load(&emu->rbSyncMode);
-	// Flow control. Always: never confirm a frame whose partner words haven't arrived.
-	// In SYNC mode, additionally keep the head at the delivered frontier (don't run
-	// ahead of the partner) so predictions are the real word — no speculation.
-	uint32_t maxGi;
-	int guard = 0;
-	for (;;) {
-		int need = 0;
-		if (rbPendingConfirm(emu->rbEngine, &maxGi) &&
-				(int32_t) (GbaNetLinkRecvHi(emu->netLink) - maxGi) < 0) {
-			need = 1;
-		}
-		if (sync && (int32_t) (GbaNetLinkRecvHi(emu->netLink) - emu->rbSentHi) < 0) {
-			need = 1; // sync: wait for the partner to catch up to our last-sent word
-		}
-		if (!need || GbaNetLinkState(emu->netLink) != GBA_NET_READY ||
-				atomic_load(&emu->runState) != RS_RUNNING) {
-			break;
-		}
-		stalled = true;
-		struct timespec ts = { 0, 500000 }; // 0.5 ms; the net thread fills the ring
-		nanosleep(&ts, NULL);
-		if (++guard > 20000) break; // ~10s: partner vanished — let liveness tear down
-	}
-	if (atomic_load(&emu->runState) != RS_RUNNING) {
-		return stalled;
-	}
-	uint32_t rollsBefore = rbRollbacks(emu->rbEngine);
-	rbStep(emu->rbEngine);
-	atomic_store(&emu->netXfers, (uint32_t) rbTransfers(emu->rbEngine)); // committed count
+#define RB_SPEC_CAP 6u // max frames the head may run ahead of the confirmed line
 
-	// Adaptive fallback controller: a sliding window of "did this frame roll back".
-	// Above a threshold → fall back to synchronous; below → return to rollback.
-	// rbForceMode overrides for testing (-1 auto, 0 rollback, 1 sync).
-	int rolled = (rbRollbacks(emu->rbEngine) != rollsBefore) ? 1 : 0;
+static bool runRollbackFrame(GbaEmu* emu) {
+	RollbackEngine* e = emu->rbEngine;
+	bool stalled = false;
+	// §13.8 single-owner / finality-gated confirm: only confirm up through the partner's
+	// confirmed frontier + 1 — the partner has committed everything below, so those
+	// words are FINAL (won't be re-sent) and a confirm can never commit a non-final
+	// word → no desync, regardless of cadence changes under misprediction.
+	int32_t pfront = GbaNetLinkPartnerFrontier(emu->netLink);
+	int64_t maxConfirm = (int64_t) pfront + 1;
+	uint32_t head = rbHeadFrame(e), confirmed = rbConfirmedFrame(e);
+	uint32_t rollsBefore = rbRollbacks(e);
+	if (head - confirmed >= RB_SPEC_CAP) {
+		// Head is as far ahead as the ring allows: stop speculating, just keep
+		// confirming as the partner's frontier rises (wait, not compute).
+		stalled = true;
+		rbConfirmUpTo(e, maxConfirm);
+		struct timespec ts = { 0, 500000 };
+		nanosleep(&ts, NULL);
+	} else {
+		rbStepGated(e, maxConfirm); // advance head + confirm up to the frontier
+	}
+	atomic_store(&emu->netXfers, (uint32_t) rbTransfers(e)); // committed count
+	confirmed = rbConfirmedFrame(e);
+	head = rbHeadFrame(e);
+	if (getenv("RBDIAG")) {
+		static int dc = 0;
+		if ((dc++ & 63) == 0) {
+			fprintf(stderr, "rbdiag[%d] head=%u confirmed=%u pfront=%d stalled=%d xfers=%llu rolls=%u resim=%llu recvHi=%u\n",
+					(int) emu->netRole, head, confirmed, (int) pfront, (int) stalled,
+					(unsigned long long) rbTransfers(e), rbRollbacks(e),
+					(unsigned long long) rbResimFrames(e), GbaNetLinkRecvHi(emu->netLink));
+		}
+	}
+
+	// Adaptive fallback controller (M3c): windowed "did this frame roll back".
+	int rolled = (rbRollbacks(e) != rollsBefore) ? 1 : 0;
 	emu->rbWinSum -= emu->rbMissWin[emu->rbWinPos];
 	emu->rbMissWin[emu->rbWinPos] = (uint8_t) rolled;
 	emu->rbWinSum += rolled;
 	emu->rbWinPos = (emu->rbWinPos + 1) % (int) sizeof(emu->rbMissWin);
 	int force = atomic_load(&emu->rbForceMode);
+	int sync = atomic_load(&emu->rbSyncMode);
 	int want = sync;
 	if (force >= 0) {
 		want = force;
@@ -1117,14 +1119,20 @@ static bool runRollbackFrame(GbaEmu* emu) {
 	}
 	if (want) emu->rbFramesSync++;
 
-	// Stream this frame's freshly-produced local words to the peer (by global gi).
-	uint32_t firstGi; const uint16_t* lw;
-	int n = rbHeadLocal(emu->rbEngine, &firstGi, &lw);
-	for (int i = 0; i < n; ++i) {
-		uint32_t gi = firstGi + (uint32_t) i;
-		if ((int32_t) (gi - emu->rbSentHi) >= 0) {
-			GbaNetLinkSendWord(emu->netLink, gi, lw[i]);
-			emu->rbSentHi = gi + 1;
+	// Tell the partner how far we've confirmed, so it can confirm up to there.
+	GbaNetLinkSendFrontier(emu->netLink, (int32_t) confirmed - 1);
+	// Stream the newly-produced HEAD frame's words by CANONICAL gi (frame*RB_MAXK+j).
+	// On a rollback, re-send the frames that changed so the partner gets the correction
+	// (the net ring overrides by gi). For a send-value-independent ROM nothing changes,
+	// so the head send alone suffices; re-send only kicks in when a frame resimulated.
+	if (head > 0) {
+		uint32_t startF = (rolled && confirmed < head - 1) ? confirmed : head - 1;
+		for (uint32_t F = startF; F < head; ++F) {
+			uint32_t firstGi; const uint16_t* lw;
+			int n = rbFrameLocal(e, F, &firstGi, &lw);
+			for (int j = 0; j < n; ++j) {
+				GbaNetLinkSendWord(emu->netLink, firstGi + (uint32_t) j, lw[j]);
+			}
 		}
 	}
 	// Ship our committed hash periodically; compare any the peer has sent.

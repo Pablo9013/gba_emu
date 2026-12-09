@@ -17,6 +17,12 @@
 // machine state + save data + RTC — exactly what rollback restores (see §12(c)).
 #define RB_STATE_FLAGS (SAVESTATE_SAVEDATA | SAVESTATE_RTC)
 #define RB_MAX_TF 16384   // transfers per frame cap (asserted); strict ROM << this
+// v2.1 M3-A: the word index is CANONICAL — gi = frameIndex*RB_MAXK + j. Unlike a
+// cumulative counter, this never inherits a speculative cadence (a mispredict that
+// changes transfers/frame can't shift the index), so both peers pair words by the
+// same gi even when values are re-sent corrected. RB_MAXK must exceed any frame's
+// transfer count (link ROMs do <= ~9/frame; 64 is ample).
+#define RB_MAXK 64u
 
 typedef struct {
 	uint32_t frameIndex;
@@ -124,8 +130,7 @@ static uint16_t rbOwnWord(struct GBASIO* sio) {
 }
 
 static uint16_t rbRemoteFor(RollbackEngine* e, uint16_t own) {
-	uint32_t gi = e->gXfer++;    // global index; reproducible because we reset gXfer
-	                            // to the frame's firstTransfer before any resim.
+	uint32_t gi = e->curSlot->firstTransfer + e->curInFrame; // canonical: frame*RB_MAXK + j
 	uint16_t remote = e->policyTruth ? e->truth(e->ctx, gi)
 			: e->predict(e->ctx, gi, own);
 	if (e->curInFrame < RB_MAX_TF) {
@@ -178,11 +183,11 @@ static void install_driver(RollbackEngine* e) {
 static void simulate_frame(RollbackEngine* e, uint32_t F, bool policyTruth) {
 	RbSlot* slot = &e->ring[F % e->R];
 	slot->frameIndex = F;
-	slot->firstTransfer = e->gXfer;   // global counter at this frame's start
+	slot->firstTransfer = F * RB_MAXK; // canonical frame base (never speculative)
 	e->curSlot = slot;
 	e->curInFrame = 0;
 	e->policyTruth = policyTruth;
-	e->core->runFrame(e->core);        // transfers advance e->gXfer
+	e->core->runFrame(e->core);
 	slot->nTransfers = (uint16_t) e->curInFrame;
 	if (e->curInFrame > e->maxTf) e->maxTf = e->curInFrame;
 	snapshot_into(e->core, &slot->state, &slot->cap, &slot->len);
@@ -230,12 +235,22 @@ void rbDestroy(RollbackEngine* e) {
 	free(e);
 }
 
-int rbStep(RollbackEngine* e) {
-	uint32_t F = (uint32_t) (++e->head);
-	simulate_frame(e, F, /*policyTruth=*/ false); // speculative head
+// Advance the speculative head one frame, then confirm every frame from the current
+// confirmed point up through `maxConfirmFrame` (inclusive) that the partner's final
+// words are available for — rolling back + resimulating any whose prediction was
+// wrong. `maxConfirmFrame` is the live link's flow-control gate: the caller only
+// raises it once the partner's words for that frame are final (delivered, won't be
+// re-sent), so a confirm never commits a non-final word → no desync. Returns the
+// number of frames resimulated this step.
+// Confirm every frame from the current confirmed point up through min(maxConfirmFrame,
+// head-1) whose prediction can be checked, rolling back + resimulating on a mismatch.
+// Does NOT advance the head — so the caller can keep confirming (and un-stick the
+// speculation cap) even when it must stop speculating. Returns frames resimulated.
+int rbConfirmUpTo(RollbackEngine* e, int64_t maxConfirmFrame) {
 	int resimmed = 0;
-	if ((int64_t) F >= e->L) {
-		uint32_t C = F - (uint32_t) e->L;    // frame to confirm (== e->confirmed)
+	uint32_t F = (uint32_t) e->head; // the current speculative head (already simulated)
+	while ((int64_t) e->confirmed <= maxConfirmFrame && (int64_t) e->confirmed < e->head) {
+		uint32_t C = e->confirmed;
 		RbSlot* cs = &e->ring[C % e->R];
 		bool mismatch = false;
 		for (uint16_t j = 0; j < cs->nTransfers && !mismatch; ++j) {
@@ -245,27 +260,38 @@ int rbStep(RollbackEngine* e) {
 		}
 		if (mismatch) {
 			e->rollbacks++;
-			// Restart from the CONFIRMED line (end of frame C-1), never from a ring
-			// slot: resimulate C with the truth words (→ canonical, committable C),
-			// then C+1..head with predictions to rebuild the speculative line.
+			// Restart from the CONFIRMED line (end of frame C-1), never a ring slot:
+			// resim C with the truth words (→ canonical, committable C), then C+1..head
+			// with predictions to rebuild the speculative line.
 			restore_from(e->core, e->confState, e->confLen);
-			e->gXfer = cs->firstTransfer;  // replay the exact same transfer indices
 			for (uint32_t G = C; G <= F; ++G) {
 				simulate_frame(e, G, /*policyTruth=*/ (G == C));
 				e->resimFrames++;
 				resimmed++;
 			}
+			cs = &e->ring[C % e->R]; // re-fetch (slot rewritten by the resim)
 		}
-		RbSlot* cc = &e->ring[C % e->R];
 		// Advance the confirmed line to the end of the now-committed frame C.
-		if (cc->len > e->confCap) { e->confState = realloc(e->confState, cc->len); e->confCap = cc->len; }
-		memcpy(e->confState, cc->state, cc->len);
-		e->confLen = cc->len;
-		e->transfers += cc->nTransfers;
-		e->commit(e->ctx, C, cc->hash);
+		if (cs->len > e->confCap) { e->confState = realloc(e->confState, cs->len); e->confCap = cs->len; }
+		memcpy(e->confState, cs->state, cs->len);
+		e->confLen = cs->len;
+		e->transfers += cs->nTransfers;
+		e->commit(e->ctx, C, cs->hash);
 		e->confirmed = C + 1;
 	}
 	return resimmed;
+}
+
+// Advance the speculative head one frame, then confirm up through maxConfirmFrame.
+int rbStepGated(RollbackEngine* e, int64_t maxConfirmFrame) {
+	++e->head;
+	simulate_frame(e, (uint32_t) e->head, /*policyTruth=*/ false); // speculative head
+	return rbConfirmUpTo(e, maxConfirmFrame);
+}
+
+// Fixed-lag wrapper (desktop M1/M2 oracles): confirm the frame that is now L old.
+int rbStep(RollbackEngine* e) {
+	return rbStepGated(e, e->head + 1 - (int64_t) e->L);
 }
 
 void rbRestoreConfirmed(RollbackEngine* e) {
@@ -286,6 +312,16 @@ int rbFrameRemote(const RollbackEngine* e, uint32_t frame, const uint16_t** word
 	const RbSlot* s = &e->ring[frame % e->R];
 	if (s->frameIndex != frame) return -1; // scrolled out of the ring
 	if (words) *words = s->used;
+	return s->nTransfers;
+}
+
+// Our own words for a frame + its canonical first gi (frame*RB_MAXK) — for streaming
+// / re-sending to the peer. Returns the transfer count, or -1 if scrolled out.
+int rbFrameLocal(const RollbackEngine* e, uint32_t frame, uint32_t* firstGi, const uint16_t** words) {
+	const RbSlot* s = &e->ring[frame % e->R];
+	if (s->frameIndex != frame) return -1;
+	if (firstGi) *firstGi = s->firstTransfer;
+	if (words) *words = s->local;
 	return s->nTransfers;
 }
 

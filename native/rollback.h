@@ -53,6 +53,14 @@ void rbDestroy(RollbackEngine* e);
 // Returns the number of frames resimulated this step (0 = no rollback).
 int rbStep(RollbackEngine* e);
 
+// Live-link variant: advance the head one frame, then confirm every frame up through
+// `maxConfirmFrame` whose partner words are final (the caller gates this on the
+// partner's confirmed frontier). Returns frames resimulated.
+int rbStepGated(RollbackEngine* e, int64_t maxConfirmFrame);
+// Confirm (and roll back) up through maxConfirmFrame WITHOUT advancing the head — for
+// when the caller must stop speculating (ring/latency cap) but can still confirm.
+int rbConfirmUpTo(RollbackEngine* e, int64_t maxConfirmFrame);
+
 // Restore the core to the last CONFIRMED (committed) state — e.g. to inspect the
 // committed machine state after a soak (a self-checking link ROM latches an error
 // into that state if any committed frame ever desynced).
@@ -68,6 +76,8 @@ uint32_t rbConfirmLag(const RollbackEngine* e);
 // desync hash. Returns the transfer count and sets *words, or -1 if the frame has
 // already scrolled out of the ring.
 int rbFrameRemote(const RollbackEngine* e, uint32_t frame, const uint16_t** words);
+// Our own words for a frame + its canonical first gi; -1 if scrolled out of the ring.
+int rbFrameLocal(const RollbackEngine* e, uint32_t frame, uint32_t* firstGi, const uint16_t** words);
 
 // Flow control (live link): sets *maxGiExclusive to the partner-word gi range the
 // NEXT rbStep will confirm; the caller must have delivered words up to there before

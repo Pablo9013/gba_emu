@@ -35,6 +35,7 @@ enum {
 	GBA_NET_MSG_TRANSFER_ACK = 0x11,
 	GBA_NET_MSG_RBWORD       = 0x12, // v2.1 M3: speculative rollback word {gi, word}
 	GBA_NET_MSG_RBHASH       = 0x13, // v2.1 M3: committed I/O-history hash {frame, hash}
+	GBA_NET_MSG_RBFRONT      = 0x14, // v2.1 M3-A: confirmed-frontier {frame} (finality gate)
 	GBA_NET_MSG_KEEPALIVE    = 0x20,
 	GBA_NET_MSG_BYE          = 0x2F,
 };
@@ -171,6 +172,11 @@ uint32_t GbaNetLinkRecvHi(const GbaNetLink* link);
 // Periodic committed-I/O-history hash exchange (desync tripwire, §13.6).
 void GbaNetLinkSendHash(GbaNetLink* link, uint32_t frame, uint64_t hash);
 int GbaNetLinkGetPeerHash(const GbaNetLink* link, uint32_t* frame, uint64_t* hash, uint32_t* seq);
+// §13.8 single-owner: exchange the confirmed-frame frontier. A peer only confirms a
+// frame once the partner's frontier shows that frame's words are final (won't be
+// re-sent), so a confirm never commits a non-final word.
+void GbaNetLinkSendFrontier(GbaNetLink* link, int32_t frame);
+int32_t GbaNetLinkPartnerFrontier(const GbaNetLink* link); // -1 = none yet
 
 // --- RTT measurement (debug Link-test screen, §11) --------------------------
 // A self-contained synthetic ping load that needs no emulated game: the host
