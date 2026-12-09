@@ -276,6 +276,8 @@ GBA_API int gba_link_net_rollback_mode(GbaEmu* emu);
 // mispredictions (to exercise the auto-controller's bad-window path).
 GBA_API void gba_link_net_rollback_force_mode(GbaEmu* emu, int mode);
 GBA_API void gba_link_net_rollback_force_wrong(GbaEmu* emu, int on);
+// A-gate test: adversarially mispredict ~pct% of partner words (0 = off).
+GBA_API void gba_link_net_rollback_test_mispredict(GbaEmu* emu, int pct);
 
 // --- v2.1 study tooling (debug) ---------------------------------------------
 // Record every link transfer (host side) to `path` as CSV "cycle,mode,word0,word1"

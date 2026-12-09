@@ -667,6 +667,42 @@ static void run_rollback(const char* rom, const char* workdir, int delayMs, int 
 	teardown_linked(a, b, &px);
 }
 
+// v2.1 M3-A gate: rollback under an ADVERSARIAL value predictor (mispredicts ~pct%)
+// through the delay/jitter proxy. The committed line must stay GREEN (ROM red-latch),
+// exchanged state hashes must match (zero desync), and the link must keep progressing
+// (no deadlock). Reports transfers/s per case. Run with the variable-cadence ROM.
+static void run_rollback_adversarial(const char* rom, const char* workdir,
+		int delayMs, int jitterMs, int pct, int runMs) {
+	printf("--- A-GATE @ %dms one-way (RTT ~%dms, jitter %dms), mispredict %d%% ---\n",
+			delayMs, delayMs * 2, jitterMs, pct);
+	GbaEmu *a, *b;
+	struct Proxy px;
+	int green = setup_linked_rb(rom, workdir, delayMs, jitterMs, &a, &b, &px); // links at 0% first
+	CHECK(green, "both reach GREEN before the adversary");
+	if (green) {
+		gba_link_net_rollback_test_mispredict(a, pct);
+		gba_link_net_rollback_test_mispredict(b, pct);
+		uint32_t x0 = gba_link_net_transfers(a);
+		int64_t t0 = now_ms();
+		int slipped = 0;
+		for (int i = 0; i < runMs / 10; ++i) {
+			sleep_ms(10);
+			if (center_is_green(a) != 1 || center_is_green(b) != 1) { slipped = 1; }
+			if (gba_link_net_state(a) == 3 || gba_link_net_state(b) == 3) break;
+		}
+		int64_t dt = now_ms() - t0;
+		uint32_t xa = gba_link_net_transfers(a), xb = gba_link_net_transfers(b);
+		double rate = (xa - x0) * 1000.0 / (dt ? dt : 1);
+		int da = gba_link_net_rollback_desyncs(a), db = gba_link_net_rollback_desyncs(b);
+		printf("       transfers A=%u B=%u; %.0f/s; desync A=%d B=%d; slipped=%d\n",
+				xa, xb, rate, da, db, slipped);
+		CHECK(!slipped, "committed stays GREEN under the adversary (no desync)");
+		CHECK(da == 0 && db == 0, "exchanged state hashes match (zero desync)");
+		CHECK(rate > 30, "link keeps progressing (no deadlock)");
+	}
+	teardown_linked(a, b, &px);
+}
+
 // Measure link health + rate over `ms`, returning committed transfers/sec; sets
 // *slipped if either side loses green.
 static double rb_phase(GbaEmu* a, GbaEmu* b, int ms, int* slipped) {
@@ -724,6 +760,23 @@ int main(int argc, char** argv) {
 	srand(1234);
 	// Fast iteration for M3d: GBA_RB_ONLY skips the v2.0 sync suite, runs rollback only.
 	int rbOnly = getenv("GBA_RB_ONLY") != NULL;
+	// A-gate (§13.8): adversarial 5/20/50% mispredict across the RTT sweep. Run with
+	// the variable-cadence ROM as argv[5]. GBA_RB_AGATE_PCT / _RTT narrow it for iter.
+	if (getenv("GBA_RB_AGATE") && argc >= 6) {
+		const int pcts[] = { 0, 5, 20, 50 };
+		const int ows[] = { 0, 2, 5, 10, 25 }; // one-way ms -> RTT 0/4/10/20/50
+		const char* pctEnv = getenv("GBA_RB_AGATE_PCT");
+		const char* rttEnv = getenv("GBA_RB_AGATE_OW");
+		for (unsigned pi = 0; pi < sizeof(pcts) / sizeof(pcts[0]); ++pi) {
+			if (pctEnv && pcts[pi] != atoi(pctEnv)) continue;
+			for (unsigned ri = 0; ri < sizeof(ows) / sizeof(ows[0]); ++ri) {
+				if (rttEnv && ows[ri] != atoi(rttEnv)) continue;
+				run_rollback_adversarial(argv[5], argv[2], ows[ri], ows[ri] ? 2 : 0, pcts[pi], 4000);
+			}
+		}
+		printf(failures ? "\n%d check(s) failed\n" : "\nall checks passed\n", failures);
+		return failures ? 1 : 0;
+	}
 	if (rbOnly && argc >= 6) {
 		run_rollback(argv[5], argv[2], 0, 0, 5000);
 		run_rollback(argv[5], argv[2], 2, 1, 5000);

@@ -216,6 +216,7 @@ struct GbaEmu {
 	_Atomic int rbSyncMode;        // 1 = synchronous fallback is active (shown in UI)
 	_Atomic int rbForceMode;       // test/override: -1 auto, 0 force rollback, 1 force sync
 	_Atomic int rbForceWrong;      // test hook: deliberately mispredict (induce a bad window)
+	_Atomic int rbMispredictPct;   // A-gate test: adversarially mispredict ~this % of words
 	uint32_t rbRollPrev;           // rollbacks at the last window tick
 	uint8_t rbMissWin[64];         // sliding window of per-frame rollback flags
 	int rbWinPos, rbWinSum;
@@ -1006,6 +1007,15 @@ static uint16_t rbPredictCb(void* ctx, uint32_t gi, uint16_t own) {
 	if (atomic_load(&emu->rbForceWrong)) {
 		return own ^ 0x5A5A; // test hook: a deliberately wrong guess (a bad window)
 	}
+	int pct = atomic_load(&emu->rbMispredictPct);
+	if (pct > 0) {
+		// A-gate adversary: deterministically (by gi) mispredict ~pct% of words with a
+		// plausible-but-wrong value. Exercises genuine value rollbacks at a chosen rate.
+		uint32_t h = (gi * 2654435761u) >> 24; // cheap hash of the index
+		if ((int) (h % 100u) < pct) {
+			return own ^ 0x00FF; // wrong (flips the low byte the counter ROM checks)
+		}
+	}
 	if (atomic_load(&emu->rbSyncMode)) {
 		// Synchronous mode: predict the REAL delivered word → never mispredict, never
 		// roll back. Flow control keeps the head at the delivered frontier so this is
@@ -1160,6 +1170,7 @@ static void netService(GbaEmu* emu) {
 			atomic_store(&emu->rbSyncMode, 0);
 			atomic_store(&emu->rbForceMode, -1); // auto
 			atomic_store(&emu->rbForceWrong, 0);
+			// (rbMispredictPct is a test knob set by the harness; don't reset it here.)
 			memset(emu->rbMissWin, 0, sizeof(emu->rbMissWin));
 			emu->rbWinPos = emu->rbWinSum = 0;
 			emu->rbToSync = emu->rbToRollback = emu->rbFramesSync = 0;
@@ -2156,6 +2167,9 @@ int gba_link_net_rollback_mode(GbaEmu* emu) {
 // force mispredictions (induce a bad window to exercise the controller).
 void gba_link_net_rollback_force_mode(GbaEmu* emu, int mode) {
 	if (emu) atomic_store(&emu->rbForceMode, mode);
+}
+void gba_link_net_rollback_test_mispredict(GbaEmu* emu, int pct) {
+	if (emu) atomic_store(&emu->rbMispredictPct, pct < 0 ? 0 : (pct > 100 ? 100 : pct));
 }
 void gba_link_net_rollback_force_wrong(GbaEmu* emu, int on) {
 	if (emu) atomic_store(&emu->rbForceWrong, on ? 1 : 0);
