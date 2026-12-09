@@ -1040,3 +1040,49 @@ of the adversarial repro, d160a27); the full session post-mortem is in
   fallback cycle (M3c WIP: its exchanged-hash tripwire still fires — expected), or
   `GBA_RB_AGATE=1` for the §13.8 adversarial 5/20/50 % sweep across the RTT range
   (narrow with `GBA_RB_AGATE_PCT` / `GBA_RB_AGATE_OW`).
+
+### 13.9.1 FOLLOW spike — result: **GO (scoped)**, 2026-12-09
+
+A one-session spike (branch `spike/rollback-follow`, `feature/link-v2` untouched) to
+decide whether to attempt the single-clock-owner FOLLOW build. Rather than build the
+follower-pacing first, the spike used the existing desktop rollback tests as probes to
+*localize* the risk by running the variable-cadence ROM through paths that currently
+only use the fixed-cadence one. The result sharply narrows where the problem lives.
+
+**Evidence (strict/rbfix = fixed cadence, rbvar = variable cadence):**
+
+| Test | ROM | Mispredict | Result |
+|---|---|---|---|
+| `rollback_test` (single-core engine, ground-truth compare) | **rbvar** | **every transfer** (`predict_wrong`) | **PASS** — 2996 rollbacks, **0 hash mismatches**, committed bit-identical to ground truth, resim depth bounded by lag, committed state GREEN |
+| `net_rollback_test` (two-peer, independent per-peer index) | rbfix | realistic 1/16 | PASS — all 9 scenarios, 0 desync, GREEN (control) |
+| `net_rollback_test` (two-peer, independent per-peer index) | **rbvar** | realistic 1/16 | **FAIL — runaway/hang** once lag ≥ 3 frames (20–50 ms RTT); earlier sweeps pass, then a frame never completes (`timeout`, exit 124) |
+
+**Interpretation.** The rollback engine's speculate → roll back → resimulate machinery
+**already reconstructs ground truth on variable cadence under maximal misprediction**
+(single-core rbvar passes). That was the deepest unknown and it is resolved favourably.
+The *only* thing that breaks is the **two-peer case**: with each peer numbering
+transfers by its own running counter, a misprediction-induced cadence change desynchs
+the two peers' indices, a peer is then fed the wrong partner word for a transfer, and
+its link ROM spins waiting for the value it expected → the frame never completes (the
+observed hang). Fixed cadence never triggers this because the per-peer counters stay
+aligned for free — which is exactly the assumption `net_rollback_test` documents.
+
+This is precisely what FOLLOW is designed to remove: a **leader-owned transfer index**
+(both peers pair by the leader's N) plus the follower **paced to the leader's cadence**
+makes the two peers agree on what each transfer is, regardless of speculation. That
+**reduces the two-peer problem to the single-core problem — which already passes.**
+
+**Decision: GO**, scoped — proceed to the FOLLOW build, because the spike retires the
+fundamental correctness risk (variable-cadence rollback works) and localizes the
+remaining work to index agreement + follower pacing, which is engineering, not an
+unknown. Honest caveats carried forward: (1) the spike did **not** yet build the
+follower-pacing end-to-end, so the reduction argument, though sound, is unproven in
+code; (2) pacing the follower core as an externally-clocked child *during speculation
+and rollback* may surface new issues; (3) the prior attempt failed, so stage-gate it.
+
+**First milestone of the build (the real deliverable, now de-risked):** extend the
+two-core desktop harness so one peer is the leader (authoritative N + per-frame
+schedule) and the follower is confirmed against the leader's schedule and paced to the
+leader's cadence (reuse the §5 cycle-exact guest-apply from the v2.0 driver). Success =
+the **rbvar two-peer hang becomes a clean, zero-desync pass** at 0/20/50 ms RTT. If that
+milestone fails, stop — it would mean index agreement alone isn't sufficient.
