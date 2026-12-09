@@ -1041,7 +1041,7 @@ of the adversarial repro, d160a27); the full session post-mortem is in
   `GBA_RB_AGATE=1` for the §13.8 adversarial 5/20/50 % sweep across the RTT range
   (narrow with `GBA_RB_AGATE_PCT` / `GBA_RB_AGATE_OW`).
 
-### 13.9.1 FOLLOW spike — result: **GO (scoped)**, 2026-12-09
+### 13.9.1 FOLLOW spike, part 1 — risk localized (decisive test still open), 2026-12-09
 
 A one-session spike (branch `spike/rollback-follow`, `feature/link-v2` untouched) to
 decide whether to attempt the single-clock-owner FOLLOW build. Rather than build the
@@ -1072,17 +1072,55 @@ This is precisely what FOLLOW is designed to remove: a **leader-owned transfer i
 makes the two peers agree on what each transfer is, regardless of speculation. That
 **reduces the two-peer problem to the single-core problem — which already passes.**
 
-**Decision: GO**, scoped — proceed to the FOLLOW build, because the spike retires the
-fundamental correctness risk (variable-cadence rollback works) and localizes the
-remaining work to index agreement + follower pacing, which is engineering, not an
-unknown. Honest caveats carried forward: (1) the spike did **not** yet build the
-follower-pacing end-to-end, so the reduction argument, though sound, is unproven in
-code; (2) pacing the follower core as an externally-clocked child *during speculation
-and rollback* may surface new issues; (3) the prior attempt failed, so stage-gate it.
+**This is NOT a GO.** Part 1 only localized the risk; it did not build or test the
+follower pacing, which is the decisive question. The finding is favourable but the
+spike's actual deliverable — a follower paced to the leader's schedule, speculating on
+the leader's timing and re-aligning via rollback — is tested in part 2 below. The
+GO/NO-GO is decided there, by evidence, with nothing in between.
 
-**First milestone of the build (the real deliverable, now de-risked):** extend the
-two-core desktop harness so one peer is the leader (authoritative N + per-frame
-schedule) and the follower is confirmed against the leader's schedule and paced to the
-leader's cadence (reuse the §5 cycle-exact guest-apply from the v2.0 driver). Success =
-the **rbvar two-peer hang becomes a clean, zero-desync pass** at 0/20/50 ms RTT. If that
-milestone fails, stop — it would mean index agreement alone isn't sufficient.
+### 13.9.2 FOLLOW spike, part 2 — result: **NO-GO**, 2026-12-09
+
+Built a desktop test (`native/test/spike_follow_test.c`, branch
+`spike/rollback-follow`): capture a leader schedule, run a follower **child** core paced
+to it (completion scheduled at the leader's cycle, as the v2.0 guest does), first as
+ground truth then speculatively with a "same slots as the previous frame" timing
+predictor + rollback, comparing committed per-frame state hashes. It **did not pass**,
+and failed for two reasons that matter more than the test itself:
+
+1. **A cleanly-playing leader's schedule is NOT variable.** Captured from a leader that
+   never mispredicts, rbvar clocks a *steady* `K = 3` transfers/frame (strict: 4–5,
+   also steady). The variable cadence that broke the both-owner model is
+   **misprediction-induced**, not a property the leader "owns" and streams. So the
+   "leader captures a variable schedule, follower replays it" framing is wrong at the
+   root — there is no variable schedule to capture from the authoritative (committed)
+   side.
+2. **A standalone child core driven by a synthetic schedule never reaches GREEN**, even
+   in ground truth (no speculation). The real guest reaches phase through the live
+   handshake with a real host (exchanging real words, incl. boot); feeding a child a
+   synthetic counter schedule does not reproduce that, so the follower never gets in
+   phase and every committed hash differs. The pacing primitive is not faithfully
+   reproducible in isolation from a real leader.
+
+**Why this is decisive, not just a buggy harness.** Both failures point to the same
+thing: the follower and the leader are *coupled* — the follower only reaches a valid
+state by exchanging real words with a leader through the handshake, and the only
+cadence variability that exists is produced by *each side's own speculation/rollback*
+against the other's live words. A faithful test therefore requires **two coupled cores,
+each with a live rollback engine, one clocking and one following** — i.e. essentially
+the whole feature. The risk the spike set out to isolate (follower predicts leader
+timing, re-aligns via rollback) **cannot be isolated from the full two-core build**; the
+reduced single-core-schedule-replay harness can neither reproduce variable cadence nor
+bring the follower into phase.
+
+**Decision: NO-GO under the time-box.** The decisive test could not be built and passed
+in one focused session, because a faithful version of it is not a spike — it is the
+feature. Per the standing rule, rollback stays **shelved and compiled out of release**;
+v2.0's synchronous link ships as-is. What part 1 established still stands and is worth
+keeping for any future attempt: the rollback/resim engine is correct on variable cadence
+in isolation (single-core, maximal mispredict, zero desync), so a future effort should
+go straight to the **coupled two-core leader/follower build with both engines live** —
+not another reduced spike — and budget it as a multi-session feature, stage-gated on the
+two-core rbvar case going from the observed hang to zero desync.
+
+Spike code: `native/test/spike_follow_test.c` + its `GBA_BRIDGE_TESTS` target, on branch
+`spike/rollback-follow` (kept for the record; `feature/link-v2` untouched).

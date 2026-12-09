@@ -148,4 +148,11 @@ if(GBA_BRIDGE_TESTS)
 		add_executable(net_link_test test/net_link_test.c)
 		target_link_libraries(net_link_test PRIVATE gbabridge Threads::Threads)
 	endif()
+	# v2.1 FOLLOW spike (branch spike/rollback-follow): leader-owned schedule + follower
+	# paced to it while speculating, with timing prediction + rollback (direct mGBA API).
+	add_executable(spike_follow_test test/spike_follow_test.c)
+	target_include_directories(spike_follow_test PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(spike_follow_test PRIVATE ${MGBA_DEFINES})
+	target_link_libraries(spike_follow_test PRIVATE mgba Threads::Threads)
 endif()
