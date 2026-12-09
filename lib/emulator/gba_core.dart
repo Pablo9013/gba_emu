@@ -170,6 +170,7 @@ class _Bindings {
         linkPlayers = lib.lookupFunction<_LinkPlayersC, _LinkPlayers>('gba_link_players'),
         linkPlayerId = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_player_id'),
         linkWaiting = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_waiting'),
+        linkSetDelay = lib.lookupFunction<_SetVoidIntC, _SetVoidInt>('gba_link_set_delay'),
         setAudioMuted = lib.lookupFunction<_SetVoidIntC, _SetVoidInt>('gba_set_audio_muted'),
         linkNetCreate = lib.lookupFunction<_NetCreateC, _NetCreate>('gba_link_net_create'),
         linkNetDestroy = lib.lookupFunction<_VoidEmuC, _VoidEmu>('gba_link_net_destroy'),
@@ -221,6 +222,7 @@ class _Bindings {
   final _LinkPlayers linkPlayers;
   final _IntEmu linkPlayerId;
   final _IntEmu linkWaiting;
+  final _SetVoidInt linkSetDelay;
   final _SetVoidInt setAudioMuted;
   final _NetCreate linkNetCreate;
   final _VoidEmu linkNetDestroy;
@@ -342,6 +344,11 @@ abstract interface class EmuCore {
 
   /// True while parked waiting for the link partner.
   bool get linkWaiting;
+
+  /// Fixed-delay link spike (spike/delay-link): receive the partner's word from
+  /// [transfers] SIO transfers earlier (deterministic input-delay, no speculation).
+  /// Both linked cores must use the same value. 0 = off. See docs/link-protocol §14.
+  void linkSetDelay(int transfers);
 
   /// Mute/unmute this core's audio (the inactive linked game is muted).
   void setAudioMuted(bool muted);
@@ -545,6 +552,11 @@ class GbaCore implements EmuCore {
   /// True while this core is parked waiting for its link partner (overlay hint).
   @override
   bool get linkWaiting => _bindings.linkWaiting(_check()) != 0;
+
+  /// Fixed-delay link spike (spike/delay-link): set the input-delay depth in SIO
+  /// transfers for this core (both linked cores must match). 0 = off.
+  @override
+  void linkSetDelay(int transfers) => _bindings.linkSetDelay(_check(), transfers);
 
   /// Mutes/unmutes this core's audio. While linked, only the active game's sound
   /// plays, so the inactive one is muted (it then runs clock-timed at 1.0x).

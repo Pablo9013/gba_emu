@@ -144,6 +144,9 @@ class FakeEmuCore implements EmuCore {
   int get linkPlayerId => playerId;
   @override
   bool get linkWaiting => false;
+  int linkDelay = 0; // fake-local: records the last linkSetDelay for assertions
+  @override
+  void linkSetDelay(int transfers) => linkDelay = transfers;
   @override
   void setAudioMuted(bool muted) => audioMuted = muted;
 

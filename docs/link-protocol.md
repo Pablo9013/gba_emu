@@ -1040,3 +1040,56 @@ of the adversarial repro, d160a27); the full session post-mortem is in
   fallback cycle (M3c WIP: its exchanged-hash tripwire still fires — expected), or
   `GBA_RB_AGATE=1` for the §13.8 adversarial 5/20/50 % sweep across the RTT range
   (narrow with `GBA_RB_AGATE_PCT` / `GBA_RB_AGATE_OW`).
+
+## 14. Fixed-delay link (no speculation) — the practical alternative to rollback
+
+After rollback was shelved (§13.9, NO-GO), the direction changed to a **fixed-delay**
+(input-delay) link: never speculate; deliver the partner's **real** words with a fixed,
+symmetric, deterministic delay `D` (in SIO transfers). Each side acts on partner data
+that is `D` transfers old. Rationale from the rollback post-mortem: cadence variability
+was *misprediction-induced*; with no speculation there is no misprediction, so clean
+play has a steady cadence and this failure mode cannot occur. Latency is hidden as long
+as the one-way delivery time stays within the `D`-transfer buffer; if data is late
+beyond it, that side simply **stalls** (correct, just slower) — never desyncs.
+
+### 14.1 Phase A — does the game tolerate link latency? (local link, no network)
+
+Mechanism (branch `spike/delay-link`, `feature/link-v2` untouched): the local link's
+`finish*` wrapper (which we already own, for transfer counting — no mGBA edit) records
+the partner's fresh word into a per-core ring and returns the word from `D` transfers
+earlier. Both cores apply the same `D`, so the link stays symmetric and deterministic.
+API: `gba_link_set_delay(emu, D)` (C) / `EmuCore.linkSetDelay(D)` (Dart); `D = 0` is the
+shipped behaviour. During the first `D` transfers the ring isn't full, so it returns the
+fresh word (the delay ramps in) — a real game absorbs this in its link handshake.
+
+**Desktop results** (`delay_link_test strict.gba rbvar.gba workdir multi.gba`, the real
+two-core lockstep link, D = 0 / 9 / 18 / 27 ≈ 0 / 1 / 2 / 3 frames at Pokémon's ~9
+transfers/frame):
+
+| ROM | D=0 | D=9 | D=18 | D=27 | What it tells us |
+|---|---|---|---|---|---|
+| `multi` (liveness: green on *any* received word) | GREEN | GREEN | GREEN | GREEN | The mechanism delivers delayed **real** words, link stays alive, **both cores full speed, zero dropouts** at every delay. |
+| `strict` (counter-verify: seeds, then needs every word = prev+1 forever) | GREEN | red | red | red | Control passes. At D>0 it seeds green then **red-latches at the one-time ramp-in discontinuity** — the delay shifts the counter once at transfer D, which a "+1 forever" oracle cannot absorb. Confirms steady-state is clean +1 (it stays green until the ramp), and that the only issue is startup. |
+| `rbvar` (variable cadence) | fail | fail | fail | fail | **Not a usable oracle here** — it does not link GREEN even at D=0 in the real lockstep harness (verified against the stock `link_test`); it was only ever exercised by the rollback tests' abstract driver. |
+
+**Reading of Phase A desktop:** the delay mechanism itself is sound — it delivers real
+partner words late, keeps the link running at full frame rate with zero dropouts, and
+never hangs (the `multi` row). The counter-verify ROMs are a poor oracle for a *delayed*
+link because they demand exact +1 continuity from their seed and cannot absorb the
+one-time startup shift (a property real games don't share — they handshake). So the
+desktop half cannot answer the real question; **that is what the on-phone real-game test
+(step 3) decides**, using the same `gba_link_set_delay` mechanism on the two-games-on-one
+-phone local link: for each D, idle in the Cable Club, a full trade, and a short link
+battle, recording which D complete without a communication error.
+
+<!-- Phase A on-phone results (user to fill): D=0 ____  D=9 ____  D=18 ____  D=27 ____ -->
+
+### 14.2 Phase B — network design (write before coding; not started)
+
+Only if some `D ≥ 9` completes a real trade/battle on-device. To be written here before
+any network code: host stamps transfer cycles; the guest runs a bounded amount behind
+(buffer sized from `D`) and applies transfers at the host's stamped cycles (the §5
+cycle-exact mechanism) without waiting while stamps arrive in time; both sides apply the
+`D`-transfer delay to received words; if data is late beyond the buffer, that side
+stalls. Include expected speed at the measured RTTs (median 5 ms, p95 9 ms, spikes
+62–101 ms) and how the speed chip surfaces stalls. Then STOP for the user's go.

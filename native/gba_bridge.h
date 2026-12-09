@@ -224,6 +224,13 @@ GBA_API int gba_link_player_id(GbaEmu* emu);
 // 1 while this emu is parked waiting for its link partner (for the overlay).
 GBA_API int gba_link_waiting(GbaEmu* emu);
 
+// Fixed-delay link spike (spike/delay-link, Phase A): make this core receive the
+// partner's word from `transfers` SIO transfers earlier (deterministic input-delay,
+// no speculation). Both linked cores must use the SAME value. 0 = off. Hides link
+// latency up to the buffer depth; see docs/link-protocol.md §14.
+GBA_API void gba_link_set_delay(GbaEmu* emu, int transfers);
+GBA_API int gba_link_delay(GbaEmu* emu);
+
 // Only the active game's sound should play; mute the other. 1 = mute. A muted
 // emu runs clock-timed at 1.0x instead of audio-paced. Safe to call any time.
 GBA_API void gba_set_audio_muted(GbaEmu* emu, int muted);

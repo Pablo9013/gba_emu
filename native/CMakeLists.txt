@@ -125,6 +125,9 @@ if(GBA_BRIDGE_TESTS)
 	target_link_libraries(bridge_timing_test PRIVATE gbabridge Threads::Threads)
 	add_executable(link_test test/link_test.c)
 	target_link_libraries(link_test PRIVATE gbabridge Threads::Threads)
+	# Fixed-delay link spike (branch spike/delay-link), Phase A desktop half.
+	add_executable(delay_link_test test/delay_link_test.c)
+	target_link_libraries(delay_link_test PRIVATE gbabridge Threads::Threads)
 	# v2.1 rollback feasibility: snapshot+resim determinism (uses the mGBA core API
 	# directly, so it needs mgba's headers + link, unlike the bridge-API tests).
 	add_executable(determinism_test test/determinism_test.c)

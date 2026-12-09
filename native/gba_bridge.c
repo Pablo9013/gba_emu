@@ -156,6 +156,15 @@ struct GbaEmu {
 	_Atomic uint32_t linkXfersNormal;
 	uint32_t linkLogFrame;         // emu-thread only: frame of the last rate log
 	uint32_t linkLogXfers;         // emu-thread only: total xfers at the last log
+	// --- fixed-delay link spike (spike/delay-link) ------------------------
+	// Deterministic input-delay: this core receives the PARTNER's word from
+	// linkDelayD transfers earlier (same rule on both sides), hiding latency
+	// without any speculation. 0 = off (the shipped behaviour). Dart sets it;
+	// the finish wrapper (emu thread) reads it. The ring + count are emu-thread
+	// only (the finish* callbacks run on this core's own thread).
+	_Atomic int linkDelayD;        // delay in transfers (0..LINK_DELAY_RING-1)
+	uint16_t linkDelayRing[64];    // history of the partner's received words
+	uint32_t linkDelayCount;       // partner words recorded so far this session
 
 	// --- Network link (v2.0 M2) -------------------------------------------
 	// Our SIO driver (netSio) talks to the peer through netLink (the socket
@@ -630,17 +639,49 @@ static FinishMultiFn origFinishMulti;
 static FinishN8Fn origFinishN8;
 static FinishN32Fn origFinishN32;
 
+// Fixed-delay buffer (spike/delay-link): record the partner's fresh word and return
+// the one from D transfers earlier. Same deterministic rule on both cores, so the
+// link stays symmetric; the only cost is each side acts on D-transfer-old partner
+// data (input-delay netcode). During the first D transfers the buffer isn't full yet,
+// so we return the fresh word (the delay ramps in) — a real game absorbs this in its
+// link handshake; see docs/link-protocol.md §14. Emu-thread only (per-core ring).
+#define LINK_DELAY_RING 64u
+static uint16_t linkDelayApply(GbaEmu* e, uint16_t fresh) {
+	int D = atomic_load(&e->linkDelayD);
+	uint32_t n = e->linkDelayCount;
+	e->linkDelayRing[n % LINK_DELAY_RING] = fresh;
+	e->linkDelayCount = n + 1;
+	if (D <= 0 || (uint32_t) D > n) {
+		return fresh; // off, or not enough history yet (ramp-in)
+	}
+	return e->linkDelayRing[(n - (uint32_t) D) % LINK_DELAY_RING];
+}
+
 static void countFinishMulti(struct GBASIODriver* d, uint16_t data[4]) {
-	atomic_fetch_add(&EMU_FROM(d, linkDriver)->linkXfersMulti, 1);
+	GbaEmu* e = EMU_FROM(d, linkDriver);
+	atomic_fetch_add(&e->linkXfersMulti, 1);
 	origFinishMulti(d, data);
+	// Delay the PARTNER slot(s) only (leave our own word fresh). For the 2-player
+	// link the partner is the slot that isn't our player id.
+	if (atomic_load(&e->linkDelayD) > 0) {
+		int me = atomic_load(&e->linkPlayerId);
+		int partner = (me == 0) ? 1 : 0;
+		if (me >= 0) data[partner] = linkDelayApply(e, data[partner]);
+	}
 }
 static uint8_t countFinishN8(struct GBASIODriver* d) {
-	atomic_fetch_add(&EMU_FROM(d, linkDriver)->linkXfersNormal, 1);
-	return origFinishN8(d);
+	GbaEmu* e = EMU_FROM(d, linkDriver);
+	atomic_fetch_add(&e->linkXfersNormal, 1);
+	uint8_t w = origFinishN8(d);
+	if (atomic_load(&e->linkDelayD) > 0) w = (uint8_t) linkDelayApply(e, w);
+	return w; // a child receiving the master's word, delayed
 }
 static uint32_t countFinishN32(struct GBASIODriver* d) {
-	atomic_fetch_add(&EMU_FROM(d, linkDriver)->linkXfersNormal, 1);
-	return origFinishN32(d);
+	GbaEmu* e = EMU_FROM(d, linkDriver);
+	atomic_fetch_add(&e->linkXfersNormal, 1);
+	uint32_t w = origFinishN32(d);
+	if (atomic_load(&e->linkDelayD) > 0) w = linkDelayApply(e, (uint16_t) w);
+	return w;
 }
 
 // Runs on the emu thread: attach this core to the shared coordinator and set its
@@ -664,6 +705,7 @@ static void linkAttachOnThread(GbaEmu* emu) {
 	atomic_store(&emu->linkXfersNormal, 0);
 	emu->linkLogFrame = 0;
 	emu->linkLogXfers = 0;
+	emu->linkDelayCount = 0; // fresh delay buffer for this session (D is kept)
 	GBASIOLockstepCoordinatorAttach(emu->linkCoord, &emu->linkDriver);
 	emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, &emu->linkDriver.d);
 	atomic_store(&emu->linkAttached, 1);
@@ -2055,6 +2097,17 @@ int gba_link_player_id(GbaEmu* emu) {
 int gba_link_waiting(GbaEmu* emu) {
 	return emu ? atomic_load(&emu->linkParked) : 0;
 }
+
+// Fixed-delay link spike (spike/delay-link): set the input-delay depth in transfers
+// for this core. Both linked cores should use the SAME value. 0 = off (shipped
+// behaviour). Takes effect from the next transfer; the buffer is reset at link attach.
+void gba_link_set_delay(GbaEmu* emu, int transfers) {
+	if (emu) {
+		int d = transfers < 0 ? 0 : (transfers >= (int) LINK_DELAY_RING ? (int) LINK_DELAY_RING - 1 : transfers);
+		atomic_store(&emu->linkDelayD, d);
+	}
+}
+int gba_link_delay(GbaEmu* emu) { return emu ? atomic_load(&emu->linkDelayD) : 0; }
 
 void gba_set_audio_muted(GbaEmu* emu, int muted) {
 	if (emu) {
