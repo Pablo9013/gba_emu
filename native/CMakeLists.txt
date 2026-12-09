@@ -18,6 +18,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(GBA_BRIDGE_TESTS "Build the desktop smoke test" OFF)
 
+# v2.1 rollback netcode is SHELVED (see docs/link-protocol.md §13.9) and must never
+# ship. It is compiled into libgbabridge ONLY when this is ON — OFF by default, so
+# release/production builds (Android, iOS) omit the speculative run path entirely and
+# gba_link_net_set_rollback becomes a hard no-op. The desktop test suite forces it on
+# so the quarantined rollback tests can still build + run.
+option(GBA_ENABLE_ROLLBACK "Compile the shelved v2.1 rollback netcode (debug/test only)" OFF)
+if(GBA_BRIDGE_TESTS)
+	set(GBA_ENABLE_ROLLBACK ON)
+endif()
+
 set(MGBA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mgba")
 if(NOT EXISTS "${MGBA_DIR}/CMakeLists.txt")
 	message(FATAL_ERROR "mGBA not found at ${MGBA_DIR}. Run: git submodule update --init --recursive")
@@ -56,6 +66,11 @@ target_include_directories(gbabridge PRIVATE
 	"${MGBA_DIR}/include"
 	"${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
 target_link_libraries(gbabridge PRIVATE mgba)
+
+# Gate the shelved rollback run path at compile time (see the option above).
+if(GBA_ENABLE_ROLLBACK)
+	target_compile_definitions(gbabridge PRIVATE GBA_ROLLBACK_ENABLED)
+endif()
 
 # pthreads for the emulation thread (no-op on Android, -pthread on Linux).
 find_package(Threads REQUIRED)

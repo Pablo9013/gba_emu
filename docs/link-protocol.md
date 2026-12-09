@@ -994,3 +994,49 @@ test-only adversarial predictor that mispredicts randomly at **5 / 20 / 50 %**, 
 transfers/s reported per case. **Time-box: two focused sessions**; if A isn't green,
 stop and report (decide whether to ship v2.0's synchronous link as-is). Rollback
 stays test-only until A **and** B (§13.9) pass.
+
+### 13.9 M3-A result — SHELVED after the time-box (2026-12-09)
+
+The §13.8 time-box (two sessions) elapsed at the **midpoint gate (0 % mispredict)**,
+which the redesign failed. **Rollback is shelved; v2.0 ships with the synchronous
+link.** What was built and why it stopped:
+
+- Session 2 implemented the canonical index (`gi = frame*RB_MAXK + j`, never
+  speculative) plus a finality-gated confirm (confirm frame `C` only once the partner
+  frontier shows `C`'s words are final, exchanged via `RBWORD`'s sibling `RBFRONT`).
+- It **regressed even the 0 % case**: committed throughput collapsed from M3d's
+  ~236/s to ~21/s with a green slip, on **both** the fixed-cadence (`strict`) and
+  variable-cadence (`rbvar`) ROMs. Root cause: canonical `(frame, j)` pairing assumes
+  both independently-running cores put the **same number of transfers in the same
+  frame**. They don't — speculation (mirror word) and commit (truth word) yield
+  different per-frame counts, and a resim that reads `truth(frame*64+j) = 0` for a `j`
+  the partner never produced makes the link ROM see "peer not ready" and stop
+  transferring → the count collapses and cascades.
+- The missing piece is §13.8's single-clock-owner **FOLLOW**: the guest doing exactly
+  the host's transfers at the host's stamped cycles, so per-frame counts match by
+  construction. Only the indexing + finality gate were built, **not** the follow;
+  without it, no global-index scheme (canonical *or* contiguous) survives cadence
+  divergence. Building the follow (guest SIO driven by host completion events, both
+  sides speculating) is a multi-session effort, out of the time-box.
+
+**A future attempt must start from the FOLLOW mechanism, not more index tweaks.** The
+contiguous-counter **M3d** code is the best working baseline (green / zero-desync /
+~236 transfers/s at 0–50 ms RTT under natural play; only the adversarial high-mispredict
++ variable-cadence torture case is unsolved). The failed single-owner attempt is in
+`git stash` on `feature/link-v2` (message: "v2.1 M3-A canonical-index attempt — failed
+0 % midpoint gate"); the full session post-mortem is in
+`memory/v2-1-rollback-session2-result.md`.
+
+**Code state of the shelf:**
+- The speculative run path compiles in **only** under `GBA_ROLLBACK_ENABLED`
+  (CMake `GBA_ENABLE_ROLLBACK`, OFF by default; forced ON only when
+  `GBA_BRIDGE_TESTS` is on). Release/production builds omit it entirely, and
+  `gba_link_net_set_rollback` is a hard no-op there — it is **impossible to enable
+  rollback in a shipping build**, not merely off-by-default at runtime.
+- The desktop rollback tests are quarantined behind **`GBA_RB_TESTS=1`** so the
+  default `net_link_test` suite is fully green (75/75). To run the shelved rollback
+  tests (needs a `GBA_BRIDGE_TESTS` build): `GBA_RB_TESTS=1 net_link_test multi.gba
+  workdir plain.gba strict.gba rbvar.gba` — add `GBA_RB_FALLBACK=1` for the adaptive
+  fallback cycle (M3c WIP: its exchanged-hash tripwire still fires — expected), or
+  `GBA_RB_AGATE=1` for the §13.8 adversarial 5/20/50 % sweep across the RTT range
+  (narrow with `GBA_RB_AGATE_PCT` / `GBA_RB_AGATE_OW`).

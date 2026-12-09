@@ -995,9 +995,16 @@ static void netPumpGuest(GbaEmu* emu) {
 // transfer's ACK, so neither can outrun the other.)
 
 // --- v2.1 M3a: rollback engine callbacks + run path (emu thread) -------------
+// SHELVED (v2.1, after the time-box): the whole speculative run path is compiled
+// in ONLY when GBA_ROLLBACK_ENABLED is defined (debug/test builds — see native/
+// CMakeLists.txt GBA_ENABLE_ROLLBACK). Release builds never compile it, so there
+// is no way for gba_link_net_set_rollback to spin up an engine in shipping code.
+// Why shelved + how a future attempt should restart: docs/link-protocol.md §13.9
+// and memory/v2-1-rollback-session2-result.md (+ the stashed single-owner attempt).
 #define RB_HASH_EVERY 256u
 #define RB_HASH_RING  512u
 
+#ifdef GBA_ROLLBACK_ENABLED
 // Predict the partner's word: mirror-local (remote == our own word this transfer).
 // §13.4: the two games run a near-symmetric protocol, so this is right ~98% in a
 // trade. (A timing predictor is unnecessary here — flow control + the engine's
@@ -1145,6 +1152,7 @@ static bool runRollbackFrame(GbaEmu* emu) {
 	}
 	return stalled;
 }
+#endif // GBA_ROLLBACK_ENABLED
 
 // Attach/detach the net SIO driver on this (the emu's own) thread.
 static void netService(GbaEmu* emu) {
@@ -1154,6 +1162,7 @@ static void netService(GbaEmu* emu) {
 	}
 	atomic_store(&emu->netOp, 0);
 	if (op == 1) {
+#ifdef GBA_ROLLBACK_ENABLED
 		if (atomic_load(&emu->netRollback)) {
 			// Rollback mode (M3a): the engine installs its OWN Multiplayer SIO driver
 			// and drives the core speculatively. warmup=0 — the game is already past
@@ -1177,8 +1186,9 @@ static void netService(GbaEmu* emu) {
 			emu->rbEngine = rbCreate(emu->core, R, L, 0,
 					rbPredictCb, rbTruthCb, rbCommitCb, emu);
 		}
+#endif // GBA_ROLLBACK_ENABLED
 		if (!emu->rbEngine) {
-			// Synchronous v2.0 path (flag off, or engine create failed → safe fallback).
+			// Synchronous v2.0 path (rollback compiled out, flag off, or create failed).
 			emu->core->setPeripheral(emu->core, mPERIPH_GBA_LINK_PORT, &emu->netSio);
 		}
 		atomic_store(&emu->linkPlayerId, emu->netRole);
@@ -1421,7 +1431,7 @@ static void* emuThreadMain(void* arg) {
 		// drives the core speculatively instead (M3a); stalls for the partner count as
 		// wait, not compute.
 		bool linkParked;
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(GBA_ROLLBACK_ENABLED)
 		if (emu->rbEngine) {
 			linkParked = runRollbackFrame(emu);
 		} else
@@ -2140,14 +2150,21 @@ uint32_t gba_link_net_transfers(GbaEmu* emu) { (void) emu; return 0; }
 int gba_link_net_took_reset(GbaEmu* emu) { (void) emu; return 0; }
 #endif
 
-// v2.1 M3a: toggle rollback netcode for the active link. OFF by default — when off,
-// the emu thread uses the shipped v2.0 synchronous driver, entirely unchanged. The
-// emu thread reads this on each frame. Platform-agnostic (just a flag; the rollback
-// run path itself is POSIX, guarded in the emu loop).
+// v2.1 M3a: toggle rollback netcode for the active link. SHELVED (v2.1): the
+// speculative run path is compiled in only under GBA_ROLLBACK_ENABLED (debug/test
+// builds). In release builds this is a hard no-op — the flag can never be set, so
+// the link always uses the shipped v2.0 synchronous driver. Even under the test
+// build, enabling the flag only matters because netService can then create an
+// engine; with the path compiled out, setting it has no effect.
 void gba_link_net_set_rollback(GbaEmu* emu, int on) {
+#ifdef GBA_ROLLBACK_ENABLED
 	if (emu) {
 		atomic_store(&emu->netRollback, on ? 1 : 0);
 	}
+#else
+	(void) emu;
+	(void) on; // rollback compiled out of release builds (v2.1 shelved)
+#endif
 }
 int gba_link_net_rollback_active(GbaEmu* emu) {
 	return emu ? atomic_load(&emu->netRollback) : 0;

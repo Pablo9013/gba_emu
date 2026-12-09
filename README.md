@@ -131,12 +131,19 @@ zero slips) clean under ASan/TSan.
 
 **Deferred to a v2.0.x update:** the two *advanced* M4 parts — reconnect-within-30s
 and pause propagation across the link — need new protocol messages and state resync;
-the pre-session save backup is the safety net until then. **v2.1 (study only, no
-implementation yet): rollback netcode** to make the Wi-Fi path feel full-speed. The
-determinism prerequisite is proven (snapshot + resimulate is bit-identical,
-`native/test/determinism_test.c`); the remaining go/no-go gates are device-measured
-(real-game transfer traces + A35 snapshot/resim cost), captured with the in-game
-debug tooling described in `docs/rollback-study-howto.md`.
+the pre-session save backup is the safety net until then. **v2.1: rollback netcode
+(SHELVED after a time-box).** It aimed to make the Wi-Fi path feel full-speed, and
+got far — the determinism prerequisite is proven (snapshot + resimulate is
+bit-identical, `native/test/determinism_test.c`) and a desktop two-peer engine ran
+green, zero-desync, full-speed at 0–50 ms RTT under natural play (M3d). But the
+single-clock-owner redesign needed to survive adversarial/variable-cadence
+misprediction failed its midpoint gate within the allotted time, so rollback is
+shelved and v2.0 ships with the synchronous link. It is **compiled out of release
+builds entirely** (CMake `GBA_ENABLE_ROLLBACK`, OFF by default) — not merely off at
+runtime — so shipping code always uses the synchronous driver. A future attempt
+should start from the single-clock-owner **FOLLOW** mechanism; see
+`docs/link-protocol.md` §13.9 and `memory/v2-1-rollback-session2-result.md` (the
+failed attempt is preserved in a `git stash` on `feature/link-v2`).
 
 ```
 lib/input/
