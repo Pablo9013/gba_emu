@@ -1082,14 +1082,50 @@ desktop half cannot answer the real question; **that is what the on-phone real-g
 -phone local link: for each D, idle in the Cable Club, a full trade, and a short link
 battle, recording which D complete without a communication error.
 
-<!-- Phase A on-phone results (user to fill): D=0 ____  D=9 ____  D=18 ____  D=27 ____ -->
+**Phase A on-phone results** (2026-12-09, Galaxy A35, real **Pokémon FireRed ↔ LeafGreen**
+trade over the local two-games-on-one-phone link, via the `≡` → "Link delay (debug)"
+toggle; delay confirmed on-screen; link transfers watched in `adb logcat -s gba.link`):
 
-### 14.2 Phase B — network design (write before coding; not started)
+| D | Result |
+|---|---|
+| **0** | **Trade COMPLETES.** Sustained 9.00 transfers/frame, thousands of transfers, no error. The local link does a full real Pokémon trade fine at baseline. |
+| **9** | **Communication error.** Flipping D 0→9 breaks the trade instantly (a one-time data discontinuity the game detects). |
+| **18 / 27** | **Communication error.** A near-constant-D run limped ~5 s at 9/frame, then desynced on its own. |
 
-Only if some `D ≥ 9` completes a real trade/battle on-device. To be written here before
-any network code: host stamps transfer cycles; the guest runs a bounded amount behind
-(buffer sized from `D`) and applies transfers at the host's stamped cycles (the §5
-cycle-exact mechanism) without waiting while stamps arrive in time; both sides apply the
-`D`-transfer delay to received words; if data is late beyond the buffer, that side
-stalls. Include expected speed at the measured RTTs (median 5 ms, p95 9 ms, spikes
-62–101 ms) and how the speed chip surfaces stalls. Then STOP for the user's go.
+### 14.2 Phase A verdict — **NO-GO** for fixed delay
+
+**Fixed delay does not work for a real Pokémon trade, and the reason is fundamental,
+not a tunable bug.** A GBA Multiplayer trade is a **tightly-coupled synchronous
+conversation**: each GBA's next word is its *response* to the partner's word it just
+received (`send[N] = f(recv[≤N])`). Input-delay netcode is only correct when a side's
+output does **not** depend on the just-received input (independent inputs, e.g. a
+fighting game). Feed a coupled protocol the partner's word from `D` transfers ago and
+each side responds to the **wrong message** → the two conversations drift → the game's
+own consistency check trips "Communication error." The on-phone data matches exactly:
+only `D = 0` (no delay) completes; every `D > 0` corrupts within seconds.
+
+This closes the loop on the whole latency investigation. The GBA link is inherently
+coupled/synchronous, so there are only two correct options and no cheap third one:
+
+- **Pay the latency** — the shipped **v2.0 synchronous link** (`D = 0`, proven to carry
+  a real trade on-device), RTT-bound by nature.
+- **Speculate + roll back** — the only way to *hide* the latency, and it was **NO-GO**
+  (§13.9): too hard for a coupled, variable-cadence protocol within the time-box.
+
+Fixed delay was the attempted cheap third option; it is **NO-GO** because the protocol
+is coupled. Link trades/battles being RTT-bound is therefore a property of the hardware
+protocol, not a shortcoming to engineer around.
+
+**What does ship from this spike:** nothing to the delay path — `gba_link_set_delay`
+defaults to `D = 0` (shipped behaviour) and is a debug-only toggle. The genuinely useful
+confirmation is that the **two-games-on-one-phone local link carries a full real Pokémon
+FireRed↔LeafGreen trade at full speed** (`D = 0`) — a solid, validated capability. The
+delay mechanism, the `delay_link_test`, and the `≡` debug toggle stay on branch
+`spike/delay-link` for the record; `feature/link-v2` is untouched.
+
+### 14.3 Phase B — network design: **cancelled** (Phase A was NO-GO)
+
+Not written. Phase B was gated on some `D ≥ 9` completing a real trade on-device; none
+did (§14.1/§14.2). A delayed network link would carry the same coupled-protocol
+corruption as the local test, so there is nothing to design. If link speed is revisited,
+the only latency-hiding path is rollback (§13.9), as a dedicated multi-session feature.
