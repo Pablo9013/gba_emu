@@ -1301,3 +1301,32 @@ Bluetooth. Built in three verified steps (each kept Wi-Fi byte-identical — `ne
 What BT1 does **not** do: establish the RFCOMM connection or wire the pump to a live game —
 that is **BT2** (host/join UI, pairing, discovery, permissions, handshake). BT1 is the
 plumbing, proven on desktop over a simulated Bluetooth-like transport.
+
+### 15.3 BT2 — connecting over Bluetooth (host/join, pairing, the 4-digit code) — DONE, tag `v2.0.0-bt2`
+
+"Link with a friend" now asks **Wi-Fi or Bluetooth** first (Bluetooth labelled *"Usually
+slower than Wi-Fi; best for trading"*). The Wi-Fi flow is unchanged; Bluetooth adds a
+parallel connect path that ends in the same live link.
+
+- **Host** (`BluetoothLink.kt`): opens an RFCOMM server on the app's link service UUID,
+  requests ~2 min of discoverability, generates a random **4-digit session code**, accepts
+  one client, and writes the code. **Join**: lists **paired** devices plus **nearby**
+  ones (classic discovery via a `BluetoothDevice.ACTION_FOUND` receiver), connects
+  (pairing on demand), and reads the code. Both phones show the code; the joiner confirms
+  it matches the host's screen before linking — this is the guard against connecting to
+  the wrong same-app device. The native HELLO handshake still checks app version, link
+  protocol version, and device/game name (same as Wi-Fi).
+- **Handoff**: on confirm, Dart creates the native BT link (`GbaCore.linkNetBt` →
+  `gba_link_net_create_bt`, BT1) and hands the `ByteTransport` handle back to Kotlin
+  (`attach`), which starts `BluetoothLinkPump` on the held socket. From there it is an
+  ordinary synchronous link — same status chip (reads "Bluetooth link"), connection-lost
+  dialog, and teardown as Wi-Fi. Teardown stops/joins the pump threads **before** the
+  native link/transport is freed.
+- **Permissions**: requested only when the player picks Bluetooth. 12+:
+  `BLUETOOTH_CONNECT` (host/join), `BLUETOOTH_SCAN` (`neverForLocation`, discovery),
+  `BLUETOOTH_ADVERTISE` (discoverable). Pre-12: legacy `BLUETOOTH`/`ADMIN` + fine location
+  for discovery. "Denied" / "Bluetooth off" are handled with a toast and no-op.
+
+Gates: Wi-Fi link byte-identical (`net_link_test` 75/75), `flutter analyze` clean,
+`flutter test` 281, release APK builds. The real two-phone Bluetooth trade is the BT2
+on-device checklist (and BT3 adds full session parity + the store/policy docs).
