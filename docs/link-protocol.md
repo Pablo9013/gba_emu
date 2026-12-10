@@ -1250,16 +1250,23 @@ Code: `android/.../BluetoothLinkTest.kt` (RFCOMM + ping/echo on a worker thread)
 `lib/emulator/bt_link_test.dart` (channel `gba/bt_linktest`), and the Bluetooth mode in
 `lib/ui/link_test_screen.dart`.
 
-**RTT comparison** (fps at 9 tpf; higher is better; ~59.7 = full speed):
+**RTT comparison** (fps at 9 tpf; higher is better; ~59.7 = full speed), measured
+2026-12-10 between two paired phones:
 
 | Transport | median RTT | p95 | max | projected fps @ median | % of full |
 |---|---|---|---|---|---|
 | **Wi-Fi** (A35, 5 GHz, same AP) | 5 ms | 9 ms | spikes 62–101 ms | ~16 fps | ~27% |
-| **Bluetooth (RFCOMM)** | _TBD on-device_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| **Bluetooth (RFCOMM)** | **30 ms** | **90 ms** | **220 ms** | **~3.5 fps** | **~5.8%** |
 
-<!-- BT0 on-phone results (fill after measuring): median __ ms, p95 __ ms, max __ ms,
-     projected __ fps (__ %). -->
+Projected at each percentile (Bluetooth): median 30 ms → ~3.5 fps (~5.8%); p95 90 ms →
+~1.2 fps (~2.0%); max 220 ms → ~0.5 fps (~0.8%).
 
-**Gate:** if Bluetooth projects **below ~5% speed** (≈ 3 fps, i.e. median RTT ≳ 35 ms),
-the user decides whether BT1+ is worth building. RFCOMM RTT is commonly 30–100 ms, so this
-gate is real — BT0 exists precisely to find out before investing in the transport.
+**BT0 verdict.** Bluetooth RFCOMM is **~6× worse RTT than Wi-Fi at the median** (30 ms vs
+5 ms) and far more jittery (p95 90 ms, spikes to 220 ms). Its **median** just clears the
+~5% gate (~5.8%), but the **p95/max are well below it** (2% / 0.8%) — so in practice a trade
+would crawl and a battle would be unusable, strictly worse than Wi-Fi in every column.
+As a **speed** play, Bluetooth is a **NO-GO**. The only remaining reason to build BT1+ is
+**connectivity**: a fallback for two phones that can't share a Wi-Fi network at all
+(no common AP, captive-portal/guest-isolation Wi-Fi), accepting trade-only, very-slow
+play. That is a product call, not a performance one — left to the user (gate decision
+pending).
