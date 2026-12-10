@@ -44,6 +44,16 @@ struct OutMsg {
 #define RECV_CAP 4096
 #define NAME_CAP 256
 
+// Byte-stream transport the link protocol runs over (BT1). TCP for Wi-Fi, RFCOMM for
+// Bluetooth; the protocol loop uses only these four ops, so it is transport-agnostic.
+struct NetTransport {
+	void* ctx;
+	int (*pollfd)(void* ctx);                          // fd to poll POLLIN, or -1
+	ssize_t (*recv)(void* ctx, uint8_t* buf, size_t n); // >0 bytes, 0 none-now, <0 closed/err
+	bool (*send_all)(void* ctx, const uint8_t* buf, size_t n); // false on error/closed
+	void (*close)(void* ctx);
+};
+
 struct GbaNetLink {
 	enum GbaNetRole role;
 	int port;
@@ -52,8 +62,9 @@ struct GbaNetLink {
 	char name[NAME_CAP];
 
 	pthread_t netThread;
-	int sock;      // connected stream socket (-1 until connected)
+	int sock;      // connected stream socket (-1 until connected; TCP transport)
 	int listenSock;
+	struct NetTransport transport; // byte stream the protocol runs over (set once connected)
 	int wake[2];   // self-pipe: wake the poll() loop when the outbox gets a message
 
 	// Shared state (mutex-guarded unless marked atomic).
@@ -186,10 +197,20 @@ static bool outbox_pop(GbaNetLink* link, struct OutMsg* out) {
 	return got;
 }
 
+// --- transport abstraction (BT1) --------------------------------------------
+// The link protocol (handshake / transfers / keep-alives / drift bound / liveness)
+// runs over a plain byte stream. For Wi-Fi that stream is a TCP socket; for Bluetooth
+// it is an RFCOMM socket owned by a Kotlin I/O thread, bridged to native code through
+// byte ring buffers (see bt_transport_* / the JNI entry points below). A transport
+// provides exactly four things (see `struct NetTransport` defined before GbaNetLink); the
+// protocol loop uses only these, so it is identical for both. Establishing the connection
+// is transport-specific (TCP connect/accept here; the Bluetooth socket is handed in
+// already-connected by BT2).
+
 // --- message send (network thread) ------------------------------------------
 
-// Blocking write of the whole buffer; returns false on a socket error/FIN.
-static bool send_all(int fd, const uint8_t* buf, size_t len) {
+// Blocking write of the whole buffer to a raw fd; returns false on a socket error/FIN.
+static bool send_all_fd(int fd, const uint8_t* buf, size_t len) {
 	size_t off = 0;
 	while (off < len) {
 		ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
@@ -204,6 +225,24 @@ static bool send_all(int fd, const uint8_t* buf, size_t len) {
 	return true;
 }
 
+// TCP transport: the byte stream is link->sock, exactly as before BT1.
+static int tcp_pollfd(void* c) { return ((GbaNetLink*) c)->sock; }
+static ssize_t tcp_recv(void* c, uint8_t* b, size_t n) {
+	return recv(((GbaNetLink*) c)->sock, b, n, 0);
+}
+static bool tcp_send_all(void* c, const uint8_t* b, size_t n) {
+	return send_all_fd(((GbaNetLink*) c)->sock, b, n);
+}
+static void tcp_close(void* c) {
+	int s = ((GbaNetLink*) c)->sock;
+	if (s >= 0) { close(s); ((GbaNetLink*) c)->sock = -1; }
+}
+
+// Convenience wrappers so the protocol code reads the same as before.
+static bool tx_send_all(GbaNetLink* link, const uint8_t* buf, size_t len) {
+	return link->transport.send_all(link->transport.ctx, buf, len);
+}
+
 static bool send_hello(GbaNetLink* link) {
 	uint8_t buf[9 + NAME_CAP];
 	size_t nameLen = strlen(link->name);
@@ -214,7 +253,7 @@ static bool send_hello(GbaNetLink* link) {
 	buf[7] = (uint8_t) link->role;
 	buf[8] = (uint8_t) nameLen;
 	memcpy(buf + 9, link->name, nameLen);
-	return send_all(link->sock, buf, 9 + nameLen);
+	return tx_send_all(link, buf, 9 + nameLen);
 }
 
 // Encodes and sends one queued OutMsg. Records RTT send time for a TRANSFER.
@@ -266,7 +305,7 @@ static bool send_outmsg(GbaNetLink* link, const struct OutMsg* m) {
 	default:
 		return true;
 	}
-	return send_all(link->sock, buf, len);
+	return tx_send_all(link, buf, len);
 }
 
 // --- message parse (network thread) -----------------------------------------
@@ -320,7 +359,7 @@ static bool handle_msg(GbaNetLink* link, const uint8_t* buf, size_t len) {
 		pthread_mutex_unlock(&link->mtx);
 		struct OutMsg ok = { .type = GBA_NET_MSG_HELLO_OK };
 		uint8_t okbuf[1] = { GBA_NET_MSG_HELLO_OK };
-		if (!send_all(link->sock, okbuf, 1)) return false;
+		if (!tx_send_all(link, okbuf, 1)) return false;
 		(void) ok;
 		if (ready) set_state(link, GBA_NET_READY);
 		return true;
@@ -483,12 +522,19 @@ static int do_accept(GbaNetLink* link) {
 static void* net_thread_main(void* arg) {
 	GbaNetLink* link = arg;
 
-	int fd = (link->role == GBA_NET_HOST) ? do_accept(link) : do_connect(link);
-	if (fd < 0 || atomic_load(&link->stopping)) {
-		mark_lost(link, "connect/accept failed");
-		return NULL;
+	// Establish the byte stream. If a transport was pre-installed before the thread
+	// started (Bluetooth, or the desktop test), it is already connected; otherwise this
+	// is the TCP path: connect/accept and wrap the socket in the TCP transport.
+	if (link->transport.ctx == NULL) {
+		int fd = (link->role == GBA_NET_HOST) ? do_accept(link) : do_connect(link);
+		if (fd < 0 || atomic_load(&link->stopping)) {
+			mark_lost(link, "connect/accept failed");
+			return NULL;
+		}
+		link->sock = fd;
+		link->transport = (struct NetTransport){ .ctx = link, .pollfd = tcp_pollfd,
+				.recv = tcp_recv, .send_all = tcp_send_all, .close = tcp_close };
 	}
-	link->sock = fd;
 
 	if (!send_hello(link)) {
 		mark_lost(link, "hello send failed");
@@ -502,7 +548,7 @@ static void* net_thread_main(void* arg) {
 
 	while (!atomic_load(&link->stopping)) {
 		struct pollfd pfds[2] = {
-			{ .fd = link->sock, .events = POLLIN },
+			{ .fd = link->transport.pollfd(link->transport.ctx), .events = POLLIN },
 			{ .fd = link->wake[0], .events = POLLIN },
 		};
 		int r = poll(pfds, 2, 100);
@@ -522,7 +568,7 @@ static void* net_thread_main(void* arg) {
 
 		// Read + parse incoming.
 		if (r > 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
-			ssize_t n = recv(link->sock, rbuf + rlen, sizeof(rbuf) - rlen, 0);
+			ssize_t n = link->transport.recv(link->transport.ctx, rbuf + rlen, sizeof(rbuf) - rlen);
 			if (n > 0) {
 				rlen += (size_t) n;
 				lastRecv = t;
@@ -621,7 +667,8 @@ void GbaNetLinkStop(GbaNetLink* link) {
 	ssize_t w = write(link->wake[1], &b, 1);
 	(void) w;
 	pthread_join(link->netThread, NULL);
-	if (link->sock >= 0) close(link->sock);
+	if (link->transport.close) link->transport.close(link->transport.ctx);
+	else if (link->sock >= 0) close(link->sock);
 	if (link->listenSock >= 0) close(link->listenSock);
 	close(link->wake[0]);
 	close(link->wake[1]);
