@@ -118,6 +118,9 @@ typedef _LinkPlayers = int Function(Pointer<_GbaLink>);
 // Network link (v2.0 M2): per-emu, over TCP.
 typedef _NetCreateC = Int32 Function(Pointer<_GbaEmu>, Int32, Pointer<Utf8>, Int32);
 typedef _NetCreate = int Function(Pointer<_GbaEmu>, int, Pointer<Utf8>, int);
+// BT2: create a link over a Bluetooth RFCOMM transport; returns the ByteTransport handle.
+typedef _NetCreateBtC = Int64 Function(Pointer<_GbaEmu>, Int32, Pointer<Utf8>);
+typedef _NetCreateBt = int Function(Pointer<_GbaEmu>, int, Pointer<Utf8>);
 typedef _NetPartnerC = Pointer<Utf8> Function(Pointer<_GbaEmu>);
 // v2.1 study tooling: trace capture + rollback cost probe.
 typedef _VoidPathC = Void Function(Pointer<_GbaEmu>, Pointer<Utf8>);
@@ -172,6 +175,7 @@ class _Bindings {
         linkWaiting = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_waiting'),
         setAudioMuted = lib.lookupFunction<_SetVoidIntC, _SetVoidInt>('gba_set_audio_muted'),
         linkNetCreate = lib.lookupFunction<_NetCreateC, _NetCreate>('gba_link_net_create'),
+        linkNetCreateBt = lib.lookupFunction<_NetCreateBtC, _NetCreateBt>('gba_link_net_create_bt'),
         linkNetDestroy = lib.lookupFunction<_VoidEmuC, _VoidEmu>('gba_link_net_destroy'),
         linkNetState = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_state'),
         linkNetRtt = lib.lookupFunction<_IntEmuC, _IntEmu>('gba_link_net_rtt'),
@@ -223,6 +227,7 @@ class _Bindings {
   final _IntEmu linkWaiting;
   final _SetVoidInt setAudioMuted;
   final _NetCreate linkNetCreate;
+  final _NetCreateBt linkNetCreateBt;
   final _VoidEmu linkNetDestroy;
   final _IntEmu linkNetState;
   final _IntEmu linkNetRtt;
@@ -565,6 +570,19 @@ class GbaCore implements EmuCore {
       return _bindings.linkNetCreate(_check(), isHost ? 1 : 0, h, port) == 0; // GBA_OK
     } finally {
       malloc.free(h);
+    }
+  }
+
+  /// BT2: create a link whose byte stream is a connected Bluetooth RFCOMM socket. The
+  /// RFCOMM socket is connected by the Kotlin side; this builds the native link and
+  /// returns the ByteTransport handle to hand back to the Kotlin pump (via `attach`),
+  /// or 0 on failure. Poll [netState] for progress, like [linkNet].
+  int linkNetBt({required bool isHost, required String name}) {
+    final n = name.toNativeUtf8();
+    try {
+      return _bindings.linkNetCreateBt(_check(), isHost ? 1 : 0, n);
+    } finally {
+      malloc.free(n);
     }
   }
 

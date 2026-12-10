@@ -8,13 +8,19 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
-    <!-- Bluetooth link play (v2.0 BT0): RFCOMM between two paired phones. BT0 uses
-         PAIRED devices only, so the only runtime permission needed is BLUETOOTH_CONNECT
-         (Android 12+); on older versions the legacy BLUETOOTH/BLUETOOTH_ADMIN cover it.
-         Discovery/pairing (BLUETOOTH_SCAN, neverForLocation) is added in BT2. -->
+    <!-- Bluetooth link play (v2.0 BT0/BT2): RFCOMM between two phones. Android 12+ uses
+         BLUETOOTH_CONNECT (host/join), BLUETOOTH_SCAN (discover nearby, neverForLocation —
+         we never derive location from it), and BLUETOOTH_ADVERTISE (make the host
+         discoverable). On older versions the legacy BLUETOOTH/BLUETOOTH_ADMIN cover
+         connect, and discovery needs location. All requested only when the player picks
+         Bluetooth; see docs/privacy-policy.md. -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
+    <!-- Pre-12 only: classic Bluetooth discovery required location back then. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30"/>
     <application
         android:label="Pocket"
         android:name="${applicationName}"

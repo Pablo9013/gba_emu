@@ -46,6 +46,10 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     // own method channel; see BluetoothLinkTest. Measurement only — no native/link ties.
     private var btLinkTest: BluetoothLinkTest? = null
 
+    // Bluetooth link connect flow (v2.0 BT2): host/join + discovery + the 4-digit code,
+    // bridging a connected RFCOMM socket to the native link via BluetoothLinkPump.
+    private var btLink: BluetoothLink? = null
+
     // Axes we care about: left stick, right stick (Z/RZ), the hat D-pad, and the
     // L2/R2 triggers (controllers vary: LTRIGGER/RTRIGGER on some, GAS/BRAKE on
     // others — forward all; each rests at 0 and is captured as a normal press).
@@ -137,6 +141,9 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         // Bluetooth RFCOMM RTT measurement (BT0 gate): needs the Activity for the
         // runtime BLUETOOTH_CONNECT permission request.
         btLinkTest = BluetoothLinkTest(this, flutterEngine.dartExecutor.binaryMessenger)
+
+        // Bluetooth link connect flow (BT2): host/join + discovery + code.
+        btLink = BluetoothLink(this, flutterEngine.dartExecutor.binaryMessenger)
     }
 
     private fun acquireWifiLock() {
@@ -209,6 +216,8 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         nsd = null
         btLinkTest?.dispose()
         btLinkTest = null
+        btLink?.dispose()
+        btLink = null
         super.onDestroy()
     }
 
