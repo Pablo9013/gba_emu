@@ -31,9 +31,11 @@ class BtLink {
 
   bool get _android => Platform.isAndroid;
 
+  // One shared broadcast stream — the connect flow and the discovery UI both listen.
+  Stream<BtLinkEvent>? _cached;
   Stream<BtLinkEvent> events() {
     if (!_android) return const Stream.empty();
-    return _events.receiveBroadcastStream().map((e) {
+    return _cached ??= _events.receiveBroadcastStream().map((e) {
       final m = (e as Map).cast<String, dynamic>();
       final type = '${m['event']}';
       final dev = (type == 'found')
@@ -44,7 +46,7 @@ class BtLink {
           remote: m['remote'] as String?,
           message: m['message'] as String?,
           device: dev);
-    });
+    }).asBroadcastStream();
   }
 
   Future<({bool supported, bool enabled})> available() async {

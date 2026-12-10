@@ -31,6 +31,7 @@ import 'state_slots_sheet.dart';
 import 'video.dart';
 import 'wifi_lock.dart';
 import 'wifi_discovery.dart';
+import 'bt_link.dart';
 import '../emulator/save_backup.dart';
 
 class EmulatorScreen extends StatefulWidget {
@@ -121,6 +122,10 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   NetLinkState _netState = NetLinkState.none;
   bool _netActive = false;
   static const int _netPort = 47821;
+  // BT2: Bluetooth connect flow (parallels Wi-Fi; the link runs over RFCOMM).
+  final BtLink _btLink = BtLink();
+  StreamSubscription<BtLinkEvent>? _btSub;
+  bool _btSession = false; // true while this link session is over Bluetooth
   GbaCore? get _gbaCore => _core is GbaCore ? _core as GbaCore : null;
 
   // v2.1 rollback study: recording every link transfer to a CSV for offline
@@ -588,7 +593,41 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     return (fps / GbaCore.framesPerSecond * 100).clamp(0, 100).round();
   }
 
+  // BT2: "Link with a friend" first asks which transport. Returns true for Wi-Fi, false
+  // for Bluetooth, or null if dismissed.
+  Future<bool?> _chooseLinkTransport() async {
+    return showModalBottomSheet<bool>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const ListTile(
+            title: Text('Link with a friend'),
+            subtitle: Text('Both nearby. Pick how to connect.'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.wifi),
+            title: const Text('Wi-Fi'),
+            subtitle: const Text('Same Wi-Fi network. Faster.'),
+            onTap: () => Navigator.pop(ctx, true),
+          ),
+          ListTile(
+            leading: const Icon(Icons.bluetooth),
+            title: const Text('Bluetooth'),
+            subtitle: const Text('No shared Wi-Fi needed. Usually slower; best for trading.'),
+            onTap: () => Navigator.pop(ctx, false),
+          ),
+        ]),
+      ),
+    );
+  }
+
   Future<void> _openNetLink() async {
+    final wifi = await _chooseLinkTransport();
+    if (wifi == null) return; // dismissed
+    if (!wifi) {
+      await _openBtLink();
+      return;
+    }
     final ipController = TextEditingController();
     var host = true;
     var localIps = const <String>[];
@@ -727,18 +766,18 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     ipController.dispose();
   }
 
-  Future<void> _startNetLink(String host, bool isHost, {int? port}) async {
-    final core = _gbaCore;
-    if (core == null) return;
-    // M4 safety: cheats can desync a link and corrupt a trade/battle — warn first.
+  // Shared pre-link safety (both Wi-Fi and Bluetooth): warn about active cheats, then
+  // back up the battery save so an interrupted trade can be rolled back. Returns false
+  // if the player cancels at the cheats warning.
+  Future<bool> _preLinkChecks(String backupLabel) async {
     if ((_cheats?.active.isNotEmpty ?? false) && mounted) {
       final go = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('Cheats are on'),
           content: const Text(
-              'Active cheats can desync a Wi-Fi link and corrupt a trade or '
-              'battle. For a safe session, turn them off first.'),
+              'Active cheats can desync a link and corrupt a trade or battle. '
+              'For a safe session, turn them off first.'),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
@@ -747,27 +786,18 @@ class _EmulatorScreenState extends State<EmulatorScreen>
           ],
         ),
       );
-      if (go != true) return;
+      if (go != true) return false;
     }
-    // M4 safety: snapshot the battery save before the session so an interrupted
-    // trade can be rolled back (restore via the game's "Restore save backup").
     try {
       final store = await SaveBackupStore.open();
-      await store.backup(widget.game.id, widget.game.save,
-          label: 'before Wi-Fi link session');
+      await store.backup(widget.game.id, widget.game.save, label: backupLabel);
     } catch (_) {/* best effort — never block linking on a backup hiccup */}
-    final p = port ?? _netPort;
-    await _wifi.acquire();
-    if (!core.linkNet(host, p, isHost: isHost)) {
-      await _wifi.release();
-      _toast('Could not open the network link');
-      return;
-    }
-    // Host: advertise on the LAN so a joiner finds us without typing an IP (M3).
-    if (isHost) {
-      final name = _core.title.isEmpty ? widget.game.name : _core.title;
-      await _discovery.advertise(name: name, port: p);
-    }
+    return true;
+  }
+
+  // Shared session start once a link (Wi-Fi or BT) is created: flip to active and poll
+  // the link state (connected / lost / reset) for the status chip + loss handling.
+  void _beginNetSession() {
     setState(() {
       _netActive = true;
       _netState = NetLinkState.connecting;
@@ -793,6 +823,254 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       }
       setState(() => _netState = st); // also refreshes the live speed readout
     });
+  }
+
+  Future<void> _startNetLink(String host, bool isHost, {int? port}) async {
+    final core = _gbaCore;
+    if (core == null) return;
+    if (!await _preLinkChecks('before Wi-Fi link session')) return;
+    final p = port ?? _netPort;
+    await _wifi.acquire();
+    if (!core.linkNet(host, p, isHost: isHost)) {
+      await _wifi.release();
+      _toast('Could not open the network link');
+      return;
+    }
+    // Host: advertise on the LAN so a joiner finds us without typing an IP (M3).
+    if (isHost) {
+      final name = _core.title.isEmpty ? widget.game.name : _core.title;
+      await _discovery.advertise(name: name, port: p);
+    }
+    _btSession = false;
+    _beginNetSession();
+  }
+
+  // --- Bluetooth link (BT2) -------------------------------------------------
+
+  // The Bluetooth connect sheet: host/join, paired list + nearby discovery. Opened from
+  // the transport choice in _openNetLink.
+  Future<void> _openBtLink() async {
+    final avail = await _btLink.available();
+    if (!avail.supported) { _toast('Bluetooth is not available on this device'); return; }
+    if (!avail.enabled) { _toast('Turn Bluetooth on, then try again'); return; }
+    if (!await _btLink.ensurePermissions()) {
+      _toast('Grant the Nearby devices permission, then try again');
+      return;
+    }
+    final paired = await _btLink.paired();
+    if (!mounted) return;
+    var host = true;
+    var found = <BtDevice>[];
+    StreamSubscription<BtLinkEvent>? discSub;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheet) => SafeArea(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+                16, 16, 16, MediaQuery.of(context).viewInsets.bottom + 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Link over Bluetooth · Experimental',
+                    style: Theme.of(context).textTheme.titleMedium),
+                const SizedBox(height: 8),
+                const Text('Usually slower than Wi-Fi; best for trading. One hosts; the '
+                    'other joins by picking it below. Open the Cable Club in each game.'),
+                const SizedBox(height: 12),
+                SegmentedButton<bool>(
+                  segments: const [
+                    ButtonSegment(
+                        value: true, label: Text('Host'), icon: Icon(Icons.bluetooth_audio)),
+                    ButtonSegment(value: false, label: Text('Join'), icon: Icon(Icons.login)),
+                  ],
+                  selected: {host},
+                  onSelectionChanged: (s) async {
+                    final h = s.first;
+                    setSheet(() => host = h);
+                    if (!h) {
+                      found = [];
+                      discSub ??= _btLink.events().listen((e) {
+                        if (e.type == 'found' &&
+                            e.device != null &&
+                            !found.any((d) => d.address == e.device!.address) &&
+                            !paired.any((d) => d.address == e.device!.address)) {
+                          setSheet(() => found = [...found, e.device!]);
+                        }
+                      });
+                      await _btLink.startDiscovery();
+                    } else {
+                      await _btLink.stopDiscovery();
+                    }
+                  },
+                ),
+                const SizedBox(height: 12),
+                if (host) ...[
+                  const Text('Start hosting, then on the other phone pick this device and '
+                      'confirm the 4-digit code matches.'),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    onPressed: () {
+                      Navigator.pop(context);
+                      _startBtLink(isHost: true);
+                    },
+                    icon: const Icon(Icons.bluetooth_searching),
+                    label: const Text('Start hosting'),
+                  ),
+                ] else ...[
+                  const Text('Paired devices:'),
+                  if (paired.isEmpty) const Text('(none paired yet — pair in Android settings)'),
+                  for (final d in paired)
+                    ListTile(
+                      key: Key('btPaired_${d.address}'),
+                      leading: const Icon(Icons.smartphone),
+                      title: Text(d.name),
+                      subtitle: Text(d.address),
+                      onTap: () {
+                        Navigator.pop(context);
+                        _startBtLink(isHost: false, address: d.address);
+                      },
+                    ),
+                  const Divider(),
+                  Row(children: [
+                    const Text('Nearby:'),
+                    const SizedBox(width: 8),
+                    if (found.isEmpty)
+                      const SizedBox(
+                          width: 14, height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2)),
+                  ]),
+                  for (final d in found)
+                    ListTile(
+                      key: Key('btFound_${d.address}'),
+                      leading: const Icon(Icons.bluetooth),
+                      title: Text(d.name),
+                      subtitle: Text(d.address),
+                      onTap: () {
+                        Navigator.pop(context);
+                        _startBtLink(isHost: false, address: d.address);
+                      },
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await discSub?.cancel();
+    await _btLink.stopDiscovery();
+  }
+
+  String _randomCode() => (1000 + math.Random().nextInt(9000)).toString();
+
+  // Drive the connect → code → attach flow. The event subscription handles the async
+  // steps; on success we create the native BT link, start the pump, and begin the shared
+  // net session (same status chip + loss handling as Wi-Fi).
+  Future<void> _startBtLink({required bool isHost, String? address}) async {
+    final core = _gbaCore;
+    if (core == null) return;
+    if (!await _preLinkChecks('before Bluetooth link session')) return;
+    final name = _core.title.isEmpty ? widget.game.name : _core.title;
+
+    Future<void> attach() async {
+      final handle = core.linkNetBt(isHost: isHost, name: name);
+      if (handle == 0) {
+        _toast('Could not open the Bluetooth link');
+        await _btLink.stop();
+        return;
+      }
+      await _btLink.attach(handle);
+      _btSession = true;
+      _beginNetSession();
+    }
+
+    await _btSub?.cancel();
+    _btSub = _btLink.events().listen((e) async {
+      switch (e.type) {
+        case 'connected': // host: a phone connected (the code is already on screen)
+          if (mounted) Navigator.of(context, rootNavigator: true).maybePop();
+          await attach();
+        case 'codeReceived': // join: confirm the code matches the host's screen
+          final ok = await _confirmBtCode(e.code ?? '????', e.remote ?? 'the other phone');
+          if (ok) {
+            await attach();
+          } else {
+            await _btLink.stop();
+          }
+        case 'error':
+          _toast('Bluetooth: ${e.message ?? 'failed'}');
+          if (mounted) Navigator.of(context, rootNavigator: true).maybePop();
+          await _btLink.stop();
+      }
+    });
+
+    if (isHost) {
+      final code = _randomCode();
+      await _btLink.host(code);
+      if (mounted) _showBtHostingDialog(code);
+    } else {
+      await _btLink.join(address!);
+    }
+  }
+
+  Future<bool> _confirmBtCode(String code, String remote) async {
+    if (!mounted) return false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Confirm the code'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          Text('Connected to $remote.'),
+          const SizedBox(height: 8),
+          const Text('Does this code match the other phone?'),
+          const SizedBox(height: 12),
+          Text(code,
+              style: const TextStyle(
+                  fontSize: 32, fontWeight: FontWeight.bold, letterSpacing: 6)),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('No, cancel')),
+          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Yes, link')),
+        ],
+      ),
+    );
+    return ok ?? false;
+  }
+
+  void _showBtHostingDialog(String code) {
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Hosting over Bluetooth'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Text('On the other phone: Bluetooth → Join → pick this device, then '
+              'confirm this code:'),
+          const SizedBox(height: 12),
+          Text(code,
+              style: const TextStyle(
+                  fontSize: 32, fontWeight: FontWeight.bold, letterSpacing: 6)),
+          const SizedBox(height: 12),
+          const Row(mainAxisSize: MainAxisSize.min, children: [
+            SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+            SizedBox(width: 10),
+            Text('Waiting…'),
+          ]),
+        ]),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _btLink.stop();
+            },
+            child: const Text('Cancel'),
+          ),
+        ],
+      ),
+    );
   }
 
   // M4: the Wi-Fi link dropped mid-session. Tell the player clearly and point them
@@ -823,14 +1101,24 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   Future<void> _stopNetLink() async {
     _netPoll?.cancel();
     _netPoll = null;
+    await _btSub?.cancel();
+    _btSub = null;
     // v2.1: flush+close any trace before the driver detaches (no transfers after).
     if (_tracing) {
       _gbaCore?.netTraceStop();
       _tracePath = null;
     }
+    // BT: stop/join the Kotlin pump threads BEFORE destroying the native link, so they
+    // never touch a freed transport (the native side also marks it closed).
+    if (_btSession) {
+      await _btLink.stop();
+    }
     _gbaCore?.linkNetDestroy();
-    await _discovery.stopAdvertise(); // stop advertising when the host leaves
-    await _wifi.release();
+    if (!_btSession) {
+      await _discovery.stopAdvertise(); // stop advertising when the Wi-Fi host leaves
+      await _wifi.release();
+    }
+    _btSession = false;
     if (mounted) {
       setState(() {
         _netActive = false;
@@ -979,9 +1267,11 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _sensors.dispose(); // unsubscribe sensors + stop the vibration motor
     _ticker.dispose();
     _netPoll?.cancel();
+    _btSub?.cancel();
     if (_netActive) {
+      if (_btSession) _btLink.stop(); // stop/join the pump before destroying the link
       _gbaCore?.linkNetDestroy(); // detach + join the socket thread while the core runs
-      _wifi.release();
+      if (!_btSession) _wifi.release();
     }
     _discovery.dispose(); // stop any advertise/browse + close the channel stream
     _session.removeListener(_onSessionChanged);
@@ -1070,7 +1360,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         child: Row(mainAxisSize: MainAxisSize.min, children: [
           Icon(Icons.circle, size: 10, color: color),
           const SizedBox(width: 6),
-          Text('Wi-Fi link (exp): ${_netStatusText()}',
+          Text('${_btSession ? 'Bluetooth' : 'Wi-Fi'} link (exp): ${_netStatusText()}',
               style: const TextStyle(
                   color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
         ]),
