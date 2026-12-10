@@ -147,5 +147,10 @@ if(GBA_BRIDGE_TESTS)
 	if(NOT WIN32)
 		add_executable(net_link_test test/net_link_test.c)
 		target_link_libraries(net_link_test PRIVATE gbabridge Threads::Threads)
+		# BT1 item 2: the link protocol over the generic byte-ring transport at BT-like
+		# latency. Compiles gba_link_net.c directly (its BT1 internals aren't exported
+		# from libgbabridge); no mGBA dependency.
+		add_executable(bt_transport_test test/bt_transport_test.c gba_link_net.c)
+		target_link_libraries(bt_transport_test PRIVATE Threads::Threads)
 	endif()
 endif()
