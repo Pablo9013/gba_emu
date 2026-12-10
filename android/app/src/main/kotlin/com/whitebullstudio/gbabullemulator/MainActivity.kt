@@ -42,6 +42,10 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     // (v2.0 M3). Owns its own method + event channels; see NsdHelper.
     private var nsd: NsdHelper? = null
 
+    // Bluetooth RFCOMM RTT measurement for the Link-test screen (v2.0 BT0). Owns its
+    // own method channel; see BluetoothLinkTest. Measurement only — no native/link ties.
+    private var btLinkTest: BluetoothLinkTest? = null
+
     // Axes we care about: left stick, right stick (Z/RZ), the hat D-pad, and the
     // L2/R2 triggers (controllers vary: LTRIGGER/RTRIGGER on some, GAS/BRAKE on
     // others — forward all; each rests at 0 and is captured as a normal press).
@@ -129,6 +133,10 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
         // LAN discovery (mDNS/NSD) for Wi-Fi link play: host advertises, joiner browses.
         nsd = NsdHelper(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+
+        // Bluetooth RFCOMM RTT measurement (BT0 gate): needs the Activity for the
+        // runtime BLUETOOTH_CONNECT permission request.
+        btLinkTest = BluetoothLinkTest(this, flutterEngine.dartExecutor.binaryMessenger)
     }
 
     private fun acquireWifiLock() {
@@ -199,6 +207,8 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         releaseWifiLock()
         nsd?.dispose()
         nsd = null
+        btLinkTest?.dispose()
+        btLinkTest = null
         super.onDestroy()
     }
 

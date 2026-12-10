@@ -18,10 +18,14 @@ import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
 
+import '../emulator/bt_link_test.dart';
 import '../emulator/gba_core.dart';
 import 'theme.dart';
 import 'widgets.dart';
 import 'wifi_lock.dart';
+
+/// Which transport the Link-test is measuring.
+enum _Transport { wifi, bluetooth }
 
 /// The measured Pokémon Cable Club load (transfers per frame); see §8b.
 const double _tpf = 9.0;
@@ -52,16 +56,42 @@ class _LinkTestScreenState extends State<LinkTestScreen> {
   String _error = '';
   List<String> _localIps = const [];
 
-  NetLinkState _state = NetLinkState.none;
   String _partner = '';
   int _count = 0;
   int _median = -1, _p95 = -1, _max = -1;
   bool _pinging = false;
 
+  // Shared live-view status (filled by either transport's tick).
+  String _statusLabel = '—';
+  bool _connected = false;
+
+  // --- Bluetooth (BT0) --------------------------------------------------------
+  _Transport _transport = _Transport.wifi;
+  final BtLinkTest _bt = BtLinkTest();
+  bool _btSupported = false, _btEnabled = false;
+  List<BtDevice> _btPaired = const [];
+  String? _btAddress; // selected paired device (join mode)
+
   @override
   void initState() {
     super.initState();
     _loadLocalIps();
+    _loadBt();
+  }
+
+  Future<void> _loadBt() async {
+    final a = await _bt.available();
+    if (!mounted) return;
+    setState(() {
+      _btSupported = a.supported;
+      _btEnabled = a.enabled;
+    });
+    if (a.supported && a.enabled) _refreshPaired();
+  }
+
+  Future<void> _refreshPaired() async {
+    final list = await _bt.paired();
+    if (mounted) setState(() => _btPaired = list);
   }
 
   @override
@@ -152,18 +182,70 @@ class _LinkTestScreenState extends State<LinkTestScreen> {
       _pinging = true;
     }
     setState(() {
-      _state = state;
       _partner = core.netPartner;
       _count = core.netPingCount;
       _median = core.netRttPct(5000);
       _p95 = core.netRttPct(9500);
       _max = core.netRttPct(10000);
+      _connected = state == NetLinkState.ready;
+      _statusLabel = switch (state) {
+        NetLinkState.connecting => 'Connecting…',
+        NetLinkState.ready => 'Connected',
+        NetLinkState.rejected => 'Rejected (version/role mismatch)',
+        NetLinkState.lost => 'Connection lost',
+        NetLinkState.none => '—',
+      };
+    });
+  }
+
+  // --- Bluetooth connect / poll (BT0) -----------------------------------------
+  Future<void> _connectBt({required bool host}) async {
+    setState(() => _error = '');
+    if (!host && (_btAddress == null || _btAddress!.isEmpty)) {
+      setState(() => _error = 'Pick a paired device to join.');
+      return;
+    }
+    if (host) {
+      await _bt.startHost();
+    } else {
+      await _bt.startGuest(_btAddress!);
+    }
+    setState(() {
+      _running = true;
+      _count = 0;
+      _median = _p95 = _max = -1;
+      _partner = '';
+      _statusLabel = host ? 'Waiting for the other phone…' : 'Connecting…';
+      _connected = false;
+    });
+    _poll = Timer.periodic(const Duration(milliseconds: 400), (_) => _tickBt());
+  }
+
+  Future<void> _tickBt() async {
+    final s = await _bt.stats();
+    if (!mounted) return;
+    setState(() {
+      _count = s.count;
+      _median = s.median;
+      _p95 = s.p95;
+      _max = s.max;
+      _partner = s.partner;
+      _connected = s.state == BtState.running;
+      _statusLabel = switch (s.state) {
+        BtState.idle => '—',
+        BtState.connecting => 'Connecting…',
+        BtState.running => 'Connected',
+        BtState.error => 'Error: ${s.error}',
+      };
     });
   }
 
   Future<void> _teardown() async {
     _poll?.cancel();
     _poll = null;
+    if (_transport == _Transport.bluetooth) {
+      await _bt.stop();
+    }
     final core = _core;
     _core = null;
     if (core != null) {
@@ -179,10 +261,11 @@ class _LinkTestScreenState extends State<LinkTestScreen> {
     if (mounted) {
       setState(() {
         _running = false;
-        _state = NetLinkState.none;
         _count = 0;
         _median = _p95 = _max = -1;
         _partner = '';
+        _statusLabel = '—';
+        _connected = false;
       });
     }
   }
@@ -206,6 +289,27 @@ class _LinkTestScreenState extends State<LinkTestScreen> {
   }
 
   List<Widget> _setupView(AppColors c) => [
+        SegmentedButton<_Transport>(
+          segments: const [
+            ButtonSegment(value: _Transport.wifi, label: Text('Wi-Fi'), icon: Icon(Icons.wifi)),
+            ButtonSegment(
+                value: _Transport.bluetooth, label: Text('Bluetooth'), icon: Icon(Icons.bluetooth)),
+          ],
+          selected: {_transport},
+          onSelectionChanged: (s) => setState(() {
+            _transport = s.first;
+            _error = '';
+          }),
+        ),
+        const SizedBox(height: 16),
+        ...(_transport == _Transport.wifi ? _wifiSetup(c) : _btSetup(c)),
+        if (_error.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Text(_error, style: nunito(14, FontWeight.w700, Colors.redAccent)),
+        ],
+      ];
+
+  List<Widget> _wifiSetup(AppColors c) => [
         Text('Measure the real network latency between two phones on the same '
             'Wi-Fi. Run this app on both: one hosts, the other joins with the '
             "host's IP. Same port on both.",
@@ -248,27 +352,94 @@ class _LinkTestScreenState extends State<LinkTestScreen> {
           icon: const Icon(Icons.link),
           label: Text(_host ? 'Start hosting' : 'Connect'),
         ),
-        if (_error.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          Text(_error, style: nunito(14, FontWeight.w700, Colors.redAccent)),
-        ],
       ];
 
-  List<Widget> _liveView(AppColors c) {
-    final stateLabel = switch (_state) {
-      NetLinkState.connecting => 'Connecting…',
-      NetLinkState.ready => 'Connected',
-      NetLinkState.rejected => 'Rejected (version/role mismatch)',
-      NetLinkState.lost => 'Connection lost',
-      NetLinkState.none => '—',
-    };
-    final hasData = _median >= 0;
+  List<Widget> _btSetup(AppColors c) {
+    if (!_btSupported) {
+      return [Text('Bluetooth is not available on this device.',
+          style: nunito(14, FontWeight.w700, c.text))];
+    }
+    if (!_btEnabled) {
+      return [
+        Text('Bluetooth is off. Turn it on, then reopen this screen.',
+            style: nunito(14, FontWeight.w700, c.text)),
+        const SizedBox(height: 12),
+        OutlinedButton.icon(
+            onPressed: _loadBt, icon: const Icon(Icons.refresh), label: const Text('Re-check')),
+      ];
+    }
     return [
+      Text('Measure Bluetooth (RFCOMM) round-trip time between two paired phones. '
+          'Pair them first in Android settings. One hosts, the other joins by tapping '
+          'it in the paired list. Usually slower than Wi-Fi.',
+          style: nunito(14, FontWeight.w500, c.secondary)),
+      const SizedBox(height: 16),
+      SegmentedButton<bool>(
+        segments: const [
+          ButtonSegment(value: true, label: Text('Host'), icon: Icon(Icons.bluetooth_audio)),
+          ButtonSegment(value: false, label: Text('Join'), icon: Icon(Icons.login)),
+        ],
+        selected: {_host},
+        onSelectionChanged: (s) => setState(() => _host = s.first),
+      ),
+      const SizedBox(height: 16),
+      if (_host) ...[
+        Text('This device will wait for the other phone to connect. Start hosting here, '
+            'then on the other phone pick this device from its paired list.',
+            style: nunito(13, FontWeight.w600, c.secondary)),
+        const SizedBox(height: 20),
+        FilledButton.icon(
+          onPressed: () => _connectBt(host: true),
+          icon: const Icon(Icons.bluetooth_searching),
+          label: const Text('Start hosting'),
+        ),
+      ] else ...[
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text('Paired devices', style: nunito(13, FontWeight.w600, c.secondary)),
+            TextButton.icon(
+                onPressed: _refreshPaired,
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('Refresh')),
+          ],
+        ),
+        if (_btPaired.isEmpty)
+          Text('(no paired devices — pair the other phone in Android settings first, '
+              'or grant the Nearby devices permission and Refresh)',
+              style: nunito(13, FontWeight.w600, c.text))
+        else
+          for (final d in _btPaired)
+            ListTile(
+              dense: true,
+              onTap: () => setState(() => _btAddress = d.address),
+              leading: Icon(
+                  _btAddress == d.address ? Icons.radio_button_checked : Icons.radio_button_off,
+                  color: _btAddress == d.address ? c.accent : c.secondary),
+              title: Text(d.name, style: fredoka(16, FontWeight.w600, c.text)),
+              subtitle: Text(d.address, style: nunito(12, FontWeight.w500, c.secondary)),
+            ),
+        const SizedBox(height: 16),
+        FilledButton.icon(
+          onPressed: _btAddress == null ? null : () => _connectBt(host: false),
+          icon: const Icon(Icons.link),
+          label: const Text('Connect'),
+        ),
+      ],
+    ];
+  }
+
+  List<Widget> _liveView(AppColors c) {
+    final hasData = _median >= 0;
+    final transportLabel = _transport == _Transport.bluetooth ? 'Bluetooth' : 'Wi-Fi';
+    return [
+      Text(transportLabel, style: nunito(13, FontWeight.w700, c.secondary)),
+      const SizedBox(height: 4),
       Row(children: [
-        Icon(_state == NetLinkState.ready ? Icons.check_circle : Icons.sync,
-            color: _state == NetLinkState.ready ? Colors.green : c.secondary),
+        Icon(_connected ? Icons.check_circle : Icons.sync,
+            color: _connected ? Colors.green : c.secondary),
         const SizedBox(width: 8),
-        Text(stateLabel, style: fredoka(18, FontWeight.w600, c.text)),
+        Expanded(child: Text(_statusLabel, style: fredoka(18, FontWeight.w600, c.text))),
       ]),
       if (_partner.isNotEmpty) ...[
         const SizedBox(height: 4),

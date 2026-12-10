@@ -1225,3 +1225,41 @@ Not written. Phase B was gated on some `D ≥ 9` completing a real trade on-devi
 did (§14.1/§14.2). A delayed network link would carry the same coupled-protocol
 corruption as the local test, so there is nothing to design. If link speed is revisited,
 the only latency-hiding path is rollback (§13.9), as a dedicated multi-session feature.
+
+## 15. Bluetooth link (v2.0 addition, alongside Wi-Fi)
+
+A second way to link two phones. Since rollback and fixed delay are both NO-GO (§13.9,
+§14), Bluetooth uses the **existing synchronous link driver exactly as Wi-Fi does** — so
+it is only worth building if Bluetooth's round-trip time is low enough to be playable.
+Hence BT0 measures first. Milestones (each: default suite green, release build OK, commit,
+tag `v2.0.0-bt<N>`, STOP + on-device checklist): **BT0** measure · **BT1** transport
+abstraction (TCP + Bluetooth behind one interface) · **BT2** connect over Bluetooth
+(host/join, pairing, permissions) · **BT3** session parity + store/policy docs.
+
+### 15.1 BT0 — measure first (the gate)
+
+The Link-test screen (§11) gains a **Bluetooth (RFCOMM) mode** next to Wi-Fi: pick a
+*paired* phone, one hosts and one joins, and it runs the same serial-ping load for ~30 s,
+reporting median / p95 / max RTT and the projected link speed at Pokémon's 9 transfers/
+frame — `fps ≈ 1000 / (16.7 + 9 × RTT)`, same formula as Wi-Fi. **Measurement only:** it
+opens its own RFCOMM channel and never touches the native link or emulator (that is BT1);
+no mGBA edits; the bridge stays plain C. Paired-devices-only, so the only runtime
+permission is `BLUETOOTH_CONNECT` (Android 12+); discovery/pairing is BT2.
+
+Code: `android/.../BluetoothLinkTest.kt` (RFCOMM + ping/echo on a worker thread),
+`lib/emulator/bt_link_test.dart` (channel `gba/bt_linktest`), and the Bluetooth mode in
+`lib/ui/link_test_screen.dart`.
+
+**RTT comparison** (fps at 9 tpf; higher is better; ~59.7 = full speed):
+
+| Transport | median RTT | p95 | max | projected fps @ median | % of full |
+|---|---|---|---|---|---|
+| **Wi-Fi** (A35, 5 GHz, same AP) | 5 ms | 9 ms | spikes 62–101 ms | ~16 fps | ~27% |
+| **Bluetooth (RFCOMM)** | _TBD on-device_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+
+<!-- BT0 on-phone results (fill after measuring): median __ ms, p95 __ ms, max __ ms,
+     projected __ fps (__ %). -->
+
+**Gate:** if Bluetooth projects **below ~5% speed** (≈ 3 fps, i.e. median RTT ≳ 35 ms),
+the user decides whether BT1+ is worth building. RFCOMM RTT is commonly 30–100 ms, so this
+gate is real — BT0 exists precisely to find out before investing in the transport.
