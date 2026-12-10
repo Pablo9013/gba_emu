@@ -6,6 +6,7 @@
 #endif
 
 #include "gba_link_net.h"
+#include "gba_link_net_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -44,15 +45,8 @@ struct OutMsg {
 #define RECV_CAP 4096
 #define NAME_CAP 256
 
-// Byte-stream transport the link protocol runs over (BT1). TCP for Wi-Fi, RFCOMM for
-// Bluetooth; the protocol loop uses only these four ops, so it is transport-agnostic.
-struct NetTransport {
-	void* ctx;
-	int (*pollfd)(void* ctx);                          // fd to poll POLLIN, or -1
-	ssize_t (*recv)(void* ctx, uint8_t* buf, size_t n); // >0 bytes, 0 none-now, <0 closed/err
-	bool (*send_all)(void* ctx, const uint8_t* buf, size_t n); // false on error/closed
-	void (*close)(void* ctx);
-};
+// struct NetTransport is defined in gba_link_net_internal.h (shared with the BT bridge
+// and the simulated-transport test).
 
 struct GbaNetLink {
 	enum GbaNetRole role;
@@ -241,6 +235,117 @@ static void tcp_close(void* c) {
 // Convenience wrappers so the protocol code reads the same as before.
 static bool tx_send_all(GbaNetLink* link, const uint8_t* buf, size_t len) {
 	return link->transport.send_all(link->transport.ctx, buf, len);
+}
+
+// --- generic byte-ring transport (BT1 item 1) -------------------------------
+// Two lock-free SPSC byte rings (one each direction) bridge the net thread and an
+// external pump. head/tail are free-running uint32 (wrap at 2^32); (tail - head) is the
+// used count and is correct mod 2^32 as long as it never exceeds the capacity, which the
+// write path enforces. Producer: load head (acquire) + tail (relaxed), copy, publish tail
+// (release). Consumer: load tail (acquire) + head (relaxed), copy, publish head (release).
+#define BT_RING_CAP 16384u
+#define BT_RING_MASK (BT_RING_CAP - 1u)
+typedef struct { _Atomic uint32_t head, tail; uint8_t buf[BT_RING_CAP]; } ByteRing;
+
+static uint32_t ring_write(ByteRing* r, const uint8_t* src, uint32_t n) {
+	uint32_t head = atomic_load_explicit(&r->head, memory_order_acquire);
+	uint32_t tail = atomic_load_explicit(&r->tail, memory_order_relaxed);
+	uint32_t space = BT_RING_CAP - (tail - head);
+	if (n > space) n = space;
+	for (uint32_t i = 0; i < n; ++i) r->buf[(tail + i) & BT_RING_MASK] = src[i];
+	atomic_store_explicit(&r->tail, tail + n, memory_order_release);
+	return n;
+}
+static uint32_t ring_read(ByteRing* r, uint8_t* dst, uint32_t n) {
+	uint32_t tail = atomic_load_explicit(&r->tail, memory_order_acquire);
+	uint32_t head = atomic_load_explicit(&r->head, memory_order_relaxed);
+	uint32_t avail = tail - head;
+	if (n > avail) n = avail;
+	for (uint32_t i = 0; i < n; ++i) dst[i] = r->buf[(head + i) & BT_RING_MASK];
+	atomic_store_explicit(&r->head, head + n, memory_order_release);
+	return n;
+}
+
+struct ByteTransport {
+	ByteRing in;    // external -> net thread (drained by recv)
+	ByteRing out;   // net thread -> external (filled by send_all)
+	int inPipe[2];  // net thread polls inPipe[0]; external nudges inPipe[1] on inbound
+	int outPipe[2]; // external polls outPipe[0]; net thread nudges outPipe[1] on outbound
+	_Atomic bool closed;
+};
+
+static void pipe_nudge(int fd) { uint8_t b = 1; ssize_t w = write(fd, &b, 1); (void) w; }
+static void pipe_drain(int fd) { uint8_t d[64]; while (read(fd, d, sizeof(d)) > 0) { } }
+
+static int byte_pollfd(void* c) { return ((ByteTransport*) c)->inPipe[0]; }
+
+static ssize_t byte_recv(void* c, uint8_t* buf, size_t n) {
+	ByteTransport* t = c;
+	pipe_drain(t->inPipe[0]); // drain wake BEFORE reading the ring (no lost wakeups)
+	uint32_t cap = n > 0x100000u ? 0x100000u : (uint32_t) n;
+	uint32_t got = ring_read(&t->in, buf, cap);
+	if (got > 0) return (ssize_t) got;
+	if (atomic_load(&t->closed)) return 0;      // closed + drained → EOF → disconnect
+	errno = EAGAIN; return -1;                    // none now, still open
+}
+
+static bool byte_send_all(void* c, const uint8_t* buf, size_t len) {
+	ByteTransport* t = c;
+	size_t off = 0;
+	int spins = 0;
+	while (off < len) {
+		if (atomic_load(&t->closed)) return false;
+		uint32_t w = ring_write(&t->out, buf + off, (uint32_t) (len - off));
+		if (w > 0) { off += w; pipe_nudge(t->outPipe[1]); spins = 0; }
+		else if (++spins > 25000) { return false; } // ~5s of back-pressure: treat as error
+		else { struct timespec ts = { 0, 200000 }; nanosleep(&ts, NULL); } // 0.2 ms
+	}
+	return true;
+}
+
+static void byte_close(void* c) {
+	ByteTransport* t = c;
+	atomic_store(&t->closed, true);
+	pipe_nudge(t->outPipe[1]); // wake the external consumer so it notices the close
+}
+
+ByteTransport* byte_transport_create(void) {
+	ByteTransport* t = calloc(1, sizeof(*t));
+	if (!t) return NULL;
+	if (pipe(t->inPipe) != 0) { free(t); return NULL; }
+	if (pipe(t->outPipe) != 0) { close(t->inPipe[0]); close(t->inPipe[1]); free(t); return NULL; }
+	for (int i = 0; i < 2; ++i) {
+		fcntl(t->inPipe[i], F_SETFL, O_NONBLOCK);
+		fcntl(t->outPipe[i], F_SETFL, O_NONBLOCK);
+	}
+	return t;
+}
+
+void byte_transport_destroy(ByteTransport* t) {
+	if (!t) return;
+	close(t->inPipe[0]); close(t->inPipe[1]);
+	close(t->outPipe[0]); close(t->outPipe[1]);
+	free(t);
+}
+
+struct NetTransport byte_transport_net(ByteTransport* t) {
+	return (struct NetTransport){ .ctx = t, .pollfd = byte_pollfd, .recv = byte_recv,
+			.send_all = byte_send_all, .close = byte_close };
+}
+
+uint32_t byte_transport_push_in(ByteTransport* t, const uint8_t* src, uint32_t n) {
+	uint32_t w = ring_write(&t->in, src, n);
+	if (w > 0) pipe_nudge(t->inPipe[1]); // wake the net thread
+	return w;
+}
+uint32_t byte_transport_pop_out(ByteTransport* t, uint8_t* dst, uint32_t n) {
+	pipe_drain(t->outPipe[0]);
+	return ring_read(&t->out, dst, n);
+}
+int byte_transport_out_pollfd(ByteTransport* t) { return t->outPipe[0]; }
+void byte_transport_mark_closed(ByteTransport* t) {
+	atomic_store(&t->closed, true);
+	pipe_nudge(t->inPipe[1]); // wake the net thread so recv returns EOF
 }
 
 static bool send_hello(GbaNetLink* link) {
@@ -623,16 +728,14 @@ static void* net_thread_main(void* arg) {
 
 // --- public API -------------------------------------------------------------
 
-GbaNetLink* GbaNetLinkStart(enum GbaNetRole role, const char* host, int port,
-		uint32_t appVersion, const char* name) {
+// Allocate + init a link (everything except the connection + the net thread).
+static GbaNetLink* link_alloc(enum GbaNetRole role, uint32_t appVersion, const char* name) {
 	GbaNetLink* link = calloc(1, sizeof(*link));
 	if (!link) return NULL;
 	link->role = role;
-	link->port = port;
 	link->sock = -1;
 	link->listenSock = -1;
 	link->appVersion = appVersion;
-	snprintf(link->host, sizeof(link->host), "%s", host ? host : "127.0.0.1");
 	snprintf(link->name, sizeof(link->name), "%s", name ? name : "");
 	atomic_store(&link->state, GBA_NET_CONNECTING);
 	atomic_store(&link->rttMs, -1);
@@ -647,6 +750,11 @@ GbaNetLink* GbaNetLinkStart(enum GbaNetRole role, const char* host, int port,
 	// and a push never blocks if a wake is already pending.
 	fcntl(link->wake[0], F_SETFL, O_NONBLOCK);
 	fcntl(link->wake[1], F_SETFL, O_NONBLOCK);
+	return link;
+}
+
+// Start the net thread on an initialised link; frees + returns NULL on failure.
+static GbaNetLink* link_spawn(GbaNetLink* link) {
 	if (pthread_create(&link->netThread, NULL, net_thread_main, link) != 0) {
 		close(link->wake[0]);
 		close(link->wake[1]);
@@ -654,6 +762,26 @@ GbaNetLink* GbaNetLinkStart(enum GbaNetRole role, const char* host, int port,
 		return NULL;
 	}
 	return link;
+}
+
+GbaNetLink* GbaNetLinkStart(enum GbaNetRole role, const char* host, int port,
+		uint32_t appVersion, const char* name) {
+	GbaNetLink* link = link_alloc(role, appVersion, name);
+	if (!link) return NULL;
+	link->port = port;
+	snprintf(link->host, sizeof(link->host), "%s", host ? host : "127.0.0.1");
+	// transport stays zeroed → the net thread does TCP connect/accept.
+	return link_spawn(link);
+}
+
+// BT1: start over a caller-provided, already-connected transport (Bluetooth / test).
+// The net thread skips connect/accept because link->transport.ctx is non-NULL.
+GbaNetLink* GbaNetLinkStartWithTransport(enum GbaNetRole role, uint32_t appVersion,
+		const char* name, struct NetTransport tx) {
+	GbaNetLink* link = link_alloc(role, appVersion, name);
+	if (!link) return NULL;
+	link->transport = tx;
+	return link_spawn(link);
 }
 
 void GbaNetLinkStop(GbaNetLink* link) {
