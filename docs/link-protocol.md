@@ -1328,5 +1328,13 @@ parallel connect path that ends in the same live link.
   for discovery. "Denied" / "Bluetooth off" are handled with a toast and no-op.
 
 Gates: Wi-Fi link byte-identical (`net_link_test` 75/75), `flutter analyze` clean,
-`flutter test` 281, release APK builds. The real two-phone Bluetooth trade is the BT2
-on-device checklist (and BT3 adds full session parity + the store/policy docs).
+`flutter test` 281, release APK builds.
+
+**On-device confirmed (2026-12-10, two paired phones):** a **full Pokémon trade over
+Bluetooth completed end-to-end** — pairing → host 4-digit code → join/confirm → Cable Club
+trade. Measured link speed during the trade **4–7%**, matching the BT0 projection (~5.8% at
+the median 30 ms RTT, §15.1). So the whole stack works as predicted: RFCOMM → byte-ring
+transport (BT1) → synchronous link + SIO driver. As expected, it is **trade-usable but
+slow** — the connectivity-fallback role, not a speed win over Wi-Fi. BT3 adds the rest of
+the on-device checklist (BT-off mid-session, keep-awake, socket release) + session parity +
+the store/policy docs.
