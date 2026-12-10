@@ -1040,3 +1040,188 @@ of the adversarial repro, d160a27); the full session post-mortem is in
   fallback cycle (M3c WIP: its exchanged-hash tripwire still fires — expected), or
   `GBA_RB_AGATE=1` for the §13.8 adversarial 5/20/50 % sweep across the RTT range
   (narrow with `GBA_RB_AGATE_PCT` / `GBA_RB_AGATE_OW`).
+
+> **Consolidated findings (docs-only on `feature/link-v2`).** §13.9.1–§13.9.2 and §14
+> below record two follow-up spikes whose **code is not on this branch** — it lives only
+> on the named `spike/*` branches (kept for the record, never merged). They are
+> written here so the "what we tried and why it's NO-GO" conclusions survive on the main
+> line regardless of those branches. Nothing in §13.9.1–§14 ships: rollback stays
+> compiled out, and the fixed-delay toggle is debug-only and absent from `feature/link-v2`.
+
+### 13.9.1 FOLLOW spike, part 1 — risk localized (decisive test still open), 2026-12-09
+
+A one-session spike (code on branch `spike/rollback-follow`, not on `feature/link-v2`) to
+decide whether to attempt the single-clock-owner FOLLOW build. Rather than build the
+follower-pacing first, the spike used the existing desktop rollback tests as probes to
+*localize* the risk by running the variable-cadence ROM through paths that currently
+only use the fixed-cadence one. The result sharply narrows where the problem lives.
+
+**Evidence (strict/rbfix = fixed cadence, rbvar = variable cadence):**
+
+| Test | ROM | Mispredict | Result |
+|---|---|---|---|
+| `rollback_test` (single-core engine, ground-truth compare) | **rbvar** | **every transfer** (`predict_wrong`) | **PASS** — 2996 rollbacks, **0 hash mismatches**, committed bit-identical to ground truth, resim depth bounded by lag, committed state GREEN |
+| `net_rollback_test` (two-peer, independent per-peer index) | rbfix | realistic 1/16 | PASS — all 9 scenarios, 0 desync, GREEN (control) |
+| `net_rollback_test` (two-peer, independent per-peer index) | **rbvar** | realistic 1/16 | **FAIL — runaway/hang** once lag ≥ 3 frames (20–50 ms RTT); earlier sweeps pass, then a frame never completes (`timeout`, exit 124) |
+
+**Interpretation.** The rollback engine's speculate → roll back → resimulate machinery
+**already reconstructs ground truth on variable cadence under maximal misprediction**
+(single-core rbvar passes). That was the deepest unknown and it is resolved favourably.
+The *only* thing that breaks is the **two-peer case**: with each peer numbering
+transfers by its own running counter, a misprediction-induced cadence change desynchs
+the two peers' indices, a peer is then fed the wrong partner word for a transfer, and
+its link ROM spins waiting for the value it expected → the frame never completes (the
+observed hang). Fixed cadence never triggers this because the per-peer counters stay
+aligned for free — which is exactly the assumption `net_rollback_test` documents.
+
+This is precisely what FOLLOW is designed to remove: a **leader-owned transfer index**
+(both peers pair by the leader's N) plus the follower **paced to the leader's cadence**
+makes the two peers agree on what each transfer is, regardless of speculation. That
+**reduces the two-peer problem to the single-core problem — which already passes.**
+
+**This is NOT a GO.** Part 1 only localized the risk; it did not build or test the
+follower pacing, which is the decisive question. The finding is favourable but the
+spike's actual deliverable — a follower paced to the leader's schedule, speculating on
+the leader's timing and re-aligning via rollback — is tested in part 2 below. The
+GO/NO-GO is decided there, by evidence, with nothing in between.
+
+### 13.9.2 FOLLOW spike, part 2 — result: **NO-GO**, 2026-12-09
+
+Built a desktop test (`native/test/spike_follow_test.c`, on branch
+`spike/rollback-follow`): capture a leader schedule, run a follower **child** core paced
+to it (completion scheduled at the leader's cycle, as the v2.0 guest does), first as
+ground truth then speculatively with a "same slots as the previous frame" timing
+predictor + rollback, comparing committed per-frame state hashes. It **did not pass**,
+and failed for two reasons that matter more than the test itself:
+
+1. **A cleanly-playing leader's schedule is NOT variable.** Captured from a leader that
+   never mispredicts, rbvar clocks a *steady* `K = 3` transfers/frame (strict: 4–5,
+   also steady). The variable cadence that broke the both-owner model is
+   **misprediction-induced**, not a property the leader "owns" and streams. So the
+   "leader captures a variable schedule, follower replays it" framing is wrong at the
+   root — there is no variable schedule to capture from the authoritative (committed)
+   side.
+2. **A standalone child core driven by a synthetic schedule never reaches GREEN**, even
+   in ground truth (no speculation). The real guest reaches phase through the live
+   handshake with a real host (exchanging real words, incl. boot); feeding a child a
+   synthetic counter schedule does not reproduce that, so the follower never gets in
+   phase and every committed hash differs. The pacing primitive is not faithfully
+   reproducible in isolation from a real leader.
+
+**Why this is decisive, not just a buggy harness.** Both failures point to the same
+thing: the follower and the leader are *coupled* — the follower only reaches a valid
+state by exchanging real words with a leader through the handshake, and the only
+cadence variability that exists is produced by *each side's own speculation/rollback*
+against the other's live words. A faithful test therefore requires **two coupled cores,
+each with a live rollback engine, one clocking and one following** — i.e. essentially
+the whole feature. The risk the spike set out to isolate (follower predicts leader
+timing, re-aligns via rollback) **cannot be isolated from the full two-core build**; the
+reduced single-core-schedule-replay harness can neither reproduce variable cadence nor
+bring the follower into phase.
+
+**Decision: NO-GO under the time-box.** The decisive test could not be built and passed
+in one focused session, because a faithful version of it is not a spike — it is the
+feature. Per the standing rule, rollback stays **shelved and compiled out of release**;
+v2.0's synchronous link ships as-is. What part 1 established still stands and is worth
+keeping for any future attempt: the rollback/resim engine is correct on variable cadence
+in isolation (single-core, maximal mispredict, zero desync), so a future effort should
+go straight to the **coupled two-core leader/follower build with both engines live** —
+not another reduced spike — and budget it as a multi-session feature, stage-gated on the
+two-core rbvar case going from the observed hang to zero desync.
+
+Spike code: `native/test/spike_follow_test.c` + its `GBA_BRIDGE_TESTS` target, on branch
+`spike/rollback-follow` (kept for the record on that branch; `feature/link-v2` carries
+these findings as docs only).
+
+## 14. Fixed-delay link (no speculation) — the practical alternative to rollback
+
+> Code on branch `spike/delay-link` (not merged; `feature/link-v2` carries no delay code).
+
+After rollback was shelved (§13.9, NO-GO), the direction changed to a **fixed-delay**
+(input-delay) link: never speculate; deliver the partner's **real** words with a fixed,
+symmetric, deterministic delay `D` (in SIO transfers). Each side acts on partner data
+that is `D` transfers old. Rationale from the rollback post-mortem: cadence variability
+was *misprediction-induced*; with no speculation there is no misprediction, so clean
+play has a steady cadence and this failure mode cannot occur. Latency is hidden as long
+as the one-way delivery time stays within the `D`-transfer buffer; if data is late
+beyond it, that side simply **stalls** (correct, just slower) — never desyncs.
+
+### 14.1 Phase A — does the game tolerate link latency? (local link, no network)
+
+Mechanism (code on branch `spike/delay-link`, not on `feature/link-v2`): the local
+link's `finish*` wrapper (which we already own, for transfer counting — no mGBA edit)
+records the partner's fresh word into a per-core ring and returns the word from `D`
+transfers earlier. Both cores apply the same `D`, so the link stays symmetric and
+deterministic. API: `gba_link_set_delay(emu, D)` (C) / `EmuCore.linkSetDelay(D)` (Dart);
+`D = 0` is the shipped behaviour. During the first `D` transfers the ring isn't full, so
+it returns the fresh word (the delay ramps in) — a real game absorbs this in its link
+handshake.
+
+**Desktop results** (`delay_link_test strict.gba rbvar.gba workdir multi.gba`, the real
+two-core lockstep link, D = 0 / 9 / 18 / 27 ≈ 0 / 1 / 2 / 3 frames at Pokémon's ~9
+transfers/frame):
+
+| ROM | D=0 | D=9 | D=18 | D=27 | What it tells us |
+|---|---|---|---|---|---|
+| `multi` (liveness: green on *any* received word) | GREEN | GREEN | GREEN | GREEN | The mechanism delivers delayed **real** words, link stays alive, **both cores full speed, zero dropouts** at every delay. |
+| `strict` (counter-verify: seeds, then needs every word = prev+1 forever) | GREEN | red | red | red | Control passes. At D>0 it seeds green then **red-latches at the one-time ramp-in discontinuity** — the delay shifts the counter once at transfer D, which a "+1 forever" oracle cannot absorb. Confirms steady-state is clean +1 (it stays green until the ramp), and that the only issue is startup. |
+| `rbvar` (variable cadence) | fail | fail | fail | fail | **Not a usable oracle here** — it does not link GREEN even at D=0 in the real lockstep harness (verified against the stock `link_test`); it was only ever exercised by the rollback tests' abstract driver. |
+
+**Reading of Phase A desktop:** the delay mechanism itself is sound — it delivers real
+partner words late, keeps the link running at full frame rate with zero dropouts, and
+never hangs (the `multi` row). The counter-verify ROMs are a poor oracle for a *delayed*
+link because they demand exact +1 continuity from their seed and cannot absorb the
+one-time startup shift (a property real games don't share — they handshake). So the
+desktop half cannot answer the real question; **that is what the on-phone real-game test
+(step 3) decides**, using the same `gba_link_set_delay` mechanism on the two-games-on-one
+-phone local link: for each D, idle in the Cable Club, a full trade, and a short link
+battle, recording which D complete without a communication error.
+
+**Phase A on-phone results** (2026-12-09, Galaxy A35, real **Pokémon FireRed ↔ LeafGreen**
+trade over the local two-games-on-one-phone link, via the `≡` → "Link delay (debug)"
+toggle; delay confirmed on-screen; link transfers watched in `adb logcat -s gba.link`):
+
+| D | Result |
+|---|---|
+| **0** | **Trade COMPLETES.** Sustained 9.00 transfers/frame, thousands of transfers, no error. The local link does a full real Pokémon trade fine at baseline. |
+| **9** | **Communication error.** Flipping D 0→9 breaks the trade instantly (a one-time data discontinuity the game detects). |
+| **18 / 27** | **Communication error.** A near-constant-D run limped ~5 s at 9/frame, then desynced on its own. |
+
+### 14.2 Phase A verdict — **NO-GO** for fixed delay
+
+**Fixed delay does not work for a real Pokémon trade, and the reason is fundamental,
+not a tunable bug.** A GBA Multiplayer trade is a **tightly-coupled synchronous
+conversation**: each GBA's next word is its *response* to the partner's word it just
+received (`send[N] = f(recv[≤N])`). Input-delay netcode is only correct when a side's
+output does **not** depend on the just-received input (independent inputs, e.g. a
+fighting game). Feed a coupled protocol the partner's word from `D` transfers ago and
+each side responds to the **wrong message** → the two conversations drift → the game's
+own consistency check trips "Communication error." The on-phone data matches exactly:
+only `D = 0` (no delay) completes; every `D > 0` corrupts within seconds.
+
+This closes the loop on the whole latency investigation. The GBA link is inherently
+coupled/synchronous, so there are only two correct options and no cheap third one:
+
+- **Pay the latency** — the shipped **v2.0 synchronous link** (`D = 0`, proven to carry
+  a real trade on-device), RTT-bound by nature.
+- **Speculate + roll back** — the only way to *hide* the latency, and it was **NO-GO**
+  (§13.9): too hard for a coupled, variable-cadence protocol within the time-box.
+
+Fixed delay was the attempted cheap third option; it is **NO-GO** because the protocol
+is coupled. Link trades/battles being RTT-bound is therefore a property of the hardware
+protocol, not a shortcoming to engineer around.
+
+**What does ship from this spike:** nothing to the delay path — `gba_link_set_delay`
+defaults to `D = 0` (shipped behaviour) and is a debug-only toggle. The genuinely useful
+confirmation is that the **two-games-on-one-phone local link carries a full real Pokémon
+FireRed↔LeafGreen trade at full speed** (`D = 0`) — a solid, validated capability. The
+delay mechanism, the `delay_link_test`, and the `≡` debug toggle stay on branch
+`spike/delay-link` for the record; `feature/link-v2` carries no delay code (these
+findings are docs-only here).
+
+### 14.3 Phase B — network design: **cancelled** (Phase A was NO-GO)
+
+Not written. Phase B was gated on some `D ≥ 9` completing a real trade on-device; none
+did (§14.1/§14.2). A delayed network link would carry the same coupled-protocol
+corruption as the local test, so there is nothing to design. If link speed is revisited,
+the only latency-hiding path is rollback (§13.9), as a dedicated multi-session feature.
