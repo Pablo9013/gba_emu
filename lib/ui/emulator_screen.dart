@@ -126,6 +126,12 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   final BtLink _btLink = BtLink();
   StreamSubscription<BtLinkEvent>? _btSub;
   bool _btSession = false; // true while this link session is over Bluetooth
+  // BT3: keep the screen on during a link session (either transport) so a slow trade
+  // isn't cut off by the display sleeping. Android-only; a no-op elsewhere.
+  static const MethodChannel _keepAwake = MethodChannel('gba/keep_awake');
+  void _setKeepAwake(bool on) {
+    if (Platform.isAndroid) _keepAwake.invokeMethod('set', on);
+  }
   GbaCore? get _gbaCore => _core is GbaCore ? _core as GbaCore : null;
 
   // v2.1 rollback study: recording every link transfer to a CSV for offline
@@ -495,14 +501,14 @@ class _EmulatorScreenState extends State<EmulatorScreen>
               ),
             if (_gbaCore != null)
               ListTile(
-                leading: Icon(_netActive ? Icons.link_off : Icons.wifi_tethering),
+                leading: Icon(_netActive ? Icons.link_off : Icons.link),
                 title: Text(_netActive
-                    ? 'Link over Wi-Fi: disconnect'
-                    : 'Link over Wi-Fi · Experimental'),
+                    ? 'Link (${_transportLabel.toLowerCase()}): disconnect'
+                    : 'Link with a friend · Experimental'),
                 subtitle: Text(_netActive
                     ? _netStatusText()
-                    : 'Play with another phone over Wi-Fi. Experimental — runs '
-                        'slower than a local two-game link.'),
+                    : 'Play with another phone over Wi-Fi or Bluetooth. Experimental — '
+                        'runs slower than a local two-game link.'),
                 onTap: () {
                   Navigator.pop(context);
                   if (_netActive) {
@@ -572,6 +578,9 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   }
 
   // --- network link (debug, pre-M3) ------------------------------------------
+
+  // Which transport the active (or just-ended) link session used, for UI copy.
+  String get _transportLabel => _btSession ? 'Bluetooth' : 'Wi-Fi';
 
   String _netStatusText() {
     final speed = _netLinkSpeedPct();
@@ -798,6 +807,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   // Shared session start once a link (Wi-Fi or BT) is created: flip to active and poll
   // the link state (connected / lost / reset) for the status chip + loss handling.
   void _beginNetSession() {
+    _setKeepAwake(true); // BT3: hold the screen on for the session (both transports)
     setState(() {
       _netActive = true;
       _netState = NetLinkState.connecting;
@@ -1085,9 +1095,9 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('Connection lost'),
-          content: const Text(
-              'The Wi-Fi link dropped. If a trade was in progress it may not have '
-              'completed — your save was backed up before the session, so you can '
+          content: Text(
+              'The $_transportLabel link dropped. If a trade was in progress it may not '
+              'have completed — your save was backed up before the session, so you can '
               'roll it back from the game’s “Restore save backup” menu if needed.'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
@@ -1119,6 +1129,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       await _wifi.release();
     }
     _btSession = false;
+    _setKeepAwake(false); // BT3: release the screen-on hold
     if (mounted) {
       setState(() {
         _netActive = false;
@@ -1272,6 +1283,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       if (_btSession) _btLink.stop(); // stop/join the pump before destroying the link
       _gbaCore?.linkNetDestroy(); // detach + join the socket thread while the core runs
       if (!_btSession) _wifi.release();
+      _setKeepAwake(false); // release the screen-on hold
     }
     _discovery.dispose(); // stop any advertise/browse + close the channel stream
     _session.removeListener(_onSessionChanged);
@@ -1360,7 +1372,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         child: Row(mainAxisSize: MainAxisSize.min, children: [
           Icon(Icons.circle, size: 10, color: color),
           const SizedBox(width: 6),
-          Text('${_btSession ? 'Bluetooth' : 'Wi-Fi'} link (exp): ${_netStatusText()}',
+          Text('$_transportLabel link (exp): ${_netStatusText()}',
               style: const TextStyle(
                   color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
         ]),

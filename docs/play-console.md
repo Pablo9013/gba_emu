@@ -30,6 +30,22 @@ policy at publish time** — these change.
   own Drive.
 - **Account creation:** the app has no account of its own; Cloud saves use the
   user's existing Google account.
+- **Link play (Wi-Fi/Bluetooth) nuance:** linking two phones exchanges game link
+  data **directly between the two devices** (LAN sockets for Wi-Fi; RFCOMM for
+  Bluetooth). The developer runs no server and receives nothing, and nothing is
+  stored off-device, so it is **not** "collected" or "shared" in the Data Safety
+  sense. If the reviewer asks, describe it as: *"direct device-to-device link play;
+  no data leaves the two phones and none reaches the developer."*
+
+**Nearby-devices permission (v2.0, Bluetooth link):** the app declares
+`BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN` (with `neverForLocation`), and
+`BLUETOOTH_ADVERTISE` (Android 12+; legacy `BLUETOOTH`/`BLUETOOTH_ADMIN` + fine
+location on ≤ 11). These are used **only** to find, pair with, and connect to the
+other phone for link play. Because `BLUETOOTH_SCAN` is flagged `neverForLocation`,
+**no location-permission declaration is required** and the Data Safety answer for
+Location stays **No**. If asked why nearby-devices is requested: *"to connect two
+phones for local Bluetooth link play; not used for location; requested only when the
+player chooses Bluetooth."*
 
 **What changes when M5's optional telemetry/ads arrive (v1.1):** if you add
 **ads** you must declare the ad SDK's data collection (device/advertising ID,

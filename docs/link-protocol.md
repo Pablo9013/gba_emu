@@ -1338,3 +1338,33 @@ transport (BT1) → synchronous link + SIO driver. As expected, it is **trade-us
 slow** — the connectivity-fallback role, not a speed win over Wi-Fi. BT3 adds the rest of
 the on-device checklist (BT-off mid-session, keep-awake, socket release) + session parity +
 the store/policy docs.
+
+### 15.4 BT3 — session parity + store/policy docs — DONE, tag `v2.0.0-bt3`
+
+Everything a Wi-Fi link session has now applies to Bluetooth, via shared code so the two
+can't drift:
+
+- **Save backup before the session, cheats warning, "Connection lost" dialog, speed chip,
+  Experimental label** — all shared (`_preLinkChecks` / `_beginNetSession` / `_onLinkLost`
+  / the status chip). UI copy is now **transport-aware** (`_transportLabel`): the menu
+  entry reads "Link with a friend", and the chip / lost dialog say "Bluetooth" or "Wi-Fi"
+  to match the active session.
+- **Screen kept awake** during any link session (BT3): a `gba/keep_awake` window-flag
+  toggle (`FLAG_KEEP_SCREEN_ON`), set on at session start and cleared on teardown/dispose,
+  so a slow Bluetooth trade isn't cut off by the display sleeping. Applies to both
+  transports.
+- **Socket released + discovery stopped** on every exit path: `_stopNetLink` (and
+  `dispose`) stop/join the Kotlin pump threads before `gba_link_net_destroy` frees the
+  transport; `BluetoothLink.stop()` cancels discovery, closes the server + RFCOMM socket.
+  **Bluetooth turned off mid-session** flows through the existing loss handling: the RFCOMM
+  read throws → the pump marks the transport closed → the native link sees EOF → goes LOST
+  → the poll loop raises the "Connection lost" dialog and tears down.
+- **Store/policy docs** updated: `docs/privacy-policy.md` (link play is device-to-device
+  only; nearby-devices permission is connect-only, `neverForLocation`, never for location)
+  and `docs/play-console.md` (Data Safety nuance for link play; why nearby-devices is
+  requested; Location stays "No" thanks to `neverForLocation`).
+
+Gates: Wi-Fi byte-identical (`net_link_test` 75/75), `flutter analyze` clean, `flutter
+test` 281, release APK builds. On-device checklist: ✅ full Bluetooth trade (§15.3); ✅ a
+Wi-Fi session still works (BT1 regression); remaining to tick on hardware — Bluetooth
+turned off mid-session shows a clean "Connection lost", and pairing from scratch.

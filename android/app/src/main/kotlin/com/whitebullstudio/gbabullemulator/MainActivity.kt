@@ -15,6 +15,7 @@ import android.os.VibratorManager
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -119,6 +120,24 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 when (call.method) {
                     "set" -> {
                         setRumble((call.arguments as? Int) ?: 0)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        // Keep the screen on during a link session (either transport), so a slow
+        // Bluetooth/Wi-Fi trade isn't interrupted by the display sleeping. Toggled by
+        // the link UI; applied to the Activity window on the main thread.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "gba/keep_awake")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "set" -> {
+                        val on = (call.arguments as? Boolean) ?: false
+                        runOnUiThread {
+                            if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
                         result.success(null)
                     }
                     else -> result.notImplemented()
