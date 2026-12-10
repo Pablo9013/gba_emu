@@ -61,7 +61,13 @@ if(NOT WIN32)
 	set(GBA_LINK_SRC gba_link_net.c)
 endif()
 
-add_library(gbabridge SHARED gba_bridge.c rollback.c ${GBA_AUDIO_SRC} ${GBA_LINK_SRC})
+# Bluetooth RFCOMM JNI bridge (v2.0 BT1): Android only (needs the NDK's jni.h). Bridges
+# the Kotlin RFCOMM pump to the native byte-ring transport in gba_link_net.c.
+if(ANDROID)
+	set(GBA_BT_SRC gba_bt_jni.c)
+endif()
+
+add_library(gbabridge SHARED gba_bridge.c rollback.c ${GBA_AUDIO_SRC} ${GBA_LINK_SRC} ${GBA_BT_SRC})
 target_include_directories(gbabridge PRIVATE
 	"${MGBA_DIR}/include"
 	"${CMAKE_CURRENT_BINARY_DIR}/mgba/include")

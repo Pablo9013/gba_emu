@@ -236,6 +236,13 @@ GBA_API void gba_set_audio_muted(GbaEmu* emu, int muted);
 // the emu must be RUNNING. Returns GBA_OK, GBA_ERR_BADSTATE, GBA_ERR_IO or
 // GBA_ERR_ARG. (On platforms without POSIX sockets this returns GBA_ERR_BADSTATE.)
 GBA_API int gba_link_net_create(GbaEmu* emu, int is_host, const char* host, int port);
+// BT1: create a link whose byte stream is a Bluetooth RFCOMM socket instead of TCP. The
+// protocol is identical; only the transport differs. Returns a ByteTransport handle (as
+// int64) that the Android Kotlin RFCOMM pump feeds through JNI (nativeBtPushIn /
+// nativeBtPopOut / nativeBtClose), or 0 on failure / unsupported platform. The RFCOMM
+// socket itself is connected by the Kotlin side (BT2); this only builds the native link.
+// Tear down with gba_link_net_destroy (after the Kotlin pump threads are stopped/joined).
+GBA_API int64_t gba_link_net_create_bt(GbaEmu* emu, int is_host, const char* name);
 // Sends BYE, detaches the SIO driver on the emu thread, joins the socket thread.
 // Call before stopping/destroying the emu, exactly like gba_link_destroy.
 GBA_API void gba_link_net_destroy(GbaEmu* emu);

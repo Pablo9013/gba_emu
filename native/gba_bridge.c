@@ -44,6 +44,9 @@
 #include <mgba/internal/gba/sio/lockstep.h> // GBASIOLockstep* (link cable)
 #ifndef _WIN32
 #include "gba_link_net.h" // v2.0 M2 network link (POSIX sockets only)
+#ifndef _WIN32
+#include "gba_link_net_internal.h" // BT1: byte-ring transport + GbaNetLinkStartWithTransport
+#endif
 #endif
 #include "rollback.h" // v2.1 M3a rollback engine (OFF by default)
 #include <mgba-util/audio-buffer.h>
@@ -162,6 +165,7 @@ struct GbaEmu {
 	// thread, gba_link_net.c). Attach/detach run on the emu thread via netOp,
 	// like the M1 link. netRole: 0 = host/parent, 1 = guest/child.
 	struct GbaNetLink* netLink;    // NULL = no network link
+	void* btTransport;             // BT1: ByteTransport* when the link runs over Bluetooth
 	struct GBASIODriver netSio;    // set as the SIO link peripheral while attached
 	_Atomic int netOp;             // 0 none, 1 attach, 2 detach
 	_Atomic int netAttached;       // 1 once netSio is the SIO peripheral
@@ -2090,9 +2094,50 @@ int gba_link_net_create(GbaEmu* emu, int is_host, const char* host, int port) {
 	return GBA_OK;
 }
 
+// BT1: create a link whose byte stream is a ByteTransport instead of a TCP socket. The
+// SIO driver and the whole protocol are identical (gba_link_net); only the transport
+// differs. Returns the ByteTransport handle (as int64) that the Kotlin RFCOMM pump feeds
+// via JNI (nativeBtPushIn / nativeBtPopOut / nativeBtClose), or 0 on failure. The
+// RFCOMM socket is connected by the Dart/Kotlin side (BT2); here we only build the link.
+int64_t gba_link_net_create_bt(GbaEmu* emu, int is_host, const char* name) {
+	if (!emu || atomic_load(&emu->runState) != RS_RUNNING || emu->netLink) {
+		return 0;
+	}
+	ByteTransport* bt = byte_transport_create();
+	if (!bt) {
+		return 0;
+	}
+	emu->netRole = is_host ? 0 : 1;
+	emu->netSeq = 0;
+	atomic_store(&emu->netXfers, 0);
+	emu->netRecvData = 0xFFFFFFFF;
+	emu->netSendLatched = 0xFFFFFFFF;
+	emu->netOffsetSet = false;
+	emu->netCycleOffset = 0;
+	emu->netPendingSeq = 0;
+	netDriverInit(emu);
+	emu->btTransport = bt;
+	emu->netLink = GbaNetLinkStartWithTransport(is_host ? GBA_NET_HOST : GBA_NET_GUEST,
+			GBA_NET_APP_VERSION, (name && name[0]) ? name : emu->title, byte_transport_net(bt));
+	if (!emu->netLink) {
+		byte_transport_destroy(bt);
+		emu->btTransport = NULL;
+		return 0;
+	}
+	atomic_store(&emu->netAttached, 0);
+	atomic_store(&emu->netOp, 1); // the emu thread attaches next loop
+	return (int64_t) (intptr_t) bt;
+}
+
 void gba_link_net_destroy(GbaEmu* emu) {
 	if (!emu || !emu->netLink) {
 		return;
+	}
+	// BT: signal the Kotlin pump (via the transport's closed flag) so its reader/writer
+	// wind down; the Dart/Kotlin side joins those threads before anything frees the
+	// transport. Marking closed also unblocks the net thread's recv (EOF).
+	if (emu->btTransport) {
+		byte_transport_mark_closed((ByteTransport*) emu->btTransport);
 	}
 	atomic_store(&emu->netOp, 2);       // ask the emu thread to detach
 	GbaNetLinkAbortWaits(emu->netLink); // unblock a host parked in start()
@@ -2105,6 +2150,10 @@ void gba_link_net_destroy(GbaEmu* emu) {
 	}
 	GbaNetLinkStop(emu->netLink); // BYE + join the network thread, then free
 	emu->netLink = NULL;
+	if (emu->btTransport) {
+		byte_transport_destroy((ByteTransport*) emu->btTransport);
+		emu->btTransport = NULL;
+	}
 	atomic_store(&emu->linkPlayerId, -1);
 }
 
@@ -2138,6 +2187,10 @@ int gba_link_net_took_reset(GbaEmu* emu) {
 int gba_link_net_create(GbaEmu* emu, int is_host, const char* host, int port) {
 	(void) emu; (void) is_host; (void) host; (void) port;
 	return GBA_ERR_BADSTATE;
+}
+int64_t gba_link_net_create_bt(GbaEmu* emu, int is_host, const char* name) {
+	(void) emu; (void) is_host; (void) name;
+	return 0;
 }
 void gba_link_net_destroy(GbaEmu* emu) { (void) emu; }
 int gba_link_net_state(GbaEmu* emu) { (void) emu; return -1; }
