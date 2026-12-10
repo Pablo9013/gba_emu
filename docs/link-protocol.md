@@ -1268,5 +1268,36 @@ would crawl and a battle would be unusable, strictly worse than Wi-Fi in every c
 As a **speed** play, Bluetooth is a **NO-GO**. The only remaining reason to build BT1+ is
 **connectivity**: a fallback for two phones that can't share a Wi-Fi network at all
 (no common AP, captive-portal/guest-isolation Wi-Fi), accepting trade-only, very-slow
-play. That is a product call, not a performance one — left to the user (gate decision
-pending).
+play. That is a product call, not a performance one. **Gate decision: continue BT1+ as a
+connectivity fallback** (user's call), with the slowness surfaced clearly in the UI (BT2).
+
+### 15.2 BT1 — transport abstraction (TCP + Bluetooth behind one interface) — DONE, tag `v2.0.0-bt1`
+
+The link protocol (handshake, TRANSFER/ACK, keep-alives, drift bound, liveness/disconnect)
+now runs over a `struct NetTransport` (pollfd / recv / send_all / close) instead of a raw
+socket, so the transport is swappable and the protocol code is identical for Wi-Fi and
+Bluetooth. Built in three verified steps (each kept Wi-Fi byte-identical — `net_link_test`
+75/75):
+
+1. **Transport abstraction + TCP** (`native/gba_link_net.c`, `gba_link_net_internal.h`).
+   TCP wraps `link->sock` exactly as before; the net thread polls/recvs/sends only through
+   the interface. Wi-Fi path byte-identical.
+2. **Generic byte-ring transport** — two lock-free SPSC byte rings (one each way) plus
+   inbound/outbound wake pipes (`ByteTransport`), bridging the link's net thread to an
+   external pump. `GbaNetLinkStartWithTransport` starts a link over a pre-connected
+   transport (the net thread skips TCP connect/accept). **Test** (`native/test/
+   bt_transport_test.c`): two real links over the byte-ring transport, connected by an
+   in-order delay+jitter pump at **20 / 40 / 80 ms RTT + jitter** → handshake reaches
+   READY, N transfers round-trip **bit-exact (zero mismatches)**, and a dropped transport
+   is detected in **~10 ms (< 2 s)** via recv-EOF (not the 5 s liveness).
+3. **Bluetooth implementation** — `gba_link_net_create_bt` builds a link whose byte stream
+   is a `ByteTransport` (same SIO driver + protocol as TCP; returns the handle). The
+   Android JNI bridge (`native/gba_bt_jni.c`) and Kotlin `BluetoothLinkPump` run two
+   dedicated threads — reader (`socket → nativeBtPushIn`) and writer (`nativeBtPopOut →
+   socket`) — so the **emulation/net thread only ever touches the lock-free rings, never
+   Kotlin or JNI**. A dropped RFCOMM socket marks the transport closed → the link sees EOF.
+   JNI symbols are exported and survive release stripping (verified).
+
+What BT1 does **not** do: establish the RFCOMM connection or wire the pump to a live game —
+that is **BT2** (host/join UI, pairing, discovery, permissions, handshake). BT1 is the
+plumbing, proven on desktop over a simulated Bluetooth-like transport.
