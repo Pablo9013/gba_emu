@@ -1368,3 +1368,60 @@ Gates: Wi-Fi byte-identical (`net_link_test` 75/75), `flutter analyze` clean, `f
 test` 281, release APK builds. On-device checklist: ✅ full Bluetooth trade (§15.3); ✅ a
 Wi-Fi session still works (BT1 regression); remaining to tick on hardware — Bluetooth
 turned off mid-session shows a clean "Connection lost", and pairing from scratch.
+
+## 16. Input-layer "Together" netplay (the right layer) — v2.2 spike
+
+The three rollback NO-GOs (§13.9.1/.2/.3) and the fixed-delay NO-GO (§14) were **all at
+the serial layer** — trying to carry the GBA link *cable* (SIO words/timing) over the
+network. §13.9.3 pinned the wall: you cannot bootstrap a serial link over the network via
+speculation, because boot needs a synchronous cycle-exact handshake the network can't
+provide cheaply.
+
+**"Together" netplay moves to the input layer** — the approach real emulator netplay uses
+(RetroArch, Dolphin; prior art: ROCKNIX/armGBA "Together", MatyMeatBoy/GBANoCable,
+cartouche). The reframe:
+
+- **Each peer runs BOTH consoles locally**, joined by the **existing M1 local lockstep
+  cable** (`gba_link_local_create`) — full speed, no network cable, boots perfectly
+  because it's the proven in-process link.
+- Over the network we exchange **only per-frame controller inputs** for both players
+  (a few bytes/frame), never the cable traffic.
+- **GGPO-style rollback on the INPUT stream:** a small input delay `D`; predict the
+  partner's next input = **repeat-last** (buttons rarely change frame-to-frame → ~99%
+  hit vs the serial layer's unpredictable words); a ring of whole-session snapshots
+  (BOTH cores); on a mismatched late input, restore + **resim silently** (no draw/sound/
+  pace), present only the newest frame.
+- Both peers run the **identical** two-console lockstep from identical inputs, so their
+  simulations stay **bit-identical** (determinism proven for a single core, §12c; the
+  lockstep's own state is included in mGBA savestates, so the pair snapshots cleanly).
+
+**Why this dodges the §13.9.3 wall:** the cable never crosses the network and never boots
+over it — it boots locally at full speed on each peer. The network only keeps the two
+peers' *input* streams in step, and inputs are highly predictable. There is no coupled-
+over-network boot to fail.
+
+**Saves:** each peer simulates both consoles; because both peers are bit-identical, console
+A's save is the same on both machines. Player 1 keeps console A's save, player 2 keeps
+console B's — a real trade with persistent, per-console saves.
+
+**Snapshot budget** (prior art + §12d): ~740 KB per core per frame, ×2 cores, ×~32-frame
+ring; resim ~1.83 ms/core/frame. A few frames of rollback depth fit the 16.7 ms budget.
+
+### 16.1 Key implementation finding — `run_linked_frame` needs a thread barrier
+
+mGBA's lockstep coordinates two cores via a **blocking `wait`/`sleep`** callback (the M1
+bridge parks a thread there), and `runFrame`/`runLoop` cannot be suspended mid-call from
+that callback. So the pair **cannot** be driven single-threaded cooperatively. The
+deterministic `run_linked_frame(coreA, coreB, inA, inB)` primitive is therefore built as
+the **M1 threaded lockstep + a per-frame barrier**: both cores run on their own threads,
+coordinated cycle-exactly by the coordinator (scheduling-independent → deterministic), and
+sync at a frame barrier where the driver applies inputs, snapshots both cores, and
+decides rollback. Snapshot/restore happens only at the barrier (both cores idle), which is
+clean. Re-sim = restore both + release the threads for one barrier-to-barrier frame.
+
+### 16.2 S1 gate (desktop) + status
+
+Gate: two coupled peers, each running both cores, over a simulated 0/20/50 ms RTT + jitter
+transport carrying only inputs, with forced input mispredicts → both peers bit-identical
+(state-hash compare), no hang, full speed; a real Pokémon trade completes and each side
+keeps its own console's save. Result recorded below once the S1 spike runs.
