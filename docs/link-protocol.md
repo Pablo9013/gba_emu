@@ -1133,6 +1133,50 @@ Spike code: `native/test/spike_follow_test.c` + its `GBA_BRIDGE_TESTS` target, o
 `spike/rollback-follow` (kept for the record on that branch; `feature/link-v2` carries
 these findings as docs only).
 
+### 13.9.3 R1 — coupled leader/follower, built — result: **NO-GO (architectural wall)**, 2026-12-10
+
+The §13.9.2 follow-up the user authorized ("build the child-side engine; gate = two coupled
+cores, rbvar, forced mispredict; if the follower can't be driven speculatively, STOP").
+Done on branch `spike/rollback-follow-r1`, in three steps:
+
+1. **Leader cycle capture** (`rollback.c`, additive, behaviour-preserving — rollback_test
+   11/11, net_rollback_test 25/0, net_link_test 75/75): `RbSlot.cyc[]` + `rbFrameSchedule()`
+   record the leader's real per-transfer cadence so a follower can be driven at it.
+2. **Follower by injection** (`native/test/follow_boot_test.c`): a child core
+   (`deviceId=1`, `start=false`) driven purely by injected `completeEvent`s at the leader's
+   captured cycles (à la `netPumpGuest`). Finding: injection **mechanically works** — the
+   follower completes *exactly* the leader's per-frame transfer count and goes GREEN
+   transiently (frame 2) — but then red-latches (strict slips @frame 4; rbvar never GREEN),
+   because the leader was booted **solo** feeding itself `truth=counter`, so its recorded
+   boot schedule assumes a fictional perfect child.
+3. **Coupled speculative follower** (`native/test/follow_couple_test.c`): two *real* cores —
+   follower speculates (predict schedule = last confirmed frame), leader runs the same frame
+   fed the follower's **real** words, follower confirms + rolls back on timing/value
+   mispredict. Result: **neither core sustains GREEN through boot** (leader green=0, follower
+   slips @4 / never-GREEN; ~280–300 rollbacks/run).
+
+**Why it's a wall, concretely.** Every *passing* rollback test (rollback_test,
+net_rollback_test) works **only because each core is fed a fabricated perfect counter
+partner** (`truth = gi & 0xFF`); they never exchange each other's real boot output. The
+moment two real cores are genuinely coupled (each fed the other's actual output), **neither
+sustains the link through boot**: during boot neither ROM emits the clean counter the
+other's strict ROM requires, and **speculation/rollback cannot bootstrap a coupled link
+with no synchronous handshake underneath**. A real link boots via the synchronous
+cycle-exact driver (mGBA lockstep / the v2.0 net driver) carrying both sides transfer-by-
+transfer; rollback could at best attach **after** that boot. Building a faithful
+synchronous-boot-then-bidirectional-speculative-rollback system is a multi-session research
+effort with no guarantee — on top of this being the **third** rollback NO-GO (§13.9.1/.2
+and here) plus the fixed-delay NO-GO (§14).
+
+**Decision (per the user's STOP condition): FOLLOW rollback is NO-GO; ship v2.0's
+synchronous link** — which is complete and has real Wi-Fi *and* Bluetooth trades working
+on-device (§15). Rollback stays shelved and compiled out of release. Evidence/tests on
+branch `spike/rollback-follow-r1` (`follow_boot_test.c`, `follow_couple_test.c`, the
+cycle-capture commit); `feature/link-v2` carries this finding as docs only. A future
+attempt must start from a **synchronous coupled boot** (not a fabricated counter partner),
+then layer bidirectional speculative rollback — and should treat the coupled-boot problem,
+not the single-core engine, as the hard part.
+
 ## 14. Fixed-delay link (no speculation) — the practical alternative to rollback
 
 > Code on branch `spike/delay-link` (not merged; `feature/link-v2` carries no delay code).
