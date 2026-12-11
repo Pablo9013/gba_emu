@@ -4,6 +4,7 @@
 
 #include <mgba/core/core.h>
 #include <mgba/core/serialize.h>
+#include <mgba/core/timing.h>        // mTimingCurrentTime (R1: record transfer cycles)
 #include <mgba/internal/gba/gba.h>   // struct GBA, memory.io
 #include <mgba/internal/gba/io.h>    // GBA_REG, SIOMLT_SEND
 #include <mgba/internal/gba/sio.h>   // struct GBASIO / GBASIODriver, register helpers
@@ -24,6 +25,9 @@ typedef struct {
 	uint16_t nTransfers;
 	uint16_t used[RB_MAX_TF];     // remote word used for each transfer this frame
 	uint16_t local[RB_MAX_TF];    // our own (local) word sent on each transfer
+	uint32_t cyc[RB_MAX_TF];      // intra-frame cycle each transfer completed at (R1 FOLLOW:
+	                              // the leader's clocked cadence, so a follower can be driven
+	                              // at the same timing). Recorded; never affects confirm logic.
 	uint8_t* state;              // snapshot at END of this frame
 	size_t cap, len;
 	uint64_t hash;
@@ -54,6 +58,7 @@ struct RollbackEngine {
 	uint32_t gXfer;              // GLOBAL transfer counter (monotonic; reset on resim).
 	                            // Robust to transfers that span a frame boundary.
 	uint32_t curInFrame;         // index within the current frame (for used[])
+	uint32_t curFrameStartCycle; // mTimingCurrentTime at this frame's start (for cyc[])
 	bool policyTruth;
 
 	// stats
@@ -131,6 +136,10 @@ static uint16_t rbRemoteFor(RollbackEngine* e, uint16_t own) {
 	if (e->curInFrame < RB_MAX_TF) {
 		e->curSlot->used[e->curInFrame] = remote;
 		e->curSlot->local[e->curInFrame] = own;
+		// Record the intra-frame completion cycle (R1 FOLLOW). e->sio.p is the GBASIO
+		// once the driver is installed; purely recorded, never read by confirm logic.
+		uint32_t now = e->sio.p ? (uint32_t) mTimingCurrentTime(&e->sio.p->p->timing) : 0;
+		e->curSlot->cyc[e->curInFrame] = now - e->curFrameStartCycle;
 	}
 	e->curInFrame++;
 	return remote;
@@ -181,6 +190,7 @@ static void simulate_frame(RollbackEngine* e, uint32_t F, bool policyTruth) {
 	slot->firstTransfer = e->gXfer;   // global counter at this frame's start
 	e->curSlot = slot;
 	e->curInFrame = 0;
+	e->curFrameStartCycle = e->sio.p ? (uint32_t) mTimingCurrentTime(&e->sio.p->p->timing) : 0;
 	e->policyTruth = policyTruth;
 	e->core->runFrame(e->core);        // transfers advance e->gXfer
 	slot->nTransfers = (uint16_t) e->curInFrame;
@@ -286,6 +296,18 @@ int rbFrameRemote(const RollbackEngine* e, uint32_t frame, const uint16_t** word
 	const RbSlot* s = &e->ring[frame % e->R];
 	if (s->frameIndex != frame) return -1; // scrolled out of the ring
 	if (words) *words = s->used;
+	return s->nTransfers;
+}
+
+// R1 FOLLOW: the leader's clocked schedule for a frame — local words + the intra-frame
+// cycle each transfer completed at — so a follower can be driven at the same cadence.
+// Returns the transfer count, or -1 if the frame scrolled out of the ring.
+int rbFrameSchedule(const RollbackEngine* e, uint32_t frame,
+		const uint16_t** localWords, const uint32_t** cycles) {
+	const RbSlot* s = &e->ring[frame % e->R];
+	if (s->frameIndex != frame) return -1;
+	if (localWords) *localWords = s->local;
+	if (cycles) *cycles = s->cyc;
 	return s->nTransfers;
 }
 

@@ -68,6 +68,11 @@ uint32_t rbConfirmLag(const RollbackEngine* e);
 // desync hash. Returns the transfer count and sets *words, or -1 if the frame has
 // already scrolled out of the ring.
 int rbFrameRemote(const RollbackEngine* e, uint32_t frame, const uint16_t** words);
+// R1 FOLLOW: the leader's clocked schedule for a frame — the local words it sent and the
+// intra-frame cycle each transfer completed at — so a follower core can be driven at the
+// same cadence. Returns the transfer count, or -1 if the frame scrolled out of the ring.
+int rbFrameSchedule(const RollbackEngine* e, uint32_t frame,
+		const uint16_t** localWords, const uint32_t** cycles);
 
 // Flow control (live link): sets *maxGiExclusive to the partner-word gi range the
 // NEXT rbStep will confirm; the caller must have delivered words up to there before
