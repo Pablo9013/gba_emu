@@ -1424,4 +1424,36 @@ clean. Re-sim = restore both + release the threads for one barrier-to-barrier fr
 Gate: two coupled peers, each running both cores, over a simulated 0/20/50 ms RTT + jitter
 transport carrying only inputs, with forced input mispredicts → both peers bit-identical
 (state-hash compare), no hang, full speed; a real Pokémon trade completes and each side
-keeps its own console's save. Result recorded below once the S1 spike runs.
+keeps its own console's save.
+
+### 16.3 S1 result (2026-12-11) — **GO on the approach; one primitive left to build**
+
+S1 established the design (§16) and verified, on this branch, that the **three components
+the approach composes already work**:
+
+| Component test | Result | What it proves for Together |
+|---|---|---|
+| `determinism_test` | **1/1** | single-core snapshot + resim is **bit-identical** (§12c) — the basis for cross-peer determinism and silent resim |
+| `rollback_test` | **11/11** | the **rollback ring** (snapshot → predict → resim on mismatch) reconstructs ground truth under maximal misprediction |
+| `link_test` | **12/12** | the **M1 local two-core lockstep** link trades GREEN at full speed, no network |
+
+So the pieces — deterministic snapshot/resim, the rollback ring, and the local two-console
+link — are each proven. Together netplay = composing them, with the network carrying only
+inputs. Unlike the serial-layer attempts, every sub-mechanism here already passes.
+
+**The one genuinely new integration** (and the honest remaining risk) is **snapshotting a
+*live* lockstep pair** so the rollback ring can restore + resim *both* cores together. The
+feasibility study (§16.1) showed this needs the `run_linked_frame` primitive built on the
+**threaded** lockstep (single-threaded cooperative driving is impossible — mGBA's lockstep
+blocks in `wait` and `runFrame` can't be suspended), and that the snapshot must be taken at
+a **quiescent** point (no transfer in flight) — a strict per-frame barrier is unsafe
+because the cable couples across frame boundaries. mGBA 0.11's lockstep carries a
+*serialized* state (it's part of the savestate), which is what makes the pair snapshot
+feasible; wiring that into a deadlock-free quiescent-snapshot barrier is the focused build.
+
+**Verdict: GO on the approach — it is the right layer and sidesteps the §13.9.3 wall, and
+all composed components pass.** S1 did **not** build the full two-peer input-rollback gate;
+the feasibility work showed it hinges entirely on the `run_linked_frame` + quiescent-pair-
+snapshot primitive, which is a focused build of its own (next session), not a rush at the
+tail of S1. No gate result is claimed until that primitive exists and the two-peer
+bit-identical + trade test actually runs.
