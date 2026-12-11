@@ -156,6 +156,12 @@ if(GBA_BRIDGE_TESTS)
 		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
 	target_compile_definitions(follow_boot_test PRIVATE ${MGBA_DEFINES})
 	target_link_libraries(follow_boot_test PRIVATE mgba Threads::Threads)
+	# R1 FOLLOW: coupled speculative follower (leader + follower, rollback).
+	add_executable(follow_couple_test test/follow_couple_test.c rollback.c)
+	target_include_directories(follow_couple_test PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(follow_couple_test PRIVATE ${MGBA_DEFINES})
+	target_link_libraries(follow_couple_test PRIVATE mgba Threads::Threads)
 	if(NOT WIN32)
 		add_executable(net_link_test test/net_link_test.c)
 		target_link_libraries(net_link_test PRIVATE gbabridge Threads::Threads)
