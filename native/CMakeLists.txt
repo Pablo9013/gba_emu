@@ -150,6 +150,12 @@ if(GBA_BRIDGE_TESTS)
 		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
 	target_compile_definitions(net_rollback_test PRIVATE ${MGBA_DEFINES})
 	target_link_libraries(net_rollback_test PRIVATE mgba Threads::Threads)
+	# R1 FOLLOW: child-core-driven-by-injection wall test (spike/rollback-follow-r1).
+	add_executable(follow_boot_test test/follow_boot_test.c rollback.c)
+	target_include_directories(follow_boot_test PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(follow_boot_test PRIVATE ${MGBA_DEFINES})
+	target_link_libraries(follow_boot_test PRIVATE mgba Threads::Threads)
 	if(NOT WIN32)
 		add_executable(net_link_test test/net_link_test.c)
 		target_link_libraries(net_link_test PRIVATE gbabridge Threads::Threads)
