@@ -1606,3 +1606,30 @@ phone or the emulator's adb port.
 **I1 status:** real-game 2×-CPU perf GREEN on the A35 (§16.7); on-device cross-peer
 bit-identity YES with a real game. Together netplay is validated on real hardware; the
 two-separate-devices-over-Wi-Fi confirmation is the last optional check before I2.
+
+### 16.8 Phase I1 COMPLETE — two devices, real Wi-Fi, real game (2026-12-16)
+
+Ran the final leg: **A35 (arm64) = host ↔ a second device (x86-64) = join**, over **real Wi-Fi**
+(same LAN, **measured RTT 3.6 ms**), both running Pokémon FireRed, exchanging only per-frame
+inputs over TCP, for **60 s (3583 frames)**:
+
+- **BIT-IDENTICAL: YES on both sides** — 120 cross-peer EWRAM+IWRAM hash checks, **zero
+  desync**. (The two ends are different CPU architectures, so this also demonstrates
+  **cross-architecture determinism** — strictly stronger than two identical phones.)
+- rollbacks ~7–8 % (from real Wi-Fi jitter), stalls handled, no hang.
+
+Note on the numbers: the `together_p2p` harness's per-frame work (host avg ~10 ms, worst
+~150 ms) is inflated by **in-loop instrumentation** — the every-30-frame full-RAM hash
+desync check (2 extra savestate loads + 2×288 KB hashes) and blocking network I/O are all
+timed inside the frame. That is a *measurement* cost, not production. Clean machinery perf is
+§16.7's `together_bench`: **two real cores + snapshot every frame ≈ 3.7 ms**, full speed at
+the input delays local Wi-Fi needs.
+
+**I1 verdict — both unknowns resolved on real hardware:**
+1. **Real-game 2× CPU on the A35:** GREEN — full speed at realistic delay (§16.7).
+2. **Two devices bit-identical over real Wi-Fi at real RTT:** YES (§16.8).
+
+Together netplay is validated end-to-end on real hardware. **Proceed to I2** (the real
+feature: session setup, both-ROMs-present check, per-console saves, the "Link together" UI,
+and a completed Pokémon trade), carrying forward the mGBA lockstep event-leak workaround
+(§16.6) in the production engine.
