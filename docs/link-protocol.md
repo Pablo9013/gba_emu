@@ -1480,3 +1480,43 @@ identical (the parent's full savestate happened to match; the child's differed o
 transient bytes). So the **cross-peer desync hash must be taken over game RAM (or a
 SIO-excluded state), not the raw savestate.** With that, the live pair is a clean rollback
 unit. **GO to step 2** (input-delay + predict + rollback over `run_linked_frame`).
+
+### 16.5 S2 steps 2+3 result (2026-12-14) — **PASS: input rollback + two-peer gate**
+
+Built the GGPO input-rollback layer over `run_linked_frame` and the two-peer gate.
+
+- **`keylink` test ROM** (`make_test_rom.py --link-keylink`): links like the `multi` ROM
+  (reaches GREEN) but folds `KEYINPUT` into an EWRAM accumulator each frame, so mispredicted
+  inputs actually diverge the sim — otherwise the input-rollback test is vacuous (the
+  strict/multi ROMs ignore the keypad).
+- **`native/test/together_net_test.c`**: each peer runs BOTH consoles on the local lockstep
+  cable; the network carries only per-frame inputs. Input delay `D`; predict partner input =
+  **repeat-last**; a ring of whole-pair snapshots; on a mismatched late input, restore +
+  **silently re-sim**. Desync oracle = EWRAM+IWRAM hash (§16.4).
+
+Gate, N=150 frames, scenarios {0 ms/0 %, 20 ms (D=1)/5 %, asymmetric D=1·D=3/20 %,
+50 ms (D=3)/50 %} — **all pass**:
+
+| Check | Result |
+|---|---|
+| peer0 committed == non-speculative reference | ✅ every frame |
+| peer1 committed == non-speculative reference | ✅ every frame |
+| two peers agree bit-identically (EWRAM+IWRAM) at every confirmed frame | ✅ |
+| no-correct control **diverges** (inputs genuinely affect the sim) | ✅ (non-vacuous) |
+| rollbacks scale with mispredict rate | 0 → 7/8 → 31/24 → **78/85** |
+| no hang, completes (~15 s for 4 scenarios × 150 frames × 4 runs each) | ✅ |
+
+Worst-case resim depth is `D` frames (≤3 here); at ~1.83 ms/frame resim (§12d) that is
+≤ ~5.5 ms, well inside the 16.7 ms budget — so full speed is feasible.
+
+**Verdict: Together netplay is a GO through the desktop gate.** Input-layer netplay — run
+both consoles locally on the real lockstep cable, sync only inputs, GGPO-rollback on the
+input stream — keeps two peers bit-identical under 0–50 ms delay and up to 50 % input
+misprediction, with no hang. This is the full-speed link the three serial-layer rollback
+attempts (§13.9) could never reach, because here the cable never crosses the network.
+
+**Remaining (not in this gate, on-device / real ROMs):** a real Pokémon trade completing
+between the two consoles with each side keeping its own console's save, and the Flutter/
+bridge integration (two in-process cores per device, input exchange over the existing
+Wi-Fi/Bluetooth transports). The desktop foundation — the deterministic snapshottable pair
+(§16.4) + correct input rollback over it (here) — is proven.
