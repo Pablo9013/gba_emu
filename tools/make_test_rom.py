@@ -609,6 +609,83 @@ def _build_rbvar() -> bytes:
     return _pack_rom(code, b"LINK RBVAR\0", b"ZLRV")
 
 
+def _build_keylink() -> bytes:
+    """Like the `multi` link ROM (same SIO handshake → GREEN once linked), but each loop
+    iteration also folds KEYINPUT into a halfword accumulator at EWRAM 0x02000000:
+    acc = acc*5 + KEYINPUT. So the controller input deterministically affects RAM — the
+    input-rollback test needs this (with a key-blind link ROM, mispredicted inputs never
+    diverge the sim and the test is vacuous). r13 holds the EWRAM acc pointer; r2/r3 are
+    scratch at the loop top (reassigned by the SIO body below)."""
+    MULTI = 0x2000
+    START = 0x80
+    SLAVE = 0x04
+    GREEN, RED = 0x03E0, 0x001F
+    code = [
+        dp_imm(MOV, 0, 0, 0x04000000),      # 0: I/O base
+        dp_imm(ADD, 1, 0, 0x100),           # 1: SIO window base (0x04000100)
+        dp_imm(MOV, 2, 0, 0x400),           # 2
+        dp_imm(ORR, 2, 2, 0x3),             # 3
+        strh_imm(2, 0, 0x00),               # 4: DISPCNT = mode 3 + BG2
+        dp_imm(MOV, 2, 0, 0x00),            # 5
+        strh_imm(2, 1, 0x34),               # 6: RCNT = 0 (serial)
+        dp_imm(MOV, 14, 0, 0x00),           # 7: latch = 0
+        dp_imm(MOV, 13, 0, 0x02000000),     # 8: r13 = &acc (EWRAM)
+        dp_imm(MOV, 2, 0, 0x00),            # 9: acc = 0
+        strh_imm(2, 13, 0x00),              # 10: [acc] = 0
+        dp_imm(MOV, 2, 0, MULTI),           # 11
+        strh_imm(2, 1, 0x28),               # 12: SIOCNT = multi
+        # loop: (index 13) — fold KEYINPUT into acc each iteration.
+        ldrh_imm(2, 1, 0x30),               # 13: r2 = KEYINPUT (bits 0-9, active low)
+        ldrh_imm(3, 13, 0x00),              # 14: r3 = acc
+        dp_reg(ADD, 3, 3, 3, LSL, 2),       # 15: r3 = acc*5
+        dp_reg(ADD, 3, 3, 2),               # 16: r3 = acc*5 + KEYINPUT
+        strh_imm(3, 13, 0x00),              # 17: [acc] = r3
+        # --- SIO body (as in the multi ROM) ---
+        dp_imm(MOV, 3, 0, MULTI),           # 18
+        strh_imm(3, 1, 0x28),               # 19: SIOCNT refresh (id/slave)
+        ldrh_imm(2, 1, 0x28),               # 20: r2 = SIOCNT
+        dp_reg(MOV, 3, 0, 2, LSR, 4),       # 21: r3 = r2 >> 4
+        dp_imm(AND, 3, 3, 0x3),             # 22: r3 = id
+        dp_imm(ADD, 4, 3, 0x1),             # 23: r4 = id + 1
+        strh_imm(4, 1, 0x2A),               # 24: SIOMLT_SEND = r4
+        dp_imm(TST, 0, 2, SLAVE, s=1),      # 25: child?
+        0,                                  # 26: bne show (patched)
+        dp_imm(MOV, 5, 0, MULTI | START),   # 27
+        strh_imm(5, 1, 0x28),               # 28: SIOCNT = start (owner)
+        # spin: (index 29)
+        ldrh_imm(6, 1, 0x28),               # 29: r6 = SIOCNT
+        dp_imm(TST, 0, 6, START, s=1),      # 30: busy?
+        0,                                  # 31: bne spin (patched)
+        # show: (index 32)
+        dp_reg(MOV, 3, 0, 2, LSR, 4),       # 32: r3 = id
+        dp_imm(AND, 3, 3, 0x3),             # 33
+        dp_imm(EOR, 6, 3, 0x1),             # 34: partnerId
+        dp_imm(ADD, 7, 1, 0x20),            # 35: &SIOMULTI0
+        dp_reg(ADD, 7, 7, 6, LSL, 1),       # 36: += partnerId*2
+        ldrh_imm(8, 7, 0x00),               # 37: partner slot
+        dp_imm(ADD, 9, 6, 0x1),             # 38: expected = partnerId + 1
+        dp_reg(CMP, 0, 8, 9, s=1),          # 39: slot == expected?
+        dp_imm(MOV, 14, 0, 0x1, cond=EQ),   # 40: latch
+        dp_imm(CMP, 0, 14, 0x0, s=1),       # 41
+        dp_imm(MOV, 10, 0, GREEN, cond=NE), # 42
+        dp_imm(MOV, 10, 0, RED, cond=EQ),   # 43
+        dp_reg(ORR, 10, 10, 10, LSL, 16),   # 44
+        dp_imm(MOV, 11, 0, 0x06000000),     # 45: VRAM
+        dp_imm(MOV, 12, 0, 0x12C00),        # 46: 240*160*2
+        # fill: (index 47)
+        str_post(10, 11, 4),                # 47
+        dp_imm(SUB, 12, 12, 0x4, s=1),      # 48
+        0,                                  # 49: bne fill (patched)
+        0,                                  # 50: b loop (patched)
+    ]
+    loop_i, spin_i, show_i, fill_i = 13, 29, 32, 47
+    code[26] = branch(NE, CODE + 26 * 4, CODE + show_i * 4)
+    code[31] = branch(NE, CODE + 31 * 4, CODE + spin_i * 4)
+    code[49] = branch(NE, CODE + 49 * 4, CODE + fill_i * 4)
+    code[50] = branch(AL, CODE + 50 * 4, CODE + loop_i * 4)
+    return _pack_rom(code, b"KEYLINK\0\0", b"ZKEY")
+
+
 def build_link(mode: str = "multi") -> bytes:
     """A link-cable test ROM.
 
@@ -632,6 +709,8 @@ def build_link(mode: str = "multi") -> bytes:
         return _build_rbfix()
     if mode == "rbvar":
         return _build_rbvar()
+    if mode == "keylink":
+        return _build_keylink()
     if mode != "multi":
         raise ValueError(f"unsupported link mode {mode!r}")
     MULTI = 0x2000            # SIOCNT multiplayer mode
@@ -712,8 +791,9 @@ if __name__ == "__main__":
     strict = "--link-strict" in args
     rbfix = "--link-rbfix" in args
     rbvar = "--link-rbvar" in args
+    keylink = "--link-keylink" in args
     flags = ("--soundbias", "--link", "--link-n32-owner", "--link-n32-child",
-             "--link-strict", "--link-rbfix", "--link-rbvar")
+             "--link-strict", "--link-rbfix", "--link-rbvar", "--link-keylink")
     args = [a for a in args if a not in flags]
     if n32_owner:
         data, kind, default = build_link("n32owner"), " (link cable, normal-32 owner)", "link_n32_owner.gba"
@@ -723,6 +803,8 @@ if __name__ == "__main__":
         data, kind, default = build_link("rbfix"), " (link cable, fixed-cadence rollback)", "link_rbfix.gba"
     elif rbvar:
         data, kind, default = build_link("rbvar"), " (link cable, variable-cadence rollback)", "link_rbvar.gba"
+    elif keylink:
+        data, kind, default = build_link("keylink"), " (link cable, folds KEYINPUT into RAM)", "link_keylink.gba"
     elif strict:
         data, kind, default = build_link("strict"), " (link cable, strict counter-verify)", "link_strict.gba"
     elif link:
