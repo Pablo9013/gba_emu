@@ -150,6 +150,24 @@ if(GBA_BRIDGE_TESTS)
 		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
 	target_compile_definitions(net_rollback_test PRIVATE ${MGBA_DEFINES})
 	target_link_libraries(net_rollback_test PRIVATE mgba Threads::Threads)
+	# v2.2 Together netplay (spike/together-netplay): linked-pair snapshot/restore/resim
+	# bit-identical — the make-or-break run_linked_frame primitive. Direct mGBA core +
+	# lockstep API, threaded.
+	add_executable(together_test test/together_test.c)
+	target_include_directories(together_test PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(together_test PRIVATE ${MGBA_DEFINES})
+	# This test uses mGBA's lockstep COORDINATOR directly, which embeds a Mutex. Match
+	# mGBA's directory-scoped USE_PTHREADS / _GNU_SOURCE (not captured by the property
+	# above) or Mutex is 8B here vs 40B in libmgba — an ABI mismatch that corrupts the
+	# heap (see the gbabridge target's note).
+	if(NOT WIN32)
+		target_compile_definitions(together_test PRIVATE USE_PTHREADS)
+	endif()
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		target_compile_definitions(together_test PRIVATE _GNU_SOURCE)
+	endif()
+	target_link_libraries(together_test PRIVATE mgba Threads::Threads)
 	if(NOT WIN32)
 		add_executable(net_link_test test/net_link_test.c)
 		target_link_libraries(net_link_test PRIVATE gbabridge Threads::Threads)

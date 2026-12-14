@@ -1407,17 +1407,20 @@ console B's — a real trade with persistent, per-console saves.
 **Snapshot budget** (prior art + §12d): ~740 KB per core per frame, ×2 cores, ×~32-frame
 ring; resim ~1.83 ms/core/frame. A few frames of rollback depth fit the 16.7 ms budget.
 
-### 16.1 Key implementation finding — `run_linked_frame` needs a thread barrier
+### 16.1 `run_linked_frame` — single-threaded cooperative (corrected S2)
 
-mGBA's lockstep coordinates two cores via a **blocking `wait`/`sleep`** callback (the M1
-bridge parks a thread there), and `runFrame`/`runLoop` cannot be suspended mid-call from
-that callback. So the pair **cannot** be driven single-threaded cooperatively. The
-deterministic `run_linked_frame(coreA, coreB, inA, inB)` primitive is therefore built as
-the **M1 threaded lockstep + a per-frame barrier**: both cores run on their own threads,
-coordinated cycle-exactly by the coordinator (scheduling-independent → deterministic), and
-sync at a frame barrier where the driver applies inputs, snapshots both cores, and
-decides rollback. Snapshot/restore happens only at the barrier (both cores idle), which is
-clean. Re-sim = restore both + release the threads for one barrier-to-barrier frame.
+**S1 thought this needed threads; S2 found it does not.** mGBA's lockstep does **not** block
+inside `runLoop`. When a core must wait for its partner, `GBASIOLockstepPlayerSleep` sets
+`cpu->nextEvent = 0` so `runLoop` *returns* promptly; the threaded frontend then parks in
+`user->sleep` only as a way to idle *after* `runLoop` has returned. So the pair can be driven
+**single-threaded and cooperatively**: run whichever core is awake; when it is put to sleep,
+its `runLoop` returns and we run the other. The coordinator's own invariant (`_verifyAwake`:
+never *all* players asleep) guarantees forward progress, and `user->sleep`/`wake` become
+trivial flag flips. Single-threaded ⇒ **fully deterministic**, no thread barrier, no
+deadlock, no quiescent-snapshot gymnastics — the pair is just a deterministic, snapshottable
+unit. `run_to(frames)` runs until both cores have advanced `frames`, allowing deterministic
+overshoot (running an awake core past its target to service a partner still behind — a pure
+function of the sim, so it reproduces exactly on a re-run).
 
 ### 16.2 S1 gate (desktop) + status
 
@@ -1457,3 +1460,23 @@ the feasibility work showed it hinges entirely on the `run_linked_frame` + quies
 snapshot primitive, which is a focused build of its own (next session), not a rush at the
 tail of S1. No gate result is claimed until that primitive exists and the two-peer
 bit-identical + trade test actually runs.
+
+### 16.4 S2 step 1 result (2026-12-11) — **PASS: the live pair snapshots/resims bit-identically**
+
+`native/test/together_test.c` builds `run_linked_frame` (single-threaded cooperative,
+§16.1) and proves the make-or-break claim: run the M1 lockstep pair to GREEN, snapshot
+**both** cores, run a window, restore both, re-run the same window → compare. Result,
+robust across warmup/window = {240/120, 180/300, 300/500, 240/60}:
+
+- Both cores reach GREEN (local lockstep cable works, no network).
+- **Game RAM (EWRAM+IWRAM) is bit-identical** on *both* cores after restore+resim — the
+  real desync oracle.
+- Both cores still GREEN after resim.
+
+**Key finding for steps 2–3:** the *raw savestate bytes* are **not** byte-idempotent across
+save→load→save — the lockstep's serialized block carries transient fields (pending-event
+timestamps / cycle offsets) that differ after a load-reconcile, even though game state is
+identical (the parent's full savestate happened to match; the child's differed only in those
+transient bytes). So the **cross-peer desync hash must be taken over game RAM (or a
+SIO-excluded state), not the raw savestate.** With that, the live pair is a clean rollback
+unit. **GO to step 2** (input-delay + predict + rollback over `run_linked_frame`).
