@@ -182,9 +182,10 @@ int main(int argc, char** argv) {
 	if (!g_pl[0] || !g_pl[1]) { fprintf(stderr, "lockstep player lookup failed\n"); return 2; }
 
 	for (int f = 0; f < 180; ++f) run_one(p, 0, 0);
-	if (!(core_green(p->c[0].core) && core_green(p->c[1].core))) {
-		fprintf(stderr, "pair did not reach GREEN\n"); return 2;
-	}
+	// GREEN is the keylink link ROM's "linked" signal; a real game shows its title/intro
+	// instead, so this is informational only — the perf measurement runs regardless.
+	if (!(core_green(p->c[0].core) && core_green(p->c[1].core)))
+		fprintf(stderr, "note: not GREEN after warmup (normal for a real game; continuing)\n");
 	uint8_t *w0 = NULL, *w1 = NULL; size_t wc0 = 0, wl0 = 0, wc1 = 0, wl1 = 0;
 	save(p->c[0].core, &w0, &wc0, &wl0); save(p->c[1].core, &w1, &wc1, &wl1);
 	LockRaw wlk; lock_capture(&wlk); // lockstep baseline for the f==0 rollback

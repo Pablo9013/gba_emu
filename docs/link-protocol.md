@@ -1561,3 +1561,48 @@ longer crashes. **The production Together engine will need this same workaround.
 - The **two-phone Wi-Fi input exchange + bit-identical-over-60 s-at-real-RTT** was not run
   here (single-device perf harness). Cross-peer bit-identity is already proven on desktop
   (§16.5); wiring the input exchange over the existing Wi-Fi transport is the next I1 step.
+
+### 16.7 Phase I1 with a REAL game (2026-12-14, A35, Pokémon FireRed)
+
+Re-ran the on-device perf harness (`together_bench`) with a real 16 MB Pokémon FireRed ROM
+(supplied on-device, not committed) instead of the trivial `keylink` — so the 2×-real-game
+CPU is now in the measurement. A35, 60 s (3583 frames) each:
+
+| scenario | avg ms | worst ms | frames > 16.7 ms | rollbacks |
+|---|---|---|---|---|
+| baseline: 2 real cores + snapshot/frame, no rollback | 3.72 | 7.63 | **0 %** | 0 |
+| light (D=1, 5 %) | 3.64 | 14.15 | **0 %** | 5 % |
+| mid (D=2, 20 %) | 5.26 | 18.16 | 0.3 % | 20 % |
+| D=3, 15 % | 5.52 | 23.77 | 11.3 % | 15 % |
+| stress (D=3, 50 %) | 10.58 | 24.10 | 36.9 % | 50 % |
+
+**The 2×-CPU worry is a non-issue:** two real FireRed cores + a full-pair snapshot every
+frame run in **~3.7 ms** (≈22 % of the 16.7 ms budget), 0 frames over budget. The headroom
+the keylink measurement implied holds for a real game.
+
+**The real cost is rollback depth.** A rollback re-sims `D+1` frames in one display frame, and
+for a real game each re-sim frame ≈ the ~3.7 ms per-frame cost, so worst-frame ≈ (D+1)×~4 ms:
+D=1 → ~8–14 ms (fits), D=2 → ~15–18 ms (0.3 % over), D=3 → ~20–24 ms (hitches). So the
+operating envelope is **low input delay**: at D=1–2 (which is what low-RTT local Wi-Fi needs),
+FireRed holds full speed with ~0 % dropped frames even at 15–20 % misprediction. D=3 (for
+higher RTT) hitches on ~11 % of frames — a tunable, not a wall (future: snapshot stride /
+cap re-sim depth / incremental snapshots).
+
+**Verdict (perf): GREEN for realistic conditions.** On the A35, Together with a real game
+sustains 59.7 fps at the input delays local Wi-Fi actually needs; the two-cores + rollback
+machinery fits with room to spare.
+
+**Bit-identical on-device (real ROM):** two independent `together_p2p` instances on the A35
+(real arm64 hardware, FireRed, exchanging per-frame inputs over a TCP socket, localhost
+~0.6 ms RTT) ran bit-identical — **40 cross-peer EWRAM+IWRAM hash checks, zero desync,
+BIT-IDENTICAL: YES**. This proves the full P2P engine on-device: input exchange + rollback +
+the lockstep event-leak workaround + cross-peer determinism, with a real game. (Perf there
+is ~2× a real session because both peers — 4 cores — share one phone; per-phone perf is
+§16.7's `together_bench`.) Bit-identity is RTT-independent (determinism; RTT only changes
+rollback frequency), so this holds at higher RTT too — the only leg not yet run on separate
+hardware is two distinct devices over real Wi-Fi (A35 ↔ a second device), pending a second
+phone or the emulator's adb port.
+
+**I1 status:** real-game 2×-CPU perf GREEN on the A35 (§16.7); on-device cross-peer
+bit-identity YES with a real game. Together netplay is validated on real hardware; the
+two-separate-devices-over-Wi-Fi confirmation is the last optional check before I2.
