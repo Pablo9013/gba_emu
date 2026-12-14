@@ -1520,3 +1520,44 @@ between the two consoles with each side keeping its own console's save, and the 
 bridge integration (two in-process cores per device, input exchange over the existing
 Wi-Fi/Bluetooth transports). The desktop foundation — the deterministic snapshottable pair
 (§16.4) + correct input rollback over it (here) — is proven.
+
+### 16.6 Phase I1 on-device perf (2026-12-14, Galaxy A35) — **PASS (perf), + an mGBA lockstep bug found & worked around**
+
+`native/test/together_bench.c`, cross-compiled for arm64 (`native/bench_android/`) and run on
+the A35 via `adb shell`, models the production real-time loop: run BOTH cores one frame,
+snapshot the pair into the rollback ring, and on a late mispredicted input restore + silently
+re-sim. Remote input simulated locally (fixed delay D, mispredict rate) — isolates the CPU
+question with the `keylink` ROM (no commercial ROM).
+
+A35 results, 60 s (3583 frames) each:
+
+| scenario | avg ms | p99 ms | worst ms | frames > 16.7 ms | rollbacks | fps |
+|---|---|---|---|---|---|---|
+| baseline (2 cores + snapshot/frame, no rollback) | 1.09 | 1.31 | 1.50 | 0 | 0 | 59.7 |
+| light (D=1, 5 %) | 1.22 | 4.05 | 4.56 | 0 | 5 % | 59.7 |
+| mid (D=2, 20 %) | 1.89 | 5.47 | 5.96 | 0 | 20 % | 59.7 |
+| D=3, 15 % | 1.85 | 6.49 | 7.01 | 0 | 15 % | 59.7 |
+| **stress (D=3, 50 %)** | 3.93 | 7.56 | **8.28** | **0** | 50 % | 59.7 |
+
+**Perf verdict: GREEN.** Two cores + snapshot-every-frame + rollback resim sustain 59.7 fps on
+the A35 with large headroom — worst single frame 8.28 ms even at 50 % misprediction (half the
+16.7 ms budget), zero dropped frames over 60 s.
+
+**mGBA lockstep bug found (and worked around, no mGBA edit).** Under sustained rollback the
+app crashed (SEGV in `_enqueueEvent`, lockstep.c:887) after ~100+ cumulative save/loads:
+mGBA's lockstep (de)serialization **leaks one event from each player's free-list per
+save/load cycle**, draining it to NULL. Because the coordinator + player structs live at
+stable addresses for the session (events in `player->buffer[]`, all list pointers
+intra-player), the fix is to **raw-snapshot/restore the live lockstep state ourselves**
+(`LockRaw`: memcpy the coordinator + both player structs) and overwrite mGBA's lossy
+deserialize after every core load. Verified: ASan-clean, and 60 s @ 50 % (1811 rollbacks) no
+longer crashes. **The production Together engine will need this same workaround.**
+
+**Caveats / not yet done (Phase I1 remainder + I2):**
+- `keylink` is a trivial ROM, so this measures the **rollback/snapshot machinery overhead**
+  (~1–8 ms), *not* the 2×-real-game CPU. A real GBA game doubles the emulation cost; with the
+  machinery overhead small, real-game feasibility is likely but must be confirmed with a real
+  ROM (I2).
+- The **two-phone Wi-Fi input exchange + bit-identical-over-60 s-at-real-RTT** was not run
+  here (single-device perf harness). Cross-peer bit-identity is already proven on desktop
+  (§16.5); wiring the input exchange over the existing Wi-Fi transport is the next I1 step.
