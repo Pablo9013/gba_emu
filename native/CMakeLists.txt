@@ -28,6 +28,18 @@ if(GBA_BRIDGE_TESTS)
 	set(GBA_ENABLE_ROLLBACK ON)
 endif()
 
+# v2.2 "Together" input-layer netplay (docs §16-17): the engine (gba_together.c) is compiled
+# into libgbabridge ONLY when this is ON — OFF by default so release omits it. The bridge
+# wrapper (gba_together_bridge.c) is always compiled, but becomes FFI stubs when OFF so the
+# symbols still resolve. Desktop tests force it on.
+option(GBA_ENABLE_TOGETHER "Compile the v2.2 Together netplay engine (debug/test only)" OFF)
+if(GBA_BRIDGE_TESTS)
+	set(GBA_ENABLE_TOGETHER ON)
+endif()
+if(GBA_ENABLE_TOGETHER)
+	set(GBA_TOGETHER_SRC gba_together.c)
+endif()
+
 set(MGBA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mgba")
 if(NOT EXISTS "${MGBA_DIR}/CMakeLists.txt")
 	message(FATAL_ERROR "mGBA not found at ${MGBA_DIR}. Run: git submodule update --init --recursive")
@@ -67,7 +79,8 @@ if(ANDROID)
 	set(GBA_BT_SRC gba_bt_jni.c)
 endif()
 
-add_library(gbabridge SHARED gba_bridge.c rollback.c ${GBA_AUDIO_SRC} ${GBA_LINK_SRC} ${GBA_BT_SRC})
+add_library(gbabridge SHARED gba_bridge.c rollback.c gba_together_bridge.c
+	${GBA_AUDIO_SRC} ${GBA_LINK_SRC} ${GBA_BT_SRC} ${GBA_TOGETHER_SRC})
 target_include_directories(gbabridge PRIVATE
 	"${MGBA_DIR}/include"
 	"${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
@@ -76,6 +89,9 @@ target_link_libraries(gbabridge PRIVATE mgba)
 # Gate the shelved rollback run path at compile time (see the option above).
 if(GBA_ENABLE_ROLLBACK)
 	target_compile_definitions(gbabridge PRIVATE GBA_ROLLBACK_ENABLED)
+endif()
+if(GBA_ENABLE_TOGETHER)
+	target_compile_definitions(gbabridge PRIVATE GBA_ENABLE_TOGETHER)
 endif()
 
 # pthreads for the emulation thread (no-op on Android, -pthread on Linux).
