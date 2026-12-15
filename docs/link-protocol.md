@@ -1660,7 +1660,10 @@ I1 (§16) validated the approach on real hardware. I2 builds it into the app. Ru
 - **I2.1** — native Together engine as a bridge module (`gba_together.*`): two cores +
   lockstep + input-rollback + workaround, driven by submitted inputs, exposing the local
   console's committed video + per-console saves + a desync hash. Desktop-verified. Gated OFF
-  in release. ← *first*
+  in release. ← **DONE (2026-12-16):** `gba_together.{c,h}` + `together_engine_test` — two
+  engine peers bit-identical at every confirmed frame under 5/20/50% mispredict + net lag
+  (keylink AND real FireRed), rollbacks exercised, no stalls; windowed inputs (unbounded
+  session); carries the lockstep workaround. Test-only (not in `gbabridge`) = out of release.
 - **I2.2** — on-device, ONE phone: engine in the app, local console video + real touch input,
   a real game — **confirm a real Pokémon trade completes through the engine + rollback churn**
   (the one unproven risk, §16-close).
