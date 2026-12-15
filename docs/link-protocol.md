@@ -1633,3 +1633,40 @@ Together netplay is validated end-to-end on real hardware. **Proceed to I2** (th
 feature: session setup, both-ROMs-present check, per-console saves, the "Link together" UI,
 and a completed Pokémon trade), carrying forward the mGBA lockstep event-leak workaround
 (§16.6) in the production engine.
+
+## 17. v2.2 I2 — the real "Link together" feature (plan)
+
+I1 (§16) validated the approach on real hardware. I2 builds it into the app. Rules unchanged
+(never edit mGBA; gated OUT of release until it ships; the lockstep event-leak workaround
+§16.6 is mandatory in the engine).
+
+**Architecture / decisions (defaults, revisit as needed):**
+- **Driver:** the single-threaded cooperative two-core driver (§16.1) in one dedicated
+  "together" thread — NOT the per-GbaEmu threaded model. Each peer runs BOTH consoles; the
+  network carries only inputs.
+- **Transport:** reuse the existing **Wi-Fi link transport** for the input stream first
+  (Bluetooth later); inputs are a few bytes/frame. Discovery reuses the existing NSD flow.
+- **Input delay:** **adaptive from measured RTT** (D ≈ clamp(round(RTT/16.7)+1, 1, 4)) and
+  **cap the re-sim depth** — I1 showed worst-frame ≈ (D+1)×per-frame, fine at D≤2, hitches at
+  D=3.
+- **ROMs:** each phone must hold BOTH games (it runs both consoles). Session setup does a
+  **ROM-hash exchange** ("I have A; do you have B?") and errors clearly on mismatch.
+- **Saves:** **per-console** — after the session each player keeps their own console's save
+  (write-back the right console's battery save to the right player).
+- **Present/audio:** show + play **only the LOCAL console's COMMITTED frames**; resim is
+  silent (no draw/sound/pacing).
+
+**Milestones:**
+- **I2.1** — native Together engine as a bridge module (`gba_together.*`): two cores +
+  lockstep + input-rollback + workaround, driven by submitted inputs, exposing the local
+  console's committed video + per-console saves + a desync hash. Desktop-verified. Gated OFF
+  in release. ← *first*
+- **I2.2** — on-device, ONE phone: engine in the app, local console video + real touch input,
+  a real game — **confirm a real Pokémon trade completes through the engine + rollback churn**
+  (the one unproven risk, §16-close).
+- **I2.3** — input exchange over the real Wi-Fi transport; two-phone session + the adaptive
+  delay.
+- **I2.4** — "Link together" UI: transport choice, discovery, ROM-match check, per-console
+  save write-back.
+- **I2.5** — audio + polish + on-device two-phone **completed trade**, each side keeping its
+  save.
