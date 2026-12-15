@@ -87,6 +87,15 @@ android {
                 signingConfigs.getByName("debug")
             }
         }
+        // v2.2 Together netplay (docs §16-17): compile the engine into debug builds only
+        // (on-device testing). Release stays OFF -> the engine is compiled out, FFI stubs.
+        debug {
+            externalNativeBuild {
+                cmake {
+                    arguments += "-DGBA_ENABLE_TOGETHER=ON"
+                }
+            }
+        }
     }
 }
 

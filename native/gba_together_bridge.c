@@ -44,6 +44,7 @@ typedef struct GbaTogetherSession {
 	pthread_mutex_t rqMtx;
 
 	_Atomic uint32_t headFrame, confirmedFrame, rollbacks;
+	bool soloIdle; // one-phone debug: auto-feed idle remote input so it never stalls
 } GbaTogetherSession;
 
 static double now_ns(void) {
@@ -66,6 +67,9 @@ static void* together_thread(void* arg) {
 		}
 		pthread_mutex_unlock(&s->rqMtx);
 
+		// Solo/debug (no transport): the partner sends idle input for the frame we're about
+		// to simulate, so the engine never stalls waiting for a remote that never arrives.
+		if (s->soloIdle) gba_together_add_remote_input(s->eng, gba_together_head_frame(s->eng), 0);
 		int r = gba_together_step(s->eng, (uint16_t) atomic_load(&s->localKeys));
 		if (r < 0) {
 			// stalled on the remote: wait briefly, don't advance the deadline past now.
@@ -97,11 +101,12 @@ static void* together_thread(void* arg) {
 }
 
 GBA_API GbaTogetherSession* gba_together_session_start(const char* romA, const char* saveA,
-		const char* romB, const char* saveB, int localPlayer, int inputDelay) {
+		const char* romB, const char* saveB, int localPlayer, int inputDelay, int soloIdle) {
 	GbaTogetherSession* s = calloc(1, sizeof(*s));
 	if (!s) return NULL;
 	s->eng = gba_together_create(romA, saveA, romB, saveB, localPlayer, inputDelay);
 	if (!s->eng) { free(s); return NULL; }
+	s->soloIdle = soloIdle != 0;
 	s->bufBack = 0; s->bufReady = 1; s->bufFront = 2;
 	pthread_mutex_init(&s->videoMtx, NULL);
 	pthread_mutex_init(&s->rqMtx, NULL);
@@ -152,8 +157,8 @@ GBA_API uint32_t gba_together_session_rollbacks(GbaTogetherSession* s) { return 
 
 typedef struct GbaTogetherSession GbaTogetherSession;
 GBA_API GbaTogetherSession* gba_together_session_start(const char* romA, const char* saveA,
-		const char* romB, const char* saveB, int localPlayer, int inputDelay) {
-	(void) romA; (void) saveA; (void) romB; (void) saveB; (void) localPlayer; (void) inputDelay; return NULL;
+		const char* romB, const char* saveB, int localPlayer, int inputDelay, int soloIdle) {
+	(void) romA; (void) saveA; (void) romB; (void) saveB; (void) localPlayer; (void) inputDelay; (void) soloIdle; return NULL;
 }
 GBA_API void gba_together_session_stop(GbaTogetherSession* s) { (void) s; }
 GBA_API void gba_together_session_set_keys(GbaTogetherSession* s, uint32_t keys) { (void) s; (void) keys; }

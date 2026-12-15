@@ -18,6 +18,7 @@ import 'ui/controller_mapping_screen.dart';
 import 'ui/emulator_screen.dart';
 import 'ui/gamepad_layout.dart';
 import 'ui/linked_emulator_screen.dart';
+import 'ui/together_debug_screen.dart';
 import 'ui/relative_time.dart';
 import 'ui/settings_screen.dart';
 import 'ui/theme.dart';
@@ -493,6 +494,33 @@ class _LibraryScreenState extends State<LibraryScreen> {
       await widget.linkLaunchOverride!(a, b);
       return;
     }
+    // Debug builds only: offer the experimental "Together" engine (v2.2) alongside the
+    // normal local link. The engine is compiled out of release, so this choice never appears
+    // in a shipping build.
+    if (kDebugMode && mounted) {
+      final together = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Link mode (debug)'),
+          content: const Text('Local link = the normal two-games-on-one-phone link.\n'
+              'Together (debug) = the new input-rollback engine, solo render test.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Local link')),
+            TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Together (debug)')),
+          ],
+        ),
+      );
+      if (together == true) {
+        if (!mounted) return;
+        await Navigator.of(context).push(MaterialPageRoute<void>(
+          builder: (_) => TogetherDebugScreen(gameA: a, gameB: b),
+        ));
+        await widget.onReturnFromGame();
+        await _refresh();
+        return;
+      }
+    }
+    if (!mounted) return;
     await Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => LinkedEmulatorScreen(gameA: a, gameB: b),
     ));

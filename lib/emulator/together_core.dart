@@ -16,9 +16,9 @@ const int _pixels = 240 * 160;
 final class _Session extends Opaque {}
 
 typedef _StartC = Pointer<_Session> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Int32, Int32);
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Int32, Int32, Int32);
 typedef _Start = Pointer<_Session> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, int, int);
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, int, int, int);
 typedef _StopC = Void Function(Pointer<_Session>);
 typedef _Stop = void Function(Pointer<_Session>);
 typedef _SetKeysC = Void Function(Pointer<_Session>, Uint32);
@@ -68,6 +68,7 @@ class TogetherSession {
     String? saveB,
     required int localPlayer,
     int inputDelay = 2,
+    bool soloIdle = false,
   }) {
     if (!(Platform.isAndroid || Platform.isLinux)) return null;
     final b = _Bind(_open());
@@ -77,7 +78,7 @@ class TogetherSession {
     final b1 = (saveB ?? '').toNativeUtf8();
     try {
       final h = b.start(a0, saveA == null ? nullptr : a1, b0, saveB == null ? nullptr : b1,
-          localPlayer, inputDelay);
+          localPlayer, inputDelay, soloIdle ? 1 : 0);
       if (h == nullptr) return null;
       return TogetherSession._(b, h, calloc<Uint32>());
     } finally {
