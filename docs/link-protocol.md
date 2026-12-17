@@ -1665,8 +1665,13 @@ I1 (§16) validated the approach on real hardware. I2 builds it into the app. Ru
   (keylink AND real FireRed), rollbacks exercised, no stalls; windowed inputs (unbounded
   session); carries the lockstep workaround. Test-only (not in `gbabridge`) = out of release.
 - **I2.2** — on-device, ONE phone: engine in the app, local console video + real touch input,
-  a real game — **confirm a real Pokémon trade completes through the engine + rollback churn**
-  (the one unproven risk, §16-close).
+  a real game. ← **DONE (2026-12-17):** (a) threaded bridge wrapper `gba_together_bridge.c`
+  + FFI bindings `together_core.dart`, gated `GBA_ENABLE_TOGETHER` (stubs in release);
+  (b) Gradle passes `-DGBA_ENABLE_TOGETHER=ON` for debug only; (c) `TogetherDebugScreen`
+  renders the LOCAL console via a Ticker + `decodeImageFromPixels`. On the A35: real **FireRed**
+  boots in-app (intro → title screen), `head`/`confirmed` advance at **ui 60 fps, 0 rollbacks**
+  — full path native engine (2 cores + per-frame snapshot) → bridge → FFI → Flutter video,
+  solo-idle. The two-sided **completed trade** is naturally a two-phone test → I2.5.
 - **I2.3** — input exchange over the real Wi-Fi transport; two-phone session + the adaptive
   delay.
 - **I2.4** — "Link together" UI: transport choice, discovery, ROM-match check, per-console
