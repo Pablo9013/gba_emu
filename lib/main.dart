@@ -558,6 +558,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
       {required String title, GameFiles? exclude, String? note}) {
     final c = context.c;
     final choices = [for (final g in _games) if (g.id != exclude?.id) g];
+    // Only one possible pick (e.g. the second game of a two-game library): skip
+    // the sheet and return it directly — nothing to choose between.
+    if (choices.length == 1) return Future.value(choices.first);
     return showModalBottomSheet<GameFiles>(
       context: context,
       backgroundColor: c.surface,
@@ -592,7 +595,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
               ],
             ),
           ),
-          const SizedBox(height: 8),
+          // Reserve space for the Android nav bar: the inner SafeArea /
+          // viewPadding report a 0 bottom inset in this modal context, so without
+          // a fixed margin the last list item sits under the nav bar's touch
+          // zone and can't be tapped.
+          SizedBox(height: 56 + MediaQuery.of(context).viewPadding.bottom),
         ]),
       ),
     );
