@@ -1673,7 +1673,19 @@ I1 (§16) validated the approach on real hardware. I2 builds it into the app. Ru
   — full path native engine (2 cores + per-frame snapshot) → bridge → FFI → Flutter video,
   solo-idle. The two-sided **completed trade** is naturally a two-phone test → I2.5.
 - **I2.3** — input exchange over the real Wi-Fi transport; two-phone session + the adaptive
-  delay.
+  delay. ← **DONE (2026-12-17):** (3a) `gba_together_session_start_net(role, host, port, name,
+  inputDelay)` runs the engine over the production `GbaNetLink` transport (inputs via its word
+  channel); adaptive `D = clamp(round(RTT/16.7)+1, 1, 4)` measured with the ping; each frame's
+  input is published exactly once (a stalled step is a no-op → no double-send/desync).
+  `together_net_engine_test`: two engines over a real loopback link bit-identical at 5/20/50%
+  mispredict, ASan-clean. (3b) Dart `TogetherSession.startNet` + a `TogetherLauncher`
+  (Solo/Host/Join) reusing NSD discovery; the bridge records RTT/delay/worst-frame + an in-band
+  committed-hash desync tripwire. Headless `together_bridge_p2p` drives the shipping path on
+  both ends — **A35 (arm64) host ↔ WSL (x86-64) join over REAL Wi-Fi, RTT 4 ms, 60 s:
+  BIT-IDENTICAL YES both sides** (74/72 hash checks, 0 desync, cross-arch), ~56 fps, D=1,
+  rollbacks ~13%. Note: the per-frame worst (~69 ms) is inflated by the in-loop desync hash
+  (2 savestate loads every 30 frames) + rollback coincidence — a tuning knob for I2.4/I2.5
+  (lower cadence / off the hot path); clean engine cost is ~3.7 ms (§16.7).
 - **I2.4** — "Link together" UI: transport choice, discovery, ROM-match check, per-console
   save write-back.
 - **I2.5** — audio + polish + on-device two-phone **completed trade**, each side keeping its
