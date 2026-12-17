@@ -252,5 +252,16 @@ if(GBA_BRIDGE_TESTS)
 			target_compile_definitions(together_net_engine_test PRIVATE _GNU_SOURCE)
 		endif()
 		target_link_libraries(together_net_engine_test PRIVATE mgba Threads::Threads)
+		# I2.3b: headless two-endpoint driver over the SHIPPING bridge path (start_net).
+		# Compiles the bridge + engine + transport directly with GBA_ENABLE_TOGETHER.
+		add_executable(together_bridge_p2p test/together_bridge_p2p.c
+			gba_together_bridge.c gba_together.c gba_link_net.c)
+		target_include_directories(together_bridge_p2p PRIVATE
+			"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+		target_compile_definitions(together_bridge_p2p PRIVATE ${MGBA_DEFINES} GBA_ENABLE_TOGETHER USE_PTHREADS)
+		if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+			target_compile_definitions(together_bridge_p2p PRIVATE _GNU_SOURCE)
+		endif()
+		target_link_libraries(together_bridge_p2p PRIVATE mgba Threads::Threads)
 	endif()
 endif()

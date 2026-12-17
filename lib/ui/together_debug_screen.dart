@@ -1,10 +1,14 @@
-// together_debug_screen.dart — v2.2 I2.2(c) DEBUG screen.
-// Runs the native Together engine (both consoles in-process, input rollback) on ONE phone in
-// solo mode (idle remote) and renders the LOCAL console at full speed, to confirm the
-// engine -> bridge -> FFI -> Flutter video/input path works on-device. Debug builds only
-// (the engine is compiled out of release). This is a scaffold for I2.3 (real transport) +
-// I2.5 (two-phone trade), not the shipping UI.
+// together_debug_screen.dart — v2.2 I2.2(c)/I2.3b DEBUG screens.
+//
+// TogetherLauncher: pick Solo / Host / Join. Solo runs both consoles in-process (idle remote)
+// to confirm the render path (I2.2c). Host/Join run a NETWORKED Together session — each phone
+// runs both consoles and exchanges only per-frame inputs over the real Wi-Fi transport (I2.3),
+// reusing the existing NSD discovery so the joiner needn't type an IP.
+//
+// TogetherDebugScreen: drives one session and renders the LOCAL console via a Ticker + painter.
+// Debug builds only (the engine is compiled out of release). Not the shipping UI (I2.4).
 
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -14,15 +18,121 @@ import 'package:flutter/scheduler.dart';
 import '../emulator/game_library.dart';
 import '../emulator/together_core.dart';
 import 'video.dart';
+import 'wifi_discovery.dart';
 
 // GBA KEYINPUT bit order (matches gba_set_keys).
 const int _kA = 0x001, _kB = 0x002, _kSelect = 0x004, _kStart = 0x008;
 const int _kRight = 0x010, _kLeft = 0x020, _kUp = 0x040, _kDown = 0x080, _kR = 0x100, _kL = 0x200;
 
-class TogetherDebugScreen extends StatefulWidget {
-  const TogetherDebugScreen({super.key, required this.gameA, required this.gameB});
+// Fixed port for Together debug sessions (distinct, debug-only).
+const int _togetherPort = 47900;
+
+enum TogetherMode { solo, host, join }
+
+// ---------------------------------------------------------------------------
+// Launcher: Solo / Host / Join, reusing the Wi-Fi (NSD) discovery for Join.
+// ---------------------------------------------------------------------------
+class TogetherLauncher extends StatefulWidget {
+  const TogetherLauncher({super.key, required this.gameA, required this.gameB});
   final GameFiles gameA;
   final GameFiles gameB;
+
+  @override
+  State<TogetherLauncher> createState() => _TogetherLauncherState();
+}
+
+class _TogetherLauncherState extends State<TogetherLauncher> {
+  final _discovery = WifiDiscovery();
+  StreamSubscription<List<DiscoveredHost>>? _sub;
+  List<DiscoveredHost> _hosts = const [];
+  bool _browsing = false;
+
+  String get _label => '${widget.gameA.name} ↔ ${widget.gameB.name}';
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    _discovery.dispose();
+    super.dispose();
+  }
+
+  Future<void> _open(TogetherMode mode, {String? host, int port = _togetherPort}) async {
+    // Host advertises so a joiner can find it; the render screen keeps running while we wait.
+    if (mode == TogetherMode.host) {
+      await _discovery.advertise(name: 'Together: $_label', port: port);
+    }
+    if (!mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => TogetherDebugScreen(
+        gameA: widget.gameA, gameB: widget.gameB, mode: mode, host: host, port: port),
+    ));
+    if (mode == TogetherMode.host) await _discovery.stopAdvertise();
+  }
+
+  void _startBrowsing() {
+    setState(() => _browsing = true);
+    _sub = _discovery.discover().listen((list) {
+      if (mounted) setState(() => _hosts = list);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Together (debug)')),
+      body: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Text(_label, style: const TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          const Text('Both phones must pick the SAME two games. Host runs console A '
+              '(first game); Join runs console B (second game).',
+              style: TextStyle(fontSize: 12, color: Colors.grey)),
+          const SizedBox(height: 20),
+          FilledButton(onPressed: () => _open(TogetherMode.solo), child: const Text('Solo (this phone only)')),
+          const SizedBox(height: 10),
+          FilledButton(onPressed: () => _open(TogetherMode.host), child: const Text('Host over Wi-Fi')),
+          const SizedBox(height: 10),
+          OutlinedButton(onPressed: _browsing ? null : _startBrowsing,
+              child: Text(_browsing ? 'Searching for hosts…' : 'Join over Wi-Fi')),
+          const SizedBox(height: 12),
+          if (_browsing)
+            Expanded(
+              child: _hosts.isEmpty
+                  ? const Center(child: Text('No hosts yet…', style: TextStyle(color: Colors.grey)))
+                  : ListView(children: [
+                      for (final h in _hosts)
+                        ListTile(
+                          leading: const Icon(Icons.wifi),
+                          title: Text(h.name),
+                          subtitle: Text('${h.host}:${h.port}'),
+                          onTap: () => _open(TogetherMode.join, host: h.host, port: h.port),
+                        ),
+                    ]),
+            ),
+        ]),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Render screen: drive one session (solo or networked) and show the local console.
+// ---------------------------------------------------------------------------
+class TogetherDebugScreen extends StatefulWidget {
+  const TogetherDebugScreen({
+    super.key,
+    required this.gameA,
+    required this.gameB,
+    this.mode = TogetherMode.solo,
+    this.host,
+    this.port = _togetherPort,
+  });
+  final GameFiles gameA;
+  final GameFiles gameB;
+  final TogetherMode mode;
+  final String? host; // for join
+  final int port;
 
   @override
   State<TogetherDebugScreen> createState() => _TogetherDebugScreenState();
@@ -43,19 +153,31 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   double _fps = 0;
   Duration _lastFpsAt = Duration.zero;
 
+  bool get _networked => widget.mode != TogetherMode.solo;
+
   @override
   void initState() {
     super.initState();
     final a = widget.gameA, b = widget.gameB;
-    _session = TogetherSession.start(
-      romA: a.rom.path,
-      saveA: a.save.existsSync() ? a.save.path : null,
-      romB: b.rom.path,
-      saveB: b.save.existsSync() ? b.save.path : null,
-      localPlayer: 0, // this screen drives console A (game A)
-      inputDelay: 2,
-      soloIdle: true, // no transport: partner sends idle input so it never stalls
-    );
+    final saveA = a.save.existsSync() ? a.save.path : null;
+    final saveB = b.save.existsSync() ? b.save.path : null;
+    switch (widget.mode) {
+      case TogetherMode.solo:
+        _session = TogetherSession.start(
+          romA: a.rom.path, saveA: saveA, romB: b.rom.path, saveB: saveB,
+          localPlayer: 0, inputDelay: 2, soloIdle: true,
+        );
+      case TogetherMode.host:
+        _session = TogetherSession.startNet(
+          romA: a.rom.path, saveA: saveA, romB: b.rom.path, saveB: saveB,
+          role: 0, host: '0.0.0.0', port: widget.port, name: 'host', inputDelay: 0,
+        );
+      case TogetherMode.join:
+        _session = TogetherSession.startNet(
+          romA: a.rom.path, saveA: saveA, romB: b.rom.path, saveB: saveB,
+          role: 1, host: widget.host ?? '127.0.0.1', port: widget.port, name: 'join', inputDelay: 0,
+        );
+    }
     if (_session == null) {
       _error = 'Together engine unavailable (release build, or ROM load failed).';
       return;
@@ -70,7 +192,6 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     final f = s.acquireFrame();
     if (f != null && f.seq != _lastSeq && !_decoding) {
       _lastSeq = f.seq;
-      // copy out of the native buffer (reused next frame) before the async decode
       final bytes = Uint8List.fromList(
           f.pixels.buffer.asUint8List(f.pixels.offsetInBytes, f.pixels.lengthInBytes));
       _decoding = true;
@@ -120,43 +241,66 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     super.dispose();
   }
 
+  // Human-readable connection line for the overlay.
+  String _netLine(TogetherSession s) {
+    switch (s.netState) {
+      case 0:
+        return widget.mode == TogetherMode.host ? 'waiting for a peer to join…' : 'connecting…';
+      case 2:
+        return 'rejected (role/version mismatch)';
+      case 3:
+        return 'disconnected';
+      default:
+        return 'RTT ${s.rttMs}ms · D=${s.delay} · checks ${s.hashChecks} · '
+            '${s.desyncs == 0 ? "in sync" : "DESYNC ${s.desyncs}"}';
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = _session;
+    final connecting = _networked && s != null && s.netState == 0;
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(title: const Text('Together (debug)'), backgroundColor: Colors.black),
       body: _error != null
           ? Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!, style: const TextStyle(color: Colors.white))))
           : Column(children: [
-              // video
               Expanded(
                 child: Center(
-                  child: AspectRatio(
-                    aspectRatio: 240 / 160,
-                    child: _image == null
-                        ? const ColoredBox(color: Colors.black)
-                        : CustomPaint(
-                            painter: GameScreenPainter(
-                              image: _image!,
-                              filter: VideoFilter.sharp,
-                              intensity: 1.0,
-                              colorCorrection: false,
-                            ),
-                          ),
-                  ),
+                  child: connecting
+                      ? Column(mainAxisSize: MainAxisSize.min, children: [
+                          const CircularProgressIndicator(),
+                          const SizedBox(height: 16),
+                          Text(_netLine(s), style: const TextStyle(color: Colors.white70)),
+                        ])
+                      : AspectRatio(
+                          aspectRatio: 240 / 160,
+                          child: _image == null
+                              ? const ColoredBox(color: Colors.black)
+                              : CustomPaint(
+                                  painter: GameScreenPainter(
+                                    image: _image!,
+                                    filter: VideoFilter.sharp,
+                                    intensity: 1.0,
+                                    colorCorrection: false,
+                                  ),
+                                ),
+                        ),
                 ),
               ),
-              // stats
               Padding(
                 padding: const EdgeInsets.all(6),
                 child: Text(
                   'head ${s?.headFrame ?? 0} · confirmed ${s?.confirmedFrame ?? 0} · '
-                  'rollbacks ${s?.rollbacks ?? 0} · ui ${_fps.toStringAsFixed(0)} fps',
-                  style: const TextStyle(color: Colors.greenAccent, fontSize: 12),
+                  'rollbacks ${s?.rollbacks ?? 0} · ui ${_fps.toStringAsFixed(0)} fps'
+                  '${_networked && s != null ? "\n${_netLine(s)}" : ""}',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                      color: (_networked && s != null && s.desyncs > 0) ? Colors.redAccent : Colors.greenAccent,
+                      fontSize: 12),
                 ),
               ),
-              // minimal controls
               Padding(
                 padding: const EdgeInsets.only(bottom: 16),
                 child: Row(

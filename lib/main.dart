@@ -513,7 +513,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       if (together == true) {
         if (!mounted) return;
         await Navigator.of(context).push(MaterialPageRoute<void>(
-          builder: (_) => TogetherDebugScreen(gameA: a, gameB: b),
+          builder: (_) => TogetherLauncher(gameA: a, gameB: b),
         ));
         await widget.onReturnFromGame();
         await _refresh();

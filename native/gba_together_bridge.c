@@ -26,6 +26,8 @@
 #define PIXEL_COUNT (240 * 160)
 #define REMOTE_Q 256
 #define FRAME_NS (1000000000.0 / 59.727)
+#define HASH_EVERY 30     // cross-peer committed-hash cadence (frames)
+#define HASH_RING 128     // my-hash history for comparison (HASH_RING*HASH_EVERY frames)
 
 typedef struct GbaTogetherSession {
 	GbaTogether* eng;
@@ -55,6 +57,17 @@ typedef struct GbaTogetherSession {
 	uint32_t appVersion;
 	uint32_t nextRemoteFetch;    // next remote frame to pull from the word channel
 	_Atomic int netState;        // 0 connecting/handshake, 1 running, 2 rejected, 3 lost/error
+
+	// observability for the networked session (read by Dart overlay / headless test).
+	_Atomic int rttMs;           // RTT measured at setup (−1 if none)
+	_Atomic int delay;           // chosen input delay D
+	_Atomic uint32_t worstFrameUs; // worst per-frame work (µs) since start
+	_Atomic uint64_t sumFrameUs;   // Σ per-frame work (µs); avg = sum/samples
+	_Atomic uint32_t frameSamples;
+	_Atomic uint32_t hashChecks, desyncs; // cross-peer committed-hash tripwire
+	// my committed hashes keyed by frame, to compare when the peer's arrives.
+	uint64_t myHash[HASH_RING]; uint32_t myHashFrame[HASH_RING];
+	uint32_t lastPeerHashSeq;
 } GbaTogetherSession;
 
 static char* dup_str(const char* s) {
@@ -142,6 +155,7 @@ static void* together_net_thread(void* arg) {
 	// 2. adaptive input delay from measured RTT (§17): D ≈ clamp(round(RTT/16.7)+1, 1, 4).
 	//    A fixed inputDelay (>0) overrides. Measure with the synthetic ping, then quiesce it.
 	int D = s->inputDelay;
+	int measuredRtt = -1;
 	if (D <= 0) {
 		GbaNetLinkPingStart(s->link);
 		double t0 = now_ns();
@@ -149,13 +163,15 @@ static void* together_net_thread(void* arg) {
 				&& now_ns() - t0 < 1.5e9) {
 			struct timespec w = { 0, 10000000 }; nanosleep(&w, NULL);
 		}
-		int rtt = GbaNetLinkRttPct(s->link, 5000); // median ms
+		measuredRtt = GbaNetLinkRttPct(s->link, 5000); // median ms
 		GbaNetLinkPingStop(s->link);
-		if (rtt < 0) rtt = 0;
+		int rtt = measuredRtt < 0 ? 0 : measuredRtt;
 		D = (int) lround(rtt / 16.7) + 1;
 		if (D < 1) D = 1;
 		if (D > 4) D = 4;
 	}
+	atomic_store(&s->rttMs, measuredRtt);
+	atomic_store(&s->delay, D);
 
 	// 3. build the engine now that D is known (localPlayer = our network role).
 	s->eng = gba_together_create(s->romA, s->saveA[0] ? s->saveA : NULL,
@@ -164,8 +180,10 @@ static void* together_net_thread(void* arg) {
 	atomic_store(&s->netState, 1);
 
 	// 4. the input-exchange loop.
+	int64_t lastHashed = -1; // last confirmed frame whose committed hash we sent
 	double next = now_ns();
 	while (atomic_load(&s->running)) {
+		double t0 = now_ns();
 		// ingest the partner's inputs delivered since last frame (contiguous, in order).
 		uint16_t rw;
 		while (GbaNetLinkGetWord(s->link, s->nextRemoteFetch, &rw)) {
@@ -189,10 +207,40 @@ static void* together_net_thread(void* arg) {
 		GbaNetLinkSendWord(s->link, H, keys);
 		GbaNetLinkSetFrame(s->link, H);
 
+		uint32_t conf = gba_together_confirmed_frame(s->eng);
 		atomic_store(&s->headFrame, gba_together_head_frame(s->eng));
-		atomic_store(&s->confirmedFrame, gba_together_confirmed_frame(s->eng));
+		atomic_store(&s->confirmedFrame, conf);
 		atomic_store(&s->rollbacks, gba_together_rollbacks(s->eng));
 		publish_video(s, gba_together_local_video(s->eng));
+
+		// desync tripwire: on a fresh confirmed frame at the cadence, hash our committed
+		// state, send it, and compare against the peer's hash when it lands (§17 oracle).
+		if (conf > 0) {
+			int64_t cf = (int64_t) conf - 1; // newest confirmed frame
+			if (cf > lastHashed && cf % HASH_EVERY == 0) {
+				lastHashed = cf;
+				uint64_t h = gba_together_committed_hash(s->eng);
+				int idx = (int) ((cf / HASH_EVERY) % HASH_RING);
+				s->myHash[idx] = h; s->myHashFrame[idx] = (uint32_t) cf;
+				GbaNetLinkSendHash(s->link, (uint32_t) cf, h);
+			}
+			uint32_t pf, pseq; uint64_t ph;
+			if (GbaNetLinkGetPeerHash(s->link, &pf, &ph, &pseq) && pseq != s->lastPeerHashSeq) {
+				s->lastPeerHashSeq = pseq;
+				int idx = (int) ((pf / HASH_EVERY) % HASH_RING);
+				if (s->myHashFrame[idx] == pf) {
+					atomic_fetch_add(&s->hashChecks, 1);
+					if (s->myHash[idx] != ph) atomic_fetch_add(&s->desyncs, 1);
+				}
+			}
+		}
+
+		// per-frame work timing (for the overlay / headless perf report).
+		uint32_t busyUs = (uint32_t) ((now_ns() - t0) / 1000.0);
+		uint32_t prevWorst = atomic_load(&s->worstFrameUs);
+		if (busyUs > prevWorst) atomic_store(&s->worstFrameUs, busyUs);
+		atomic_fetch_add(&s->sumFrameUs, busyUs);
+		atomic_fetch_add(&s->frameSamples, 1);
 
 		next += FRAME_NS;
 		double slack = next - now_ns();
@@ -261,6 +309,18 @@ GBA_API int gba_together_session_net_state(GbaTogetherSession* s) {
 	return s ? atomic_load(&s->netState) : 3;
 }
 
+// Networked-session observability (−1 / 0 before/without a networked session).
+GBA_API int gba_together_session_rtt_ms(GbaTogetherSession* s) { return s ? atomic_load(&s->rttMs) : -1; }
+GBA_API int gba_together_session_delay(GbaTogetherSession* s) { return s ? atomic_load(&s->delay) : 0; }
+GBA_API uint32_t gba_together_session_worst_us(GbaTogetherSession* s) { return s ? atomic_load(&s->worstFrameUs) : 0; }
+GBA_API uint32_t gba_together_session_avg_us(GbaTogetherSession* s) {
+	if (!s) return 0;
+	uint32_t n = atomic_load(&s->frameSamples);
+	return n ? (uint32_t) (atomic_load(&s->sumFrameUs) / n) : 0;
+}
+GBA_API uint32_t gba_together_session_hash_checks(GbaTogetherSession* s) { return s ? atomic_load(&s->hashChecks) : 0; }
+GBA_API uint32_t gba_together_session_desyncs(GbaTogetherSession* s) { return s ? atomic_load(&s->desyncs) : 0; }
+
 GBA_API void gba_together_session_stop(GbaTogetherSession* s) {
 	if (!s) return;
 	atomic_store(&s->running, false);
@@ -314,6 +374,12 @@ GBA_API GbaTogetherSession* gba_together_session_start_net(const char* romA, con
 	(void) appVersion; (void) name; (void) inputDelay; return NULL;
 }
 GBA_API int gba_together_session_net_state(GbaTogetherSession* s) { (void) s; return 3; }
+GBA_API int gba_together_session_rtt_ms(GbaTogetherSession* s) { (void) s; return -1; }
+GBA_API int gba_together_session_delay(GbaTogetherSession* s) { (void) s; return 0; }
+GBA_API uint32_t gba_together_session_worst_us(GbaTogetherSession* s) { (void) s; return 0; }
+GBA_API uint32_t gba_together_session_avg_us(GbaTogetherSession* s) { (void) s; return 0; }
+GBA_API uint32_t gba_together_session_hash_checks(GbaTogetherSession* s) { (void) s; return 0; }
+GBA_API uint32_t gba_together_session_desyncs(GbaTogetherSession* s) { (void) s; return 0; }
 GBA_API void gba_together_session_stop(GbaTogetherSession* s) { (void) s; }
 GBA_API void gba_together_session_set_keys(GbaTogetherSession* s, uint32_t keys) { (void) s; (void) keys; }
 GBA_API void gba_together_session_feed_remote(GbaTogetherSession* s, uint32_t frame, uint32_t keys) { (void) s; (void) frame; (void) keys; }

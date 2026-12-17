@@ -35,3 +35,18 @@ foreach(tgt together_bench together_p2p)
 		target_link_libraries(${tgt} PRIVATE log)
 	endif()
 endforeach()
+
+# I2.3b: headless driver over the shipping bridge net path — multi-source (bridge + engine +
+# transport), gated on GBA_ENABLE_TOGETHER. Cross-compiled for arm64 + x86-64, run via adb/WSL.
+add_executable(together_bridge_p2p
+	"${CMAKE_CURRENT_SOURCE_DIR}/../test/together_bridge_p2p.c"
+	"${CMAKE_CURRENT_SOURCE_DIR}/../gba_together_bridge.c"
+	"${CMAKE_CURRENT_SOURCE_DIR}/../gba_together.c"
+	"${CMAKE_CURRENT_SOURCE_DIR}/../gba_link_net.c")
+target_include_directories(together_bridge_p2p PRIVATE
+	"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+target_compile_definitions(together_bridge_p2p PRIVATE ${MGBA_DEFINES} USE_PTHREADS GBA_ENABLE_TOGETHER)
+target_link_libraries(together_bridge_p2p PRIVATE mgba)
+if(ANDROID)
+	target_link_libraries(together_bridge_p2p PRIVATE log)
+endif()
