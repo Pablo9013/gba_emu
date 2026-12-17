@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 // Shipping bridge API (gba_together_bridge.c) — declared here so this driver needs no header.
 typedef struct GbaTogetherSession GbaTogetherSession;
@@ -58,18 +59,26 @@ static uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s; 
 int main(int argc, char** argv) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	mLogSetDefaultLogger(&gLog);
-	if (argc < 5) { fprintf(stderr, "usage: %s host|join <ip> <port> <rom> [seconds]\n", argv[0]); return 2; }
+	if (argc < 5) { fprintf(stderr, "usage: %s host|join <ip> <port> <romA> [romB] [seconds]\n", argv[0]); return 2; }
 	bool host = !strcmp(argv[1], "host");
 	const char* ip = argv[2];
 	int port = atoi(argv[3]);
-	const char* rom = argv[4];
-	int seconds = argc >= 6 ? atoi(argv[5]) : 60;
+	const char* romA = argv[4];
+	// Optional romB (so the pair matches an app peer running two different games); if the
+	// next arg is a readable file it's romB, otherwise it's the duration. Default romB=romA.
+	const char* romB = romA;
+	int seconds = 60;
+	if (argc >= 6) {
+		if (access(argv[5], R_OK) == 0) { romB = argv[5]; if (argc >= 7) seconds = atoi(argv[6]); }
+		else seconds = atoi(argv[5]);
+	}
 	int role = host ? 0 : 1;
 
-	printf("=== Together I2.3b bridge P2P (%s) rom=%s %ds ===\n", host ? "host/player0" : "join/player1", rom, seconds);
+	printf("=== Together I2.3b bridge P2P (%s) romA=%s romB=%s %ds ===\n",
+			host ? "host/player0" : "join/player1", romA, romB, seconds);
 
-	// Same two ROMs on both endpoints (both consoles use this ROM) → the pair matches cross-peer.
-	GbaTogetherSession* s = gba_together_session_start_net(rom, NULL, rom, NULL, role,
+	// Both endpoints must run the SAME (romA, romB) pair → consoles match cross-peer.
+	GbaTogetherSession* s = gba_together_session_start_net(romA, NULL, romB, NULL, role,
 			ip, port, APPVER, host ? "bridge-host" : "bridge-join", 0 /* adaptive delay */);
 	if (!s) { fprintf(stderr, "start_net failed (release build? alloc?)\n"); return 2; }
 
