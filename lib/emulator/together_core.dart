@@ -25,6 +25,8 @@ typedef _StartNet = Pointer<_Session> Function(Pointer<Utf8>, Pointer<Utf8>, Poi
     Pointer<Utf8>, int, Pointer<Utf8>, int, int, Pointer<Utf8>, int);
 typedef _IntC = Int32 Function(Pointer<_Session>);
 typedef _Int = int Function(Pointer<_Session>);
+typedef _NameC = Pointer<Utf8> Function(Pointer<_Session>);
+typedef _Name = Pointer<Utf8> Function(Pointer<_Session>);
 typedef _StopC = Void Function(Pointer<_Session>);
 typedef _Stop = void Function(Pointer<_Session>);
 typedef _SetKeysC = Void Function(Pointer<_Session>, Uint32);
@@ -51,7 +53,8 @@ class _Bind {
         rttMs = lib.lookupFunction<_IntC, _Int>('gba_together_session_rtt_ms'),
         delay = lib.lookupFunction<_IntC, _Int>('gba_together_session_delay'),
         desyncs = lib.lookupFunction<_U32C, _U32>('gba_together_session_desyncs'),
-        hashChecks = lib.lookupFunction<_U32C, _U32>('gba_together_session_hash_checks');
+        hashChecks = lib.lookupFunction<_U32C, _U32>('gba_together_session_hash_checks'),
+        partnerName = lib.lookupFunction<_NameC, _Name>('gba_together_session_partner_name');
   final _Start start;
   final _StartNet startNet;
   final _Stop stop;
@@ -60,6 +63,7 @@ class _Bind {
   final _Acquire acquire;
   final _U32 head, confirmed, rollbacks, desyncs, hashChecks;
   final _Int netState, rttMs, delay;
+  final _Name partnerName;
 }
 
 DynamicLibrary _open() =>
@@ -141,12 +145,16 @@ class TogetherSession {
   int get confirmedFrame => _b.confirmed(_h);
   int get rollbacks => _b.rollbacks(_h);
 
-  /// Networked-session state: 0 connecting/handshake, 1 running, 2 rejected, 3 lost/error.
+  /// Networked-session state: 0 connecting/handshake, 1 running, 2 rejected, 3 lost/error,
+  /// 4 ROM mismatch (the partner's copy of game A or B doesn't byte-match this phone's).
   int get netState => _b.netState(_h);
   int get rttMs => _b.rttMs(_h);
   int get delay => _b.delay(_h);
   int get desyncs => _b.desyncs(_h);
   int get hashChecks => _b.hashChecks(_h);
+
+  /// The partner's display name, once connected ("" before then / for a solo session).
+  String get partnerName => _b.partnerName(_h).toDartString();
 
   /// The local console's latest frame as a 240x160 pixel view (zero-copy into native memory;
   /// valid until the next call). Returns null if no frame yet.

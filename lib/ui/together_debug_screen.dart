@@ -22,7 +22,12 @@ import 'wifi_discovery.dart';
 
 // GBA KEYINPUT bit order (matches gba_set_keys).
 const int _kA = 0x001, _kB = 0x002, _kSelect = 0x004, _kStart = 0x008;
-const int _kRight = 0x010, _kLeft = 0x020, _kUp = 0x040, _kDown = 0x080, _kR = 0x100, _kL = 0x200;
+const int _kRight = 0x010,
+    _kLeft = 0x020,
+    _kUp = 0x040,
+    _kDown = 0x080,
+    _kR = 0x100,
+    _kL = 0x200;
 
 // Fixed port for Together debug sessions (distinct, debug-only).
 const int _togetherPort = 47900;
@@ -56,7 +61,8 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
     super.dispose();
   }
 
-  Future<void> _open(TogetherMode mode, {String? host, int port = _togetherPort}) async {
+  Future<void> _open(TogetherMode mode,
+      {String? host, int port = _togetherPort}) async {
     // Host advertises so a joiner can find it; the render screen keeps running while we wait.
     if (mode == TogetherMode.host) {
       await _discovery.advertise(name: 'Together: $_label', port: port);
@@ -64,7 +70,11 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
     if (!mounted) return;
     await Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => TogetherDebugScreen(
-        gameA: widget.gameA, gameB: widget.gameB, mode: mode, host: host, port: port),
+          gameA: widget.gameA,
+          gameB: widget.gameB,
+          mode: mode,
+          host: host,
+          port: port),
     ));
     if (mode == TogetherMode.host) await _discovery.stopAdvertise();
   }
@@ -82,31 +92,42 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
       appBar: AppBar(title: const Text('Together (debug)')),
       body: Padding(
         padding: const EdgeInsets.all(20),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        child:
+            Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           Text(_label, style: const TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 6),
-          const Text('Both phones must pick the SAME two games. Host runs console A '
+          const Text(
+              'Both phones must pick the SAME two games. Host runs console A '
               '(first game); Join runs console B (second game).',
               style: TextStyle(fontSize: 12, color: Colors.grey)),
           const SizedBox(height: 20),
-          FilledButton(onPressed: () => _open(TogetherMode.solo), child: const Text('Solo (this phone only)')),
+          FilledButton(
+              onPressed: () => _open(TogetherMode.solo),
+              child: const Text('Solo (this phone only)')),
           const SizedBox(height: 10),
-          FilledButton(onPressed: () => _open(TogetherMode.host), child: const Text('Host over Wi-Fi')),
+          FilledButton(
+              onPressed: () => _open(TogetherMode.host),
+              child: const Text('Host over Wi-Fi')),
           const SizedBox(height: 10),
-          OutlinedButton(onPressed: _browsing ? null : _startBrowsing,
-              child: Text(_browsing ? 'Searching for hosts…' : 'Join over Wi-Fi')),
+          OutlinedButton(
+              onPressed: _browsing ? null : _startBrowsing,
+              child:
+                  Text(_browsing ? 'Searching for hosts…' : 'Join over Wi-Fi')),
           const SizedBox(height: 12),
           if (_browsing)
             Expanded(
               child: _hosts.isEmpty
-                  ? const Center(child: Text('No hosts yet…', style: TextStyle(color: Colors.grey)))
+                  ? const Center(
+                      child: Text('No hosts yet…',
+                          style: TextStyle(color: Colors.grey)))
                   : ListView(children: [
                       for (final h in _hosts)
                         ListTile(
                           leading: const Icon(Icons.wifi),
                           title: Text(h.name),
                           subtitle: Text('${h.host}:${h.port}'),
-                          onTap: () => _open(TogetherMode.join, host: h.host, port: h.port),
+                          onTap: () => _open(TogetherMode.join,
+                              host: h.host, port: h.port),
                         ),
                     ]),
             ),
@@ -164,22 +185,42 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     switch (widget.mode) {
       case TogetherMode.solo:
         _session = TogetherSession.start(
-          romA: a.rom.path, saveA: saveA, romB: b.rom.path, saveB: saveB,
-          localPlayer: 0, inputDelay: 2, soloIdle: true,
+          romA: a.rom.path,
+          saveA: saveA,
+          romB: b.rom.path,
+          saveB: saveB,
+          localPlayer: 0,
+          inputDelay: 2,
+          soloIdle: true,
         );
       case TogetherMode.host:
         _session = TogetherSession.startNet(
-          romA: a.rom.path, saveA: saveA, romB: b.rom.path, saveB: saveB,
-          role: 0, host: '0.0.0.0', port: widget.port, name: 'host', inputDelay: 0,
+          romA: a.rom.path,
+          saveA: saveA,
+          romB: b.rom.path,
+          saveB: saveB,
+          role: 0,
+          host: '0.0.0.0',
+          port: widget.port,
+          name: 'host',
+          inputDelay: 0,
         );
       case TogetherMode.join:
         _session = TogetherSession.startNet(
-          romA: a.rom.path, saveA: saveA, romB: b.rom.path, saveB: saveB,
-          role: 1, host: widget.host ?? '127.0.0.1', port: widget.port, name: 'join', inputDelay: 0,
+          romA: a.rom.path,
+          saveA: saveA,
+          romB: b.rom.path,
+          saveB: saveB,
+          role: 1,
+          host: widget.host ?? '127.0.0.1',
+          port: widget.port,
+          name: 'join',
+          inputDelay: 0,
         );
     }
     if (_session == null) {
-      _error = 'Together engine unavailable (release build, or ROM load failed).';
+      _error =
+          'Together engine unavailable (release build, or ROM load failed).';
       return;
     }
     _ticker = createTicker(_onTick)..start();
@@ -192,12 +233,15 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     final f = s.acquireFrame();
     if (f != null && f.seq != _lastSeq && !_decoding) {
       _lastSeq = f.seq;
-      final bytes = Uint8List.fromList(
-          f.pixels.buffer.asUint8List(f.pixels.offsetInBytes, f.pixels.lengthInBytes));
+      final bytes = Uint8List.fromList(f.pixels.buffer
+          .asUint8List(f.pixels.offsetInBytes, f.pixels.lengthInBytes));
       _decoding = true;
       ui.decodeImageFromPixels(bytes, 240, 160, ui.PixelFormat.rgba8888, (img) {
         _decoding = false;
-        if (!mounted) { img.dispose(); return; }
+        if (!mounted) {
+          img.dispose();
+          return;
+        }
         _image?.dispose();
         setState(() => _image = img);
       });
@@ -222,13 +266,17 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
       onPointerUp: (_) => _press(bit, false),
       onPointerCancel: (_) => _press(bit, false),
       child: Container(
-        width: size, height: size, margin: const EdgeInsets.all(3),
+        width: size,
+        height: size,
+        margin: const EdgeInsets.all(3),
         decoration: BoxDecoration(
           color: (_keys & bit) != 0 ? Colors.orange : Colors.white24,
           borderRadius: BorderRadius.circular(8),
         ),
         alignment: Alignment.center,
-        child: Text(label, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+        child: Text(label,
+            style: const TextStyle(
+                color: Colors.white, fontWeight: FontWeight.bold)),
       ),
     );
   }
@@ -245,14 +293,20 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   String _netLine(TogetherSession s) {
     switch (s.netState) {
       case 0:
-        return widget.mode == TogetherMode.host ? 'waiting for a peer to join…' : 'connecting…';
+        return widget.mode == TogetherMode.host
+            ? 'waiting for a peer to join…'
+            : 'connecting…';
       case 2:
         return 'rejected (role/version mismatch)';
       case 3:
         return 'disconnected';
+      case 4:
+        return "ROM mismatch — your partner's copy of one of these games doesn't match yours. "
+            'Both phones need the exact same ROM files.';
       default:
-        return 'RTT ${s.rttMs}ms · D=${s.delay} · checks ${s.hashChecks} · '
-            '${s.desyncs == 0 ? "in sync" : "DESYNC ${s.desyncs}"}';
+        final who = s.partnerName;
+        return '${who.isEmpty ? "linked" : "linked with $who"} · RTT ${s.rttMs}ms · D=${s.delay} · '
+            'checks ${s.hashChecks} · ${s.desyncs == 0 ? "in sync" : "DESYNC ${s.desyncs}"}';
     }
   }
 
@@ -260,11 +314,17 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   Widget build(BuildContext context) {
     final s = _session;
     final connecting = _networked && s != null && s.netState == 0;
+    final netErrored = _networked && s != null && s.netState >= 2;
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: AppBar(title: const Text('Together (debug)'), backgroundColor: Colors.black),
+      appBar: AppBar(
+          title: const Text('Together (debug)'), backgroundColor: Colors.black),
       body: _error != null
-          ? Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!, style: const TextStyle(color: Colors.white))))
+          ? Center(
+              child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text(_error!,
+                      style: const TextStyle(color: Colors.white))))
           : Column(children: [
               Expanded(
                 child: Center(
@@ -272,21 +332,37 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
                       ? Column(mainAxisSize: MainAxisSize.min, children: [
                           const CircularProgressIndicator(),
                           const SizedBox(height: 16),
-                          Text(_netLine(s), style: const TextStyle(color: Colors.white70)),
+                          Text(_netLine(s),
+                              style: const TextStyle(color: Colors.white70)),
                         ])
-                      : AspectRatio(
-                          aspectRatio: 240 / 160,
-                          child: _image == null
-                              ? const ColoredBox(color: Colors.black)
-                              : CustomPaint(
-                                  painter: GameScreenPainter(
-                                    image: _image!,
-                                    filter: VideoFilter.sharp,
-                                    intensity: 1.0,
-                                    colorCorrection: false,
-                                  ),
-                                ),
-                        ),
+                      : netErrored
+                          ? Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(Icons.link_off,
+                                        color: Colors.redAccent, size: 40),
+                                    const SizedBox(height: 16),
+                                    Text(_netLine(s),
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                            color: Colors.white70)),
+                                  ]),
+                            )
+                          : AspectRatio(
+                              aspectRatio: 240 / 160,
+                              child: _image == null
+                                  ? const ColoredBox(color: Colors.black)
+                                  : CustomPaint(
+                                      painter: GameScreenPainter(
+                                        image: _image!,
+                                        filter: VideoFilter.sharp,
+                                        intensity: 1.0,
+                                        colorCorrection: false,
+                                      ),
+                                    ),
+                            ),
                 ),
               ),
               Padding(
@@ -297,7 +373,9 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
                   '${_networked && s != null ? "\n${_netLine(s)}" : ""}',
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                      color: (_networked && s != null && s.desyncs > 0) ? Colors.redAccent : Colors.greenAccent,
+                      color: (_networked && s != null && s.desyncs > 0)
+                          ? Colors.redAccent
+                          : Colors.greenAccent,
                       fontSize: 12),
                 ),
               ),
@@ -308,12 +386,19 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
                   children: [
                     Column(children: [
                       _btn('↑', _kUp),
-                      Row(mainAxisSize: MainAxisSize.min, children: [_btn('←', _kLeft), _btn('→', _kRight)]),
+                      Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [_btn('←', _kLeft), _btn('→', _kRight)]),
                       _btn('↓', _kDown),
                     ]),
                     Column(children: [
-                      Row(mainAxisSize: MainAxisSize.min, children: [_btn('L', _kL), _btn('R', _kR)]),
-                      Row(mainAxisSize: MainAxisSize.min, children: [_btn('SEL', _kSelect, size: 44), _btn('STA', _kStart, size: 44)]),
+                      Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [_btn('L', _kL), _btn('R', _kR)]),
+                      Row(mainAxisSize: MainAxisSize.min, children: [
+                        _btn('SEL', _kSelect, size: 44),
+                        _btn('STA', _kStart, size: 44)
+                      ]),
                     ]),
                     Column(children: [
                       _btn('A', _kA),

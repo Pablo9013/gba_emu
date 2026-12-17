@@ -41,6 +41,7 @@ extern uint32_t gba_together_session_worst_us(GbaTogetherSession*);
 extern uint32_t gba_together_session_avg_us(GbaTogetherSession*);
 extern uint32_t gba_together_session_hash_checks(GbaTogetherSession*);
 extern uint32_t gba_together_session_desyncs(GbaTogetherSession*);
+extern const char* gba_together_session_partner_name(GbaTogetherSession*);
 
 #define APPVER 1u
 
@@ -82,15 +83,21 @@ int main(int argc, char** argv) {
 			ip, port, APPVER, host ? "bridge-host" : "bridge-join", 0 /* adaptive delay */);
 	if (!s) { fprintf(stderr, "start_net failed (release build? alloc?)\n"); return 2; }
 
-	// Wait for the handshake + RTT probe + engine warmup (netState: 0->1 running, 2/3 error).
+	// Wait for the handshake + ROM-match check + RTT probe + engine warmup
+	// (netState: 0 connecting -> 1 running, 2 rejected, 3 lost, 4 ROM mismatch).
 	double t0 = now_ms();
 	int st = 0;
 	while ((st = gba_together_session_net_state(s)) == 0) {
 		if (now_ms() - t0 > 20000) { fprintf(stderr, "timed out waiting for the peer\n"); gba_together_session_stop(s); return 2; }
 		sleep_ms(20);
 	}
-	if (st != 1) { fprintf(stderr, "session not running (state=%d: rejected/lost)\n", st); gba_together_session_stop(s); return 2; }
-	printf("    connected: RTT %d ms, input delay D=%d\n", gba_together_session_rtt_ms(s), gba_together_session_delay(s));
+	if (st != 1) {
+		static const char* why[] = { "connecting", "running", "rejected (role/version)", "lost", "ROM MISMATCH" };
+		fprintf(stderr, "session not running (state=%d: %s)\n", st, st >= 0 && st <= 4 ? why[st] : "?");
+		gba_together_session_stop(s); return 2;
+	}
+	printf("    connected to \"%s\": RTT %d ms, input delay D=%d\n",
+			gba_together_session_partner_name(s), gba_together_session_rtt_ms(s), gba_together_session_delay(s));
 
 	// Run: churn local inputs (role-seeded, so the two streams differ → mispredicts) and let
 	// the bridge drive. Sample head at the ends for sustained fps.

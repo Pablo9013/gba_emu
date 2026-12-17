@@ -19,6 +19,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -56,7 +57,9 @@ typedef struct GbaTogetherSession {
 	int role, port, inputDelay;  // role = localPlayer (host 0 / guest 1); inputDelay<=0 => adaptive
 	uint32_t appVersion;
 	uint32_t nextRemoteFetch;    // next remote frame to pull from the word channel
-	_Atomic int netState;        // 0 connecting/handshake, 1 running, 2 rejected, 3 lost/error
+	_Atomic int netState;        // 0 connecting, 1 running, 2 rejected, 3 lost/error, 4 ROM mismatch
+	uint64_t romHashA, romHashB; // this peer's ROM identity, exchanged + compared at connect (§17)
+	char partnerDisplay[128];    // partner's HELLO display name (hash suffix stripped), once known
 
 	// observability for the networked session (read by Dart overlay / headless test).
 	_Atomic int rttMs;           // RTT measured at setup (−1 if none)
@@ -76,6 +79,37 @@ static char* dup_str(const char* s) {
 	char* d = malloc(n);
 	if (d) memcpy(d, s, n);
 	return d;
+}
+
+// Whole-file FNV-1a (ROM identity for the §17 "I have A; do you have B?" match check).
+// Run once synchronously before the HELLO goes out (same cost class as the existing
+// synchronous engine warmup in the solo start path — not on the per-frame hot path).
+static uint64_t hash_file(const char* path) {
+	if (!path || !path[0]) return 0;
+	FILE* f = fopen(path, "rb");
+	if (!f) return 0;
+	uint64_t h = 1469598103934665603ULL;
+	uint8_t buf[65536];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+		for (size_t i = 0; i < n; ++i) { h ^= buf[i]; h *= 1099511628211ULL; }
+	}
+	fclose(f);
+	return h;
+}
+
+// Writes `which` console's battery save (if any) to `path`. Best-effort: a write failure
+// just means the save isn't persisted this session (no transport to retry against).
+static void writeback_save(GbaTogether* eng, int which, const char* path) {
+	if (!eng || !path || !path[0]) return;
+	uint8_t* buf = malloc(0x20000); // 128KB covers every GBA save type (SRAM/Flash/EEPROM)
+	if (!buf) return;
+	size_t n = gba_together_console_save(eng, which, buf, 0x20000);
+	if (n > 0) {
+		FILE* f = fopen(path, "wb");
+		if (f) { fwrite(buf, 1, n, f); fclose(f); }
+	}
+	free(buf);
 }
 
 static double now_ns(void) {
@@ -150,6 +184,30 @@ static void* together_net_thread(void* arg) {
 		if (st == GBA_NET_REJECTED) { atomic_store(&s->netState, 2); return NULL; }
 		if (st == GBA_NET_LOST) { atomic_store(&s->netState, 3); return NULL; }
 		struct timespec w = { 0, 10000000 }; nanosleep(&w, NULL); // 10ms
+	}
+
+	// 1.5. ROM-match check (§17: "I have A; do you have B?"): the partner's HELLO name
+	// carries its own romHashA/romHashB (set in start_net below). Compare before building
+	// anything — a hash mismatch means the two phones would simulate different game data
+	// and silently diverge, so refuse clearly instead.
+	{
+		char buf[300];
+		strncpy(buf, GbaNetLinkPartner(s->link), sizeof(buf) - 1);
+		buf[sizeof(buf) - 1] = 0;
+		char* sep1 = strchr(buf, '\x1f');
+		char* sep2 = sep1 ? strchr(sep1 + 1, '\x1f') : NULL;
+		if (sep1 && sep2) {
+			*sep1 = 0; *sep2 = 0;
+			uint64_t peerA = strtoull(sep1 + 1, NULL, 16);
+			uint64_t peerB = strtoull(sep2 + 1, NULL, 16);
+			strncpy(s->partnerDisplay, buf, sizeof(s->partnerDisplay) - 1);
+			if (peerA != s->romHashA || peerB != s->romHashB) {
+				atomic_store(&s->netState, 4); // ROM mismatch
+				return NULL;
+			}
+		} else {
+			strncpy(s->partnerDisplay, buf, sizeof(s->partnerDisplay) - 1); // unexpected format: no check
+		}
 	}
 
 	// 2. adaptive input delay from measured RTT (§17): D ≈ clamp(round(RTT/16.7)+1, 1, 4).
@@ -257,6 +315,8 @@ GBA_API GbaTogetherSession* gba_together_session_start(const char* romA, const c
 	s->eng = gba_together_create(romA, saveA, romB, saveB, localPlayer, inputDelay);
 	if (!s->eng) { free(s); return NULL; }
 	s->soloIdle = soloIdle != 0;
+	// kept only for the save write-back at stop() — solo mode owns both consoles locally.
+	s->saveA = dup_str(saveA); s->saveB = dup_str(saveB);
 	s->bufBack = 0; s->bufReady = 1; s->bufFront = 2;
 	pthread_mutex_init(&s->videoMtx, NULL);
 	pthread_mutex_init(&s->rqMtx, NULL);
@@ -287,7 +347,14 @@ GBA_API GbaTogetherSession* gba_together_session_start_net(const char* romA, con
 	pthread_mutex_init(&s->videoMtx, NULL);
 	pthread_mutex_init(&s->rqMtx, NULL);
 	atomic_store(&s->netState, 0);
-	s->link = GbaNetLinkStart((enum GbaNetRole) role, s->host, port, appVersion, s->name);
+	// ROM identity, piggybacked on the HELLO name (display name + two hex hashes, \x1f-joined)
+	// so the net thread can do the §17 ROM-match check as soon as the handshake lands.
+	s->romHashA = hash_file(s->romA);
+	s->romHashB = hash_file(s->romB);
+	char hello[300];
+	snprintf(hello, sizeof(hello), "%.200s\x1f%016llx\x1f%016llx", s->name,
+			(unsigned long long) s->romHashA, (unsigned long long) s->romHashB);
+	s->link = GbaNetLinkStart((enum GbaNetRole) role, s->host, port, appVersion, hello);
 	if (!s->link) {
 		pthread_mutex_destroy(&s->videoMtx); pthread_mutex_destroy(&s->rqMtx);
 		free(s->romA); free(s->saveA); free(s->romB); free(s->saveB); free(s->host); free(s->name);
@@ -321,11 +388,26 @@ GBA_API uint32_t gba_together_session_avg_us(GbaTogetherSession* s) {
 GBA_API uint32_t gba_together_session_hash_checks(GbaTogetherSession* s) { return s ? atomic_load(&s->hashChecks) : 0; }
 GBA_API uint32_t gba_together_session_desyncs(GbaTogetherSession* s) { return s ? atomic_load(&s->desyncs) : 0; }
 
+// Partner's HELLO display name (hash suffix stripped), once the handshake + ROM-match check
+// land; "" before then / for a solo session.
+GBA_API const char* gba_together_session_partner_name(GbaTogetherSession* s) {
+	return s ? s->partnerDisplay : "";
+}
+
 GBA_API void gba_together_session_stop(GbaTogetherSession* s) {
 	if (!s) return;
 	atomic_store(&s->running, false);
 	if (s->link) GbaNetLinkAbortWaits(s->link); // unblock a thread parked in the transport
-	pthread_join(s->thread, NULL);
+	pthread_join(s->thread, NULL); // engine thread has fully stopped past this point
+	// Per-console save write-back (§17): networked — only OUR local console is ours to keep
+	// (the remote console's canonical save lives on the other phone); solo — this phone owns
+	// both. Safe here (not before): the engine thread that was mutating the cores has joined.
+	if (s->link) {
+		writeback_save(s->eng, s->role, s->role == 0 ? s->saveA : s->saveB);
+	} else if (s->eng) {
+		writeback_save(s->eng, 0, s->saveA);
+		writeback_save(s->eng, 1, s->saveB);
+	}
 	if (s->link) GbaNetLinkStop(s->link);
 	gba_together_destroy(s->eng);
 	pthread_mutex_destroy(&s->videoMtx);
@@ -380,6 +462,7 @@ GBA_API uint32_t gba_together_session_worst_us(GbaTogetherSession* s) { (void) s
 GBA_API uint32_t gba_together_session_avg_us(GbaTogetherSession* s) { (void) s; return 0; }
 GBA_API uint32_t gba_together_session_hash_checks(GbaTogetherSession* s) { (void) s; return 0; }
 GBA_API uint32_t gba_together_session_desyncs(GbaTogetherSession* s) { (void) s; return 0; }
+GBA_API const char* gba_together_session_partner_name(GbaTogetherSession* s) { (void) s; return ""; }
 GBA_API void gba_together_session_stop(GbaTogetherSession* s) { (void) s; }
 GBA_API void gba_together_session_set_keys(GbaTogetherSession* s, uint32_t keys) { (void) s; (void) keys; }
 GBA_API void gba_together_session_feed_remote(GbaTogetherSession* s, uint32_t frame, uint32_t keys) { (void) s; (void) frame; (void) keys; }
