@@ -240,5 +240,17 @@ if(GBA_BRIDGE_TESTS)
 		# from libgbabridge); no mGBA dependency.
 		add_executable(bt_transport_test test/bt_transport_test.c gba_link_net.c)
 		target_link_libraries(bt_transport_test PRIVATE Threads::Threads)
+		# I2.3: the Together engine driven over the REAL Wi-Fi transport (GbaNetLink).
+		# Compiles both the engine and the transport directly (the transport's symbols
+		# aren't exported from libgbabridge). Sockets => POSIX only.
+		add_executable(together_net_engine_test test/together_net_engine_test.c gba_together.c gba_link_net.c)
+		target_include_directories(together_net_engine_test PRIVATE
+			"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+		target_compile_definitions(together_net_engine_test PRIVATE ${MGBA_DEFINES})
+		target_compile_definitions(together_net_engine_test PRIVATE USE_PTHREADS)
+		if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+			target_compile_definitions(together_net_engine_test PRIVATE _GNU_SOURCE)
+		endif()
+		target_link_libraries(together_net_engine_test PRIVATE mgba Threads::Threads)
 	endif()
 endif()

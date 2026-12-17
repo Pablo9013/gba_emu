@@ -13,7 +13,9 @@
 #ifdef GBA_ENABLE_TOGETHER
 
 #include "gba_together.h"
+#include "gba_link_net.h" // reuse the v2.0 Wi-Fi transport for the input stream (§17)
 
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -45,11 +47,38 @@ typedef struct GbaTogetherSession {
 
 	_Atomic uint32_t headFrame, confirmedFrame, rollbacks;
 	bool soloIdle; // one-phone debug: auto-feed idle remote input so it never stalls
+
+	// --- networked session (I2.3): inputs over the real Wi-Fi transport --------
+	GbaNetLink* link;            // NULL => solo; else the input stream runs over this
+	char *romA, *saveA, *romB, *saveB, *host, *name; // owned copies (engine built on the thread)
+	int role, port, inputDelay;  // role = localPlayer (host 0 / guest 1); inputDelay<=0 => adaptive
+	uint32_t appVersion;
+	uint32_t nextRemoteFetch;    // next remote frame to pull from the word channel
+	_Atomic int netState;        // 0 connecting/handshake, 1 running, 2 rejected, 3 lost/error
 } GbaTogetherSession;
+
+static char* dup_str(const char* s) {
+	if (!s) s = "";
+	size_t n = strlen(s) + 1;
+	char* d = malloc(n);
+	if (d) memcpy(d, s, n);
+	return d;
+}
 
 static double now_ns(void) {
 	struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (double) ts.tv_sec * 1e9 + (double) ts.tv_nsec;
+}
+
+// Publish the local console's latest frame into the triple buffer (shared by the
+// solo and networked threads; same handoff as gba_acquire_frame).
+static void publish_video(GbaTogetherSession* s, const uint32_t* v) {
+	if (!v) return;
+	memcpy(s->video[s->bufBack], v, sizeof(uint32_t) * PIXEL_COUNT);
+	pthread_mutex_lock(&s->videoMtx);
+	int tmp = s->bufBack; s->bufBack = s->bufReady; s->bufReady = tmp;
+	s->bufHasNew = true; s->bufSeq++;
+	pthread_mutex_unlock(&s->videoMtx);
 }
 
 static void* together_thread(void* arg) {
@@ -82,20 +111,93 @@ static void* together_thread(void* arg) {
 		atomic_store(&s->rollbacks, gba_together_rollbacks(s->eng));
 
 		// publish the local console's latest frame.
-		const uint32_t* v = gba_together_local_video(s->eng);
-		if (v) {
-			memcpy(s->video[s->bufBack], v, sizeof(uint32_t) * PIXEL_COUNT);
-			pthread_mutex_lock(&s->videoMtx);
-			int tmp = s->bufBack; s->bufBack = s->bufReady; s->bufReady = tmp;
-			s->bufHasNew = true; s->bufSeq++;
-			pthread_mutex_unlock(&s->videoMtx);
-		}
+		publish_video(s, gba_together_local_video(s->eng));
 
 		// pace to 59.7 fps.
 		next += FRAME_NS;
 		double slack = next - now_ns();
 		if (slack > 0) { struct timespec w = { 0, (long) slack }; nanosleep(&w, NULL); }
 		else { next = now_ns(); } // fell behind; resync
+	}
+	return NULL;
+}
+
+// Networked thread (I2.3): run the engine driven by inputs exchanged over the real
+// Wi-Fi transport (GbaNetLink word channel). Waits for the handshake, measures RTT for
+// the adaptive input delay, builds the engine, then each frame: ingest the partner's
+// inputs, step, and publish OUR input for the just-simulated frame exactly once.
+static void* together_net_thread(void* arg) {
+	GbaTogetherSession* s = arg;
+
+	// 1. wait for the HELLO handshake to complete (or fail).
+	for (;;) {
+		if (!atomic_load(&s->running)) return NULL;
+		enum GbaNetState st = GbaNetLinkState(s->link);
+		if (st == GBA_NET_READY) break;
+		if (st == GBA_NET_REJECTED) { atomic_store(&s->netState, 2); return NULL; }
+		if (st == GBA_NET_LOST) { atomic_store(&s->netState, 3); return NULL; }
+		struct timespec w = { 0, 10000000 }; nanosleep(&w, NULL); // 10ms
+	}
+
+	// 2. adaptive input delay from measured RTT (§17): D ≈ clamp(round(RTT/16.7)+1, 1, 4).
+	//    A fixed inputDelay (>0) overrides. Measure with the synthetic ping, then quiesce it.
+	int D = s->inputDelay;
+	if (D <= 0) {
+		GbaNetLinkPingStart(s->link);
+		double t0 = now_ns();
+		while (atomic_load(&s->running) && GbaNetLinkPingCount(s->link) < 8
+				&& now_ns() - t0 < 1.5e9) {
+			struct timespec w = { 0, 10000000 }; nanosleep(&w, NULL);
+		}
+		int rtt = GbaNetLinkRttPct(s->link, 5000); // median ms
+		GbaNetLinkPingStop(s->link);
+		if (rtt < 0) rtt = 0;
+		D = (int) lround(rtt / 16.7) + 1;
+		if (D < 1) D = 1;
+		if (D > 4) D = 4;
+	}
+
+	// 3. build the engine now that D is known (localPlayer = our network role).
+	s->eng = gba_together_create(s->romA, s->saveA[0] ? s->saveA : NULL,
+			s->romB, s->saveB[0] ? s->saveB : NULL, s->role, D);
+	if (!s->eng) { atomic_store(&s->netState, 3); return NULL; }
+	atomic_store(&s->netState, 1);
+
+	// 4. the input-exchange loop.
+	double next = now_ns();
+	while (atomic_load(&s->running)) {
+		// ingest the partner's inputs delivered since last frame (contiguous, in order).
+		uint16_t rw;
+		while (GbaNetLinkGetWord(s->link, s->nextRemoteFetch, &rw)) {
+			gba_together_add_remote_input(s->eng, s->nextRemoteFetch, rw);
+			s->nextRemoteFetch++;
+		}
+		enum GbaNetState st = GbaNetLinkState(s->link);
+		if (st == GBA_NET_LOST || st == GBA_NET_REJECTED) { atomic_store(&s->netState, 3); break; }
+
+		uint16_t keys = (uint16_t) atomic_load(&s->localKeys);
+		uint32_t H = gba_together_head_frame(s->eng);
+		int r = gba_together_step(s->eng, keys);
+		if (r < 0) {
+			// stalled: our speculation is bounded ahead of the partner; wait briefly.
+			struct timespec w = { 0, 1000000 }; nanosleep(&w, NULL);
+			next = now_ns();
+			continue;
+		}
+		// publish OUR input for the frame we just committed — exactly once, with the keys
+		// actually used (a stalled step is a no-op, so this never double-sends a frame).
+		GbaNetLinkSendWord(s->link, H, keys);
+		GbaNetLinkSetFrame(s->link, H);
+
+		atomic_store(&s->headFrame, gba_together_head_frame(s->eng));
+		atomic_store(&s->confirmedFrame, gba_together_confirmed_frame(s->eng));
+		atomic_store(&s->rollbacks, gba_together_rollbacks(s->eng));
+		publish_video(s, gba_together_local_video(s->eng));
+
+		next += FRAME_NS;
+		double slack = next - now_ns();
+		if (slack > 0) { struct timespec w = { 0, (long) slack }; nanosleep(&w, NULL); }
+		else { next = now_ns(); }
 	}
 	return NULL;
 }
@@ -111,19 +213,64 @@ GBA_API GbaTogetherSession* gba_together_session_start(const char* romA, const c
 	pthread_mutex_init(&s->videoMtx, NULL);
 	pthread_mutex_init(&s->rqMtx, NULL);
 	atomic_store(&s->running, true);
+	atomic_store(&s->netState, 1); // solo: no transport to wait on
 	if (pthread_create(&s->thread, NULL, together_thread, s) != 0) {
 		gba_together_destroy(s->eng); free(s); return NULL;
 	}
 	return s;
 }
 
+// Networked session (I2.3): host (role 0) or guest (role 1) exchange per-frame inputs
+// over the Wi-Fi transport. The engine is built on the thread once the handshake lands
+// and RTT is known (adaptive delay); `host` is the peer address for a guest (ignored by a
+// host, which binds). inputDelay<=0 => adaptive. Path strings are copied (engine is
+// deferred). Returns NULL only on an immediate allocation/thread-spawn failure.
+GBA_API GbaTogetherSession* gba_together_session_start_net(const char* romA, const char* saveA,
+		const char* romB, const char* saveB, int role, const char* host, int port,
+		uint32_t appVersion, const char* name, int inputDelay) {
+	if (role < 0 || role > 1) return NULL;
+	GbaTogetherSession* s = calloc(1, sizeof(*s));
+	if (!s) return NULL;
+	s->role = role; s->port = port; s->appVersion = appVersion; s->inputDelay = inputDelay;
+	s->romA = dup_str(romA); s->saveA = dup_str(saveA);
+	s->romB = dup_str(romB); s->saveB = dup_str(saveB);
+	s->host = dup_str(host); s->name = dup_str(name);
+	s->bufBack = 0; s->bufReady = 1; s->bufFront = 2;
+	pthread_mutex_init(&s->videoMtx, NULL);
+	pthread_mutex_init(&s->rqMtx, NULL);
+	atomic_store(&s->netState, 0);
+	s->link = GbaNetLinkStart((enum GbaNetRole) role, s->host, port, appVersion, s->name);
+	if (!s->link) {
+		pthread_mutex_destroy(&s->videoMtx); pthread_mutex_destroy(&s->rqMtx);
+		free(s->romA); free(s->saveA); free(s->romB); free(s->saveB); free(s->host); free(s->name);
+		free(s); return NULL;
+	}
+	atomic_store(&s->running, true);
+	if (pthread_create(&s->thread, NULL, together_net_thread, s) != 0) {
+		GbaNetLinkStop(s->link);
+		pthread_mutex_destroy(&s->videoMtx); pthread_mutex_destroy(&s->rqMtx);
+		free(s->romA); free(s->saveA); free(s->romB); free(s->saveB); free(s->host); free(s->name);
+		free(s); return NULL;
+	}
+	return s;
+}
+
+// Connection/engine state of a networked session: 0 connecting/handshake, 1 running,
+// 2 rejected (role/version), 3 lost/error. Always 1 for a solo session once started.
+GBA_API int gba_together_session_net_state(GbaTogetherSession* s) {
+	return s ? atomic_load(&s->netState) : 3;
+}
+
 GBA_API void gba_together_session_stop(GbaTogetherSession* s) {
 	if (!s) return;
 	atomic_store(&s->running, false);
+	if (s->link) GbaNetLinkAbortWaits(s->link); // unblock a thread parked in the transport
 	pthread_join(s->thread, NULL);
+	if (s->link) GbaNetLinkStop(s->link);
 	gba_together_destroy(s->eng);
 	pthread_mutex_destroy(&s->videoMtx);
 	pthread_mutex_destroy(&s->rqMtx);
+	free(s->romA); free(s->saveA); free(s->romB); free(s->saveB); free(s->host); free(s->name);
 	free(s);
 }
 
@@ -160,6 +307,13 @@ GBA_API GbaTogetherSession* gba_together_session_start(const char* romA, const c
 		const char* romB, const char* saveB, int localPlayer, int inputDelay, int soloIdle) {
 	(void) romA; (void) saveA; (void) romB; (void) saveB; (void) localPlayer; (void) inputDelay; (void) soloIdle; return NULL;
 }
+GBA_API GbaTogetherSession* gba_together_session_start_net(const char* romA, const char* saveA,
+		const char* romB, const char* saveB, int role, const char* host, int port,
+		uint32_t appVersion, const char* name, int inputDelay) {
+	(void) romA; (void) saveA; (void) romB; (void) saveB; (void) role; (void) host; (void) port;
+	(void) appVersion; (void) name; (void) inputDelay; return NULL;
+}
+GBA_API int gba_together_session_net_state(GbaTogetherSession* s) { (void) s; return 3; }
 GBA_API void gba_together_session_stop(GbaTogetherSession* s) { (void) s; }
 GBA_API void gba_together_session_set_keys(GbaTogetherSession* s, uint32_t keys) { (void) s; (void) keys; }
 GBA_API void gba_together_session_feed_remote(GbaTogetherSession* s, uint32_t frame, uint32_t keys) { (void) s; (void) frame; (void) keys; }

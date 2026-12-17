@@ -960,6 +960,14 @@ void GbaNetLinkAbortWaits(GbaNetLink* link) {
 	pthread_mutex_unlock(&link->mtx);
 }
 
+void GbaNetLinkPingStop(GbaNetLink* link) {
+	// Clear ping mode: the host's ACK handler won't fire the next ping and the
+	// guest won't echo further TRANSFERs. Any message already in flight is
+	// harmless (a stray ACK falls through to the unused ack path; a stray
+	// TRANSFER lands in the unused inbox).
+	atomic_store(&link->pingMode, false);
+}
+
 void GbaNetLinkPingStart(GbaNetLink* link) {
 	if (atomic_exchange(&link->pingMode, true)) {
 		return; // already pinging
