@@ -1687,6 +1687,16 @@ I1 (§16) validated the approach on real hardware. I2 builds it into the app. Ru
   (2 savestate loads every 30 frames) + rollback coincidence — a tuning knob for I2.4/I2.5
   (lower cadence / off the hot path); clean engine cost is ~3.7 ms (§16.7).
 - **I2.4** — "Link together" UI: transport choice, discovery, ROM-match check, per-console
-  save write-back.
+  save write-back. ← **Core DONE (2026-12-17):** ROM-match check — the HELLO name piggybacks
+  a whole-file hash of both ROMs; the net thread compares before building the engine, failing
+  clearly (`netState=4`) instead of silently diverging on mismatched copies. Per-console save
+  write-back — `gba_together_session_stop` writes the LOCAL console's battery save back to its
+  file once the engine thread has joined (networked: only the local player's own console;
+  solo: both). Verified on WSL loopback: correct-size FireRed/LeafGreen saves written, ROM
+  mismatch caught cleanly on both ends (no crash, engine never built), normal bit-identity
+  unaffected. Transport choice = Wi-Fi only (Together isn't wired to Bluetooth yet); discovery
+  reuses the existing NSD `TogetherLauncher` (Host/Join) from I2.3b. **Still debug-gated**, not
+  promoted to a non-debug menu entry — that promotion is a deliberate ship-time decision, not
+  done here.
 - **I2.5** — audio + polish + on-device two-phone **completed trade**, each side keeping its
   save.
