@@ -18,6 +18,7 @@ import 'package:flutter/scheduler.dart';
 
 import '../emulator/game_library.dart';
 import '../emulator/together_core.dart';
+import '../emulator/together_save_sync.dart';
 import 'video.dart';
 import 'wifi_discovery.dart';
 
@@ -196,6 +197,7 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   int _lastSeq = -1;
   int _keys = 0;
   String? _error;
+  bool _syncingSaves = false;
 
   // fps meter
   int _frames = 0;
@@ -207,51 +209,93 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   @override
   void initState() {
     super.initState();
-    final a = widget.gameA, b = widget.gameB;
-    final saveA = a.save.existsSync() ? a.save.path : null;
-    final saveB = b.save.existsSync() ? b.save.path : null;
-    switch (widget.mode) {
-      case TogetherMode.solo:
-        _session = TogetherSession.start(
-          romA: a.rom.path,
-          saveA: saveA,
-          romB: b.rom.path,
-          saveB: saveB,
-          localPlayer: 0,
-          inputDelay: 2,
-          soloIdle: true,
-        );
-      case TogetherMode.host:
-        _session = TogetherSession.startNet(
-          romA: a.rom.path,
-          saveA: saveA,
-          romB: b.rom.path,
-          saveB: saveB,
-          role: 0,
-          host: '0.0.0.0',
-          port: widget.port,
-          name: 'host',
-          inputDelay: 0,
-        );
-      case TogetherMode.join:
-        _session = TogetherSession.startNet(
-          romA: a.rom.path,
-          saveA: saveA,
-          romB: b.rom.path,
-          saveB: saveB,
-          role: 1,
-          host: widget.host ?? '127.0.0.1',
-          port: widget.port,
-          name: 'join',
-          inputDelay: 0,
-        );
+    if (widget.mode == TogetherMode.solo) {
+      _startSolo();
+    } else {
+      // Networked: sync each console's CURRENT save with the partner BEFORE the engine
+      // starts. Together replicate-simulates BOTH consoles on both devices, so mismatched
+      // starting save data for either console is a real desync source the I2.4 ROM-match
+      // check can't catch (that only hashes the immutable ROM file). See
+      // together_save_sync.dart / docs §17 I2.5 (found on a real two-device run).
+      setState(() => _syncingSaves = true);
+      _syncThenStartNet();
     }
+  }
+
+  void _startSolo() {
+    final a = widget.gameA, b = widget.gameB;
+    _session = TogetherSession.start(
+      romA: a.rom.path,
+      saveA: a.save.existsSync() ? a.save.path : null,
+      romB: b.rom.path,
+      saveB: b.save.existsSync() ? b.save.path : null,
+      localPlayer: 0,
+      inputDelay: 2,
+      soloIdle: true,
+    );
     if (_session == null) {
       _error =
           'Together engine unavailable (release build, or ROM load failed).';
       return;
     }
     _ticker = createTicker(_onTick)..start();
+  }
+
+  Future<void> _syncThenStartNet() async {
+    final a = widget.gameA, b = widget.gameB;
+    try {
+      if (widget.mode == TogetherMode.host) {
+        await hostExchangeSaves(
+            port: widget.port + 1, saveA: a.save, saveB: b.save);
+      } else {
+        await joinExchangeSaves(
+            host: widget.host ?? '127.0.0.1',
+            port: widget.port + 1,
+            saveA: a.save,
+            saveB: b.save);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _syncingSaves = false;
+        _error = 'Could not sync saves with the partner before starting: $e';
+      });
+      return;
+    }
+    if (!mounted) return;
+    // Re-read the save paths now — the exchange above may have just overwritten one of them
+    // with the partner's current save, so both devices start this console from the same state.
+    final saveA = a.save.existsSync() ? a.save.path : null;
+    final saveB = b.save.existsSync() ? b.save.path : null;
+    _session = widget.mode == TogetherMode.host
+        ? TogetherSession.startNet(
+            romA: a.rom.path,
+            saveA: saveA,
+            romB: b.rom.path,
+            saveB: saveB,
+            role: 0,
+            host: '0.0.0.0',
+            port: widget.port,
+            name: 'host',
+            inputDelay: 0)
+        : TogetherSession.startNet(
+            romA: a.rom.path,
+            saveA: saveA,
+            romB: b.rom.path,
+            saveB: saveB,
+            role: 1,
+            host: widget.host ?? '127.0.0.1',
+            port: widget.port,
+            name: 'join',
+            inputDelay: 0);
+    setState(() {
+      _syncingSaves = false;
+      if (_session == null) {
+        _error =
+            'Together engine unavailable (release build, or ROM load failed).';
+      }
+    });
+    if (_session != null) _ticker = createTicker(_onTick)..start();
   }
 
   void _onTick(Duration now) {
@@ -353,89 +397,100 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
                   padding: const EdgeInsets.all(24),
                   child: Text(_error!,
                       style: const TextStyle(color: Colors.white))))
-          : Column(children: [
-              Expanded(
-                child: Center(
-                  child: connecting
-                      ? Column(mainAxisSize: MainAxisSize.min, children: [
-                          const CircularProgressIndicator(),
-                          const SizedBox(height: 16),
-                          Text(_netLine(s),
-                              style: const TextStyle(color: Colors.white70)),
-                        ])
-                      : netErrored
-                          ? Padding(
-                              padding: const EdgeInsets.all(24),
-                              child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    const Icon(Icons.link_off,
-                                        color: Colors.redAccent, size: 40),
-                                    const SizedBox(height: 16),
-                                    Text(_netLine(s),
-                                        textAlign: TextAlign.center,
-                                        style: const TextStyle(
-                                            color: Colors.white70)),
-                                  ]),
-                            )
-                          : AspectRatio(
-                              aspectRatio: 240 / 160,
-                              child: _image == null
-                                  ? const ColoredBox(color: Colors.black)
-                                  : CustomPaint(
-                                      painter: GameScreenPainter(
-                                        image: _image!,
-                                        filter: VideoFilter.sharp,
-                                        intensity: 1.0,
-                                        colorCorrection: false,
-                                      ),
-                                    ),
-                            ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.all(6),
-                child: Text(
-                  'head ${s?.headFrame ?? 0} · confirmed ${s?.confirmedFrame ?? 0} · '
-                  'rollbacks ${s?.rollbacks ?? 0} · ui ${_fps.toStringAsFixed(0)} fps'
-                  '${_networked && s != null ? "\n${_netLine(s)}" : ""}',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                      color: (_networked && s != null && s.desyncs > 0)
-                          ? Colors.redAccent
-                          : Colors.greenAccent,
-                      fontSize: 12),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(bottom: 16),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    Column(children: [
-                      _btn('↑', _kUp),
-                      Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [_btn('←', _kLeft), _btn('→', _kRight)]),
-                      _btn('↓', _kDown),
-                    ]),
-                    Column(children: [
-                      Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [_btn('L', _kL), _btn('R', _kR)]),
-                      Row(mainAxisSize: MainAxisSize.min, children: [
-                        _btn('SEL', _kSelect, size: 44),
-                        _btn('STA', _kStart, size: 44)
-                      ]),
-                    ]),
-                    Column(children: [
-                      _btn('A', _kA),
-                      _btn('B', _kB),
-                    ]),
-                  ],
-                ),
-              ),
-            ]),
+          : _syncingSaves
+              ? const Center(
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    CircularProgressIndicator(),
+                    SizedBox(height: 16),
+                    Text('syncing saves with partner…',
+                        style: TextStyle(color: Colors.white70)),
+                  ]),
+                )
+              : Column(children: [
+                  Expanded(
+                    child: Center(
+                      child: connecting
+                          ? Column(mainAxisSize: MainAxisSize.min, children: [
+                              const CircularProgressIndicator(),
+                              const SizedBox(height: 16),
+                              Text(_netLine(s),
+                                  style:
+                                      const TextStyle(color: Colors.white70)),
+                            ])
+                          : netErrored
+                              ? Padding(
+                                  padding: const EdgeInsets.all(24),
+                                  child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const Icon(Icons.link_off,
+                                            color: Colors.redAccent, size: 40),
+                                        const SizedBox(height: 16),
+                                        Text(_netLine(s),
+                                            textAlign: TextAlign.center,
+                                            style: const TextStyle(
+                                                color: Colors.white70)),
+                                      ]),
+                                )
+                              : AspectRatio(
+                                  aspectRatio: 240 / 160,
+                                  child: _image == null
+                                      ? const ColoredBox(color: Colors.black)
+                                      : CustomPaint(
+                                          painter: GameScreenPainter(
+                                            image: _image!,
+                                            filter: VideoFilter.sharp,
+                                            intensity: 1.0,
+                                            colorCorrection: false,
+                                          ),
+                                        ),
+                                ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(6),
+                    child: Text(
+                      'head ${s?.headFrame ?? 0} · confirmed ${s?.confirmedFrame ?? 0} · '
+                      'rollbacks ${s?.rollbacks ?? 0} · ui ${_fps.toStringAsFixed(0)} fps'
+                      '${_networked && s != null ? "\n${_netLine(s)}" : ""}',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          color: (_networked && s != null && s.desyncs > 0)
+                              ? Colors.redAccent
+                              : Colors.greenAccent,
+                          fontSize: 12),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 16),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        Column(children: [
+                          _btn('↑', _kUp),
+                          Row(mainAxisSize: MainAxisSize.min, children: [
+                            _btn('←', _kLeft),
+                            _btn('→', _kRight)
+                          ]),
+                          _btn('↓', _kDown),
+                        ]),
+                        Column(children: [
+                          Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [_btn('L', _kL), _btn('R', _kR)]),
+                          Row(mainAxisSize: MainAxisSize.min, children: [
+                            _btn('SEL', _kSelect, size: 44),
+                            _btn('STA', _kStart, size: 44)
+                          ]),
+                        ]),
+                        Column(children: [
+                          _btn('A', _kA),
+                          _btn('B', _kB),
+                        ]),
+                      ],
+                    ),
+                  ),
+                ]),
     );
   }
 }
