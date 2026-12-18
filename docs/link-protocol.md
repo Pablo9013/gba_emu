@@ -1699,4 +1699,28 @@ I1 (§16) validated the approach on real hardware. I2 builds it into the app. Ru
   promoted to a non-debug menu entry — that promotion is a deliberate ship-time decision, not
   done here.
 - **I2.5** — audio + polish + on-device two-phone **completed trade**, each side keeping its
-  save.
+  save. ← **IN PROGRESS (2026-12-17):** first real two-device run through the shipping app
+  (A35 phone = Host/console A = FireRed, MuMu Player x86 = Join/console B = LeafGreen, real
+  Wi-Fi). First attempt desynced 100% of checks (72/72, then 45/45) — diagnosed as **divergent
+  starting SAVE data**: Together's per-device write-back (I2.4) had written a real save for the
+  Host's own console after an earlier aborted session, while the Join side's copy of that same
+  game was still the pristine import; since EACH device simulates BOTH consoles locally,
+  mismatched starting SRAM for either console is a real desync source distinct from a ROM
+  mismatch (which the I2.4 hash check does NOT catch — it only hashes the immutable ROM file,
+  never the mutable save). After a full clean slate on both devices (no save files for either
+  game on either side), the SAME two real app instances held zero desync for sustained real
+  play (head 3783, confirmed 3781, 112 hash checks, 0 desync, 0 rollbacks, ~60s, RTT 4ms,
+  D=1) through real navigation (title → new game → the controls tutorial). Confirms the engine
+  + transport + the real app's FFI/launcher path are correct; the problem was purely
+  environmental test-data hygiene.
+  **NEW REQUIRED WORK ITEM found by this test (not yet built):** a save-data sync step at
+  session start. Right now nothing synchronizes each device's local copy of "the other
+  console's" save before the engine starts; any real player will have real progress, so this
+  will reproduce every time without it. Needs: at connect (after the I2.4 ROM-match check,
+  before building the engine), each peer sends its own console's current save bytes to the
+  partner, who adopts them as the authoritative starting state for that console. The I2.4
+  write-back at session END is already correct (per-console, local-player-only) — this is the
+  missing START-of-session counterpart.
+  **Remaining for I2.5:** build the save-sync-at-connect step above; reach and complete an
+  actual two-sided trade in-game (needs real progression, not just the title/intro); confirm
+  each phone keeps its own save after; audio.
