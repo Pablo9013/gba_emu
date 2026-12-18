@@ -2,8 +2,9 @@
 //
 // TogetherLauncher: pick Solo / Host / Join. Solo runs both consoles in-process (idle remote)
 // to confirm the render path (I2.2c). Host/Join run a NETWORKED Together session — each phone
-// runs both consoles and exchanges only per-frame inputs over the real Wi-Fi transport (I2.3),
-// reusing the existing NSD discovery so the joiner needn't type an IP.
+// runs both consoles and exchanges only per-frame inputs over the real Wi-Fi transport (I2.3).
+// Join offers the existing NSD discovery list plus a manual IP field (NSD/mDNS doesn't cross
+// a NATed virtual network, e.g. a PC Android emulator's virtual adapter).
 //
 // TogetherDebugScreen: drives one session and renders the LOCAL console via a Ticker + painter.
 // Debug builds only (the engine is compiled out of release). Not the shipping UI (I2.4).
@@ -51,6 +52,7 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
   StreamSubscription<List<DiscoveredHost>>? _sub;
   List<DiscoveredHost> _hosts = const [];
   bool _browsing = false;
+  final _ipController = TextEditingController();
 
   String get _label => '${widget.gameA.name} ↔ ${widget.gameB.name}';
 
@@ -58,6 +60,7 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
   void dispose() {
     _sub?.cancel();
     _discovery.dispose();
+    _ipController.dispose();
     super.dispose();
   }
 
@@ -113,6 +116,31 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
               onPressed: _browsing ? null : _startBrowsing,
               child:
                   Text(_browsing ? 'Searching for hosts…' : 'Join over Wi-Fi')),
+          const SizedBox(height: 10),
+          // Manual fallback: NSD/mDNS discovery doesn't cross a NATed virtual network
+          // (e.g. an Android emulator's virtual adapter), so a joiner there needs to type
+          // the host's LAN IP directly.
+          Row(children: [
+            Expanded(
+              child: TextField(
+                controller: _ipController,
+                decoration: const InputDecoration(
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                  hintText: 'Host IP (e.g. 192.168.1.23)',
+                ),
+                keyboardType: TextInputType.text,
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonal(
+              onPressed: () {
+                final ip = _ipController.text.trim();
+                if (ip.isNotEmpty) _open(TogetherMode.join, host: ip);
+              },
+              child: const Text('Join IP'),
+            ),
+          ]),
           const SizedBox(height: 12),
           if (_browsing)
             Expanded(
