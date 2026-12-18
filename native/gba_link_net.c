@@ -573,6 +573,13 @@ static void set_nodelay(int fd) {
 }
 
 // Guest: connect to host:port. Returns a connected fd or -1.
+//
+// Retries for a few seconds (the host's own do_accept below polls, so it's always the one
+// waiting — a bare single attempt here spuriously fails the whole session if the guest's
+// connect() lands in the brief window before the host has gotten around to listen()ing, e.g.
+// right after a preceding handshake on another port, as Together's save-sync pre-phase does:
+// both peers finish that exchange at nearly the same instant and immediately proceed straight
+// to this connect/listen with no further user-driven delay to cover the race).
 static int do_connect(GbaNetLink* link) {
 	char portStr[16];
 	snprintf(portStr, sizeof(portStr), "%d", link->port);
@@ -582,13 +589,18 @@ static int do_connect(GbaNetLink* link) {
 		return -1;
 	}
 	int fd = -1;
-	for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
-		fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-		if (fd < 0) continue;
-		if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
-		close(fd);
-		fd = -1;
+	for (int attempt = 0; attempt < 50 && !atomic_load(&link->stopping); ++attempt) {
+		for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+			fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+			if (fd < 0) continue;
+			if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) goto connected;
+			close(fd);
+			fd = -1;
+		}
+		struct timespec w = { 0, 100000000L }; // 100ms
+		nanosleep(&w, NULL);
 	}
+connected:
 	freeaddrinfo(res);
 	if (fd >= 0) set_nodelay(fd);
 	return fd;
