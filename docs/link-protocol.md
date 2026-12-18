@@ -1721,6 +1721,18 @@ I1 (§16) validated the approach on real hardware. I2 builds it into the app. Ru
   partner, who adopts them as the authoritative starting state for that console. The I2.4
   write-back at session END is already correct (per-console, local-player-only) — this is the
   missing START-of-session counterpart.
-  **Remaining for I2.5:** build the save-sync-at-connect step above; reach and complete an
-  actual two-sided trade in-game (needs real progression, not just the title/intro); confirm
-  each phone keeps its own save after; audio.
+  **Save-sync-at-connect BUILT and verified (same day):** `lib/emulator/together_save_sync.dart`
+  — a tiny one-shot exchange over its own socket (port+1, Dart-layer only, no changes to the
+  shared native transport), run before the engine starts; each peer sends its own console's
+  current save and adopts the partner's. Verified standalone (8/8 checks, desktop loopback).
+  **Live retry surfaced one more real bug:** a pre-existing race in `do_connect`
+  (gba_link_net.c) — the guest's connect() made exactly one attempt, no retry (unlike the
+  host's polling `do_accept`). Always present, but normally masked by the human delay between
+  tapping Join and the host starting to listen; the new save-sync pre-phase removed that
+  slack, so both peers now proceed straight from the exchange into the main link with no gap,
+  occasionally losing the race. **Fixed:** `do_connect` retries up to 50×100ms. General
+  transport robustness fix (benefits v2.0/BT too). After the fix: **A35 (host) + MuMu Player
+  (join) verified live, in sync** (head 2686/confirmed 2684, 76 checks, 0 desync, 0 rollbacks,
+  RTT 4ms) through the full save-sync → connect → render pipeline.
+  **Remaining for I2.5:** reach and complete an actual two-sided trade in-game (needs real
+  progression, not just the title/intro); confirm each phone keeps its own save after; audio.
