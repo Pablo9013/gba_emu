@@ -1734,5 +1734,28 @@ I1 (§16) validated the approach on real hardware. I2 builds it into the app. Ru
   transport robustness fix (benefits v2.0/BT too). After the fix: **A35 (host) + MuMu Player
   (join) verified live, in sync** (head 2686/confirmed 2684, 76 checks, 0 desync, 0 rollbacks,
   RTT 4ms) through the full save-sync → connect → render pipeline.
-  **Remaining for I2.5:** reach and complete an actual two-sided trade in-game (needs real
-  progression, not just the title/intro); confirm each phone keeps its own save after; audio.
+  **Live extended play surfaced a third real bug: RTC wall-clock nondeterminism.** On a real
+  A35+MuMu run, real play (title → new game → Viridian City, Pokédex 2, playtime 1:25) stayed
+  in sync for a while, then desynced severely (662/682 checks, both devices showing Pokémon's
+  own "Communication error" screen) — user pinpointed it started "right after the intro, when
+  the game starts." Root cause confirmed in mGBA source: `gpio.c`'s `_rtcUpdateClock` falls
+  back to `time(0)` (the HOST's real wall clock) whenever no custom `mRTCSource` is registered
+  — which `gba_together.c` never did. FireRed/LeafGreen query the RTC chip right around when
+  the player gains control (day/night tint, berry growth, Day Care steps) — exactly the
+  observed trigger point. Two physically separate devices can never read bit-identical wall
+  clocks, so this is a structural nondeterminism source independent of the rollback engine
+  (already proven correct repeatedly). No desktop test ever caught it because every test
+  creates both peers in the SAME process microseconds apart — `time_t`'s 1-second resolution
+  means they almost always land on the same second by luck; two real devices, created minutes
+  apart with independently drifting clocks, never get that luck. **Fixed:** register a custom
+  `mRTCSource` on both consoles that always returns one fixed, compile-time-constant timestamp
+  — both peers agree on it without any exchange, since it's a literal constant in code both
+  sides run. `together_rtc_race_test` creates two peers 3 real seconds apart with real
+  FireRed to exercise the structural fix; full regression suite re-verified clean.
+  **Remaining for I2.5:** re-verify live with this fix (did not get to retest on-device before
+  session end); reach and complete an actual two-sided trade in-game (needs real progression,
+  not just the title/intro); confirm each phone keeps its own save after; audio. **Also
+  flagged, not yet built:** the engine detects severe desync (that's what the hash-check
+  counter is for) but doesn't act on it — it keeps simulating indefinitely even after
+  catastrophic divergence instead of stopping and surfacing a clear error. Worth adding before
+  ship so a future break fails fast and loud instead of quietly corrupting a long play session.
