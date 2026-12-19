@@ -7,6 +7,7 @@
 #include "gba_together.h"
 
 #include <mgba/core/core.h>
+#include <mgba/core/interface.h>
 #include <mgba/core/serialize.h>
 #include <mgba/gba/core.h>
 #include <mgba/core/lockstep.h>
@@ -16,12 +17,25 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define SCREEN_W 240
 #define SCREEN_H 160
 #define RB_FLAGS (SAVESTATE_SAVEDATA | SAVESTATE_RTC)
 #define RING 32
 #define IN_WIN 256   // input-history window; must exceed max(head - confirmed) + resim depth
+
+// Without a custom RTC source, mGBA's GPIO/RTC chip emulation (gpio.c _rtcUpdateClock) falls
+// back to time(0) — the HOST's real wall clock. RTC-using games (FireRed/LeafGreen: day/night
+// tint, berry growth, Day Care steps) query this right around when the player first gains
+// control after the intro — exactly where a live two-device run desynced (found 2026-12-18):
+// two different physical devices can never read bit-identical wall clocks, so anything that
+// reads real time is nondeterministic between peers regardless of how correct the rollback
+// engine is. Fix: freeze the RTC to one fixed, compile-time-constant moment for every console
+// in every Together session — both peers already agree on it without any exchange, since it's
+// a constant in the code both sides run.
+#define TOGETHER_FIXED_EPOCH ((time_t) 1704067200) // 2024-01-01T00:00:00Z
+static time_t together_rtc_unix_time(struct mRTCSource* src) { (void) src; return TOGETHER_FIXED_EPOCH; }
 
 // --- the local lockstep pair (cooperative) ----------------------------------
 typedef struct {
@@ -34,6 +48,7 @@ struct GbaTogether {
 	Core c[2];
 	struct GBASIOLockstepPlayer* pl[2];
 	int localPlayer, D;
+	struct mRTCSource rtc; // fixed clock shared by both consoles (see TOGETHER_FIXED_EPOCH)
 
 	// pair snapshot ring + lockstep raw-state workaround buffers
 	struct Slot { uint8_t* s0; size_t cap0, len0; uint8_t* s1; size_t cap1, len1;
@@ -145,6 +160,8 @@ GbaTogether* gba_together_create(const char* romA, const char* saveA,
 	t->localPlayer = localPlayer;
 	t->D = inputDelay < 1 ? 1 : inputDelay;
 	t->head = 0; t->confirmedRemote = 0; t->lastConfirmed = -1;
+	t->rtc.sample = NULL; t->rtc.unixTime = together_rtc_unix_time;
+	t->rtc.serialize = NULL; t->rtc.deserialize = NULL;
 	GBASIOLockstepCoordinatorInit(&t->coord);
 	const char* roms[2] = { romA, romB };
 	const char* saves[2] = { saveA, saveB };
@@ -155,6 +172,8 @@ GbaTogether* gba_together_create(const char* romA, const char* saveA,
 		mCoreInitConfig(c->core, NULL);
 		struct VFile* rvf = VFileOpen(roms[i], O_RDONLY);
 		if (!rvf || !c->core->loadROM(c->core, rvf)) { gba_together_destroy(t); return NULL; }
+		mCoreSetRTC(c->core, &t->rtc); // frozen clock (see TOGETHER_FIXED_EPOCH) — must be set
+		                               // before reset() so the first in-game RTC latch uses it
 		if (saves[i]) {
 			struct VFile* svf = VFileOpen(saves[i], O_RDWR);
 			if (svf) c->core->loadSave(c->core, svf);
