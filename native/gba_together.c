@@ -34,8 +34,31 @@
 // engine is. Fix: freeze the RTC to one fixed, compile-time-constant moment for every console
 // in every Together session — both peers already agree on it without any exchange, since it's
 // a constant in the code both sides run.
+// A second, STILL-UNCONFIRMED desync was found live (2026-12-18) even after the fixed-epoch
+// fix above (desynced on confirmed frame 0, immediately after the identical warmup — so
+// whatever causes it acts before any real gameplay). One real, defensible gap in that fix:
+// gpio.c's _rtcUpdateClock (mGBA core, can't be edited) always calls localtime_r(&t, &date) —
+// it converts whatever time_t our source returns into CIVIL time using the HOST DEVICE'S OWN
+// TIMEZONE. Two devices in different timezones would get different hour/day RTC byte values
+// from the exact same fixed instant. Desktop tests run both peers on the same machine/timezone
+// so could never catch this specifically.
+// CAVEAT: a deliberate two-process test with different TZ env vars (UTC vs Asia/Tokyo, real
+// FireRed+LeafGreen, over the real networked bridge) did NOT reproduce a desync even WITHOUT
+// this compensation — so this fix is a real, defensible improvement (zero downside, makes the
+// RTC genuinely timezone-independent) but is NOT confirmed to be the cause of the live
+// failure. The live root cause remains open; see docs §17 / memory for the ruled-out list.
+//
+// Fix: pre-subtract the LOCAL device's UTC offset from the fixed epoch, so that once
+// localtime_r adds the offset back, the resulting civil fields land on the SAME canonical
+// moment on every device regardless of its timezone.
 #define TOGETHER_FIXED_EPOCH ((time_t) 1704067200) // 2024-01-01T00:00:00Z
-static time_t together_rtc_unix_time(struct mRTCSource* src) { (void) src; return TOGETHER_FIXED_EPOCH; }
+static time_t together_rtc_unix_time(struct mRTCSource* src) {
+	(void) src;
+	time_t now = time(NULL);
+	struct tm local;
+	localtime_r(&now, &local);
+	return TOGETHER_FIXED_EPOCH - (time_t) local.tm_gmtoff;
+}
 
 // --- the local lockstep pair (cooperative) ----------------------------------
 typedef struct {
