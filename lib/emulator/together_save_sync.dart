@@ -12,8 +12,9 @@
 // link) BEFORE the native session starts. The host is authoritative for console A's current
 // save, the joiner for console B's — each sends its own, adopts the partner's. Order is fixed
 // (host sends then receives; join receives then sends) so neither side blocks waiting for the
-// other to speak first. A zero-length payload (no save yet — a fresh game) is valid and simply
-// leaves the receiving side's local copy alone (already "fresh", nothing to adopt).
+// other to speak first. A zero-length payload means the authoritative peer has NO save for that
+// console; the receiver must then CLEAR its own copy (delete the file) so both sides start that
+// console fresh from identical (empty) SRAM — keeping a stale local copy desyncs the session.
 //
 // Plain Dart (dart:io sockets) — no native/transport changes, so it can't destabilize the
 // shared gba_link_net.c protocol other features (BT, v2.0 link) also depend on.
@@ -33,7 +34,16 @@ Future<void> _sendFile(Socket sock, File f) async {
 Future<void> _recvFile(Socket sock, _ByteReader<Uint8List> q, File f) async {
   final lenBytes = await q.take(4);
   final len = ByteData.sublistView(lenBytes).getUint32(0, Endian.big);
-  if (len == 0) return; // partner has no save yet — leave our local copy as-is
+  if (len == 0) {
+    // The AUTHORITATIVE peer for this console has NO save — our local copy must match that
+    // (empty) state, so delete any stale local save. Keeping it (the old behavior) desynced
+    // every session where one device had progress and the other was fresh: that console would
+    // start from different SRAM on each side and diverge from frame one (found 2026-12-18 —
+    // one phone wiped, the other had an imported save). An empty save means "start fresh",
+    // and BOTH sides must honour that identically.
+    if (await f.exists()) await f.delete();
+    return;
+  }
   final bytes = await q.take(len);
   await f.writeAsBytes(bytes, flush: true);
 }
