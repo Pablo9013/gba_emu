@@ -40,7 +40,15 @@ struct OutMsg {
 	uint64_t hash;  // RBHASH: committed I/O-history hash (§13 rollback desync tripwire)
 };
 
-#define OUTBOX_CAP 64
+// Together (§17) streams one RBWORD (per-frame input) through here every emulated frame. A
+// dropped word is permanently lost — there is no retry for this channel — so the two peers'
+// simulations silently diverge from that exact frame with no error raised (found 2026-12-18:
+// the old 64-slot cap could fill during nothing worse than a brief real-world network hiccup,
+// ~1 second of backlog at 60fps). Sized generously enough that only a sustained outage could
+// ever fill it — and a sustained outage is already caught explicitly by the 5s liveness
+// timeout before this buffer could matter. See outbox_push: a genuine overflow now marks the
+// link LOST (explicit failure) instead of silently dropping the message.
+#define OUTBOX_CAP 4096
 #define INBOX_CAP 64      // guest: pending incoming TRANSFERs
 #define RECV_CAP 4096
 #define NAME_CAP 256
@@ -169,11 +177,17 @@ static void mark_lost(GbaNetLink* link, const char* reason) {
 static void outbox_push(GbaNetLink* link, const struct OutMsg* m) {
 	pthread_mutex_lock(&link->mtx);
 	int next = (link->outTail + 1) % OUTBOX_CAP;
-	if (next != link->outHead) { // drop silently if full (should never happen)
+	bool full = next == link->outHead;
+	if (!full) {
 		link->outbox[link->outTail] = *m;
 		link->outTail = next;
 	}
 	pthread_mutex_unlock(&link->mtx);
+	// Never silently drop: a full outbox after OUTBOX_CAP's generous sizing means the
+	// connection is genuinely broken (the net thread can't keep up / the socket is stuck), not
+	// a transient blip — treat it exactly like any other transport failure (explicit LOST),
+	// not a silently corrupted input stream.
+	if (full) { mark_lost(link, "outbox overflow (would have dropped a message)"); return; }
 	uint8_t b = 1;
 	ssize_t w = write(link->wake[1], &b, 1); // nudge the poll() loop
 	(void) w;
