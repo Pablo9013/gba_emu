@@ -540,9 +540,16 @@ static bool handle_msg(GbaNetLink* link, const uint8_t* buf, size_t len) {
 	case GBA_NET_MSG_RBHASH: {
 		uint32_t frame = get_u32(buf + 1);
 		uint64_t hash = (uint64_t) get_u32(buf + 5) | ((uint64_t) get_u32(buf + 9) << 32);
+		// Publish the (frame, hash, seq) triple as a unit under the mutex. Without this, the
+		// reader (GbaNetLinkGetPeerHash) could tear across the three stores — e.g. read a new
+		// `hash` with an old `frame` — producing a FALSE desync. That was always a latent race,
+		// but it became able to kill a healthy session once a detected desync became a hard
+		// abort (gba_together_bridge, 2026-12-18). The reader takes the same mutex.
+		pthread_mutex_lock(&link->mtx);
 		atomic_store(&link->rbPeerHash, hash);
 		atomic_store(&link->rbPeerHashFrame, frame);
 		atomic_fetch_add(&link->rbPeerHashSeq, 1);
+		pthread_mutex_unlock(&link->mtx);
 		return true;
 	}
 	case GBA_NET_MSG_TRANSFER_ACK: {
@@ -970,12 +977,18 @@ void GbaNetLinkSendHash(GbaNetLink* link, uint32_t frame, uint64_t hash) {
 // number that increments on each new hash (so the caller can tell when it changed).
 int GbaNetLinkGetPeerHash(const GbaNetLink* link, uint32_t* frame, uint64_t* hash, uint32_t* seq) {
 	GbaNetLink* l = (GbaNetLink*) link;
+	// Read the triple atomically as a unit (see the RBHASH handler) so frame/hash/seq are
+	// always from the SAME peer message — never a torn mix that reads as a false desync.
+	pthread_mutex_lock(&l->mtx);
 	uint32_t s = atomic_load(&l->rbPeerHashSeq);
-	if (s == 0) return 0;
-	if (frame) *frame = atomic_load(&l->rbPeerHashFrame);
-	if (hash) *hash = atomic_load(&l->rbPeerHash);
-	if (seq) *seq = s;
-	return 1;
+	bool have = s != 0;
+	if (have) {
+		if (frame) *frame = atomic_load(&l->rbPeerHashFrame);
+		if (hash) *hash = atomic_load(&l->rbPeerHash);
+		if (seq) *seq = s;
+	}
+	pthread_mutex_unlock(&l->mtx);
+	return have ? 1 : 0;
 }
 
 void GbaNetLinkAbortWaits(GbaNetLink* link) {

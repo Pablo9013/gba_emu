@@ -109,7 +109,21 @@ Future<void> joinExchangeSaves({
   required File saveB,
   Duration timeout = const Duration(seconds: 30),
 }) async {
-  final sock = await Socket.connect(host, port, timeout: timeout);
+  // Retry the connect for a few seconds: the joiner can tap "Join" before the host's
+  // ServerSocket is bound, which gives an immediate connection-refused. The native link
+  // (do_connect) already retries for exactly this race; this pre-phase runs even earlier, so
+  // it needs the same tolerance. (A refused connect throws fast, so this loops quickly.)
+  final deadline = DateTime.now().add(timeout);
+  Socket? connected;
+  while (connected == null) {
+    try {
+      connected = await Socket.connect(host, port, timeout: timeout);
+    } on SocketException {
+      if (DateTime.now().isAfter(deadline)) rethrow;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+  }
+  final sock = connected;
   final q = _ByteReader<Uint8List>(sock);
   try {
     await _recvFile(sock, q, saveA).timeout(timeout);

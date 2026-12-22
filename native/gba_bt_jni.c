@@ -30,7 +30,15 @@ Java_com_whitebullstudio_gbabullemulator_BluetoothLinkPump_nativeBtPushIn(
 	uint32_t off = 0;
 	while (off < (uint32_t) len) {
 		uint32_t w = byte_transport_push_in(t, (const uint8_t*) p + off, (uint32_t) len - off);
-		if (w == 0) break; // ring full (shouldn't happen for small link frames)
+		if (w == 0) {
+			// Inbound ring full: the net thread has stalled for ~tens of seconds (the ring is
+			// 16KB and link frames are a few bytes). Silently dropping bytes here would desync
+			// the message framing and silently corrupt the stream — instead mark the transport
+			// closed so the link fails explicitly (LOST), matching the never-silently-drop
+			// policy on the outbound side (gba_link_net.c outbox_push).
+			byte_transport_mark_closed(t);
+			break;
+		}
 		off += w;
 	}
 	(*env)->ReleaseByteArrayElements(env, data, p, JNI_ABORT); // read-only: no copy-back
