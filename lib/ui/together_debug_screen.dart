@@ -375,6 +375,9 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
       case 4:
         return "ROM mismatch — your partner's copy of one of these games doesn't match yours. "
             'Both phones need the exact same ROM files.';
+      case 5:
+        return 'Desync detected — this session has diverged from your partner and was stopped '
+            'to avoid saving bad progress. Your save was NOT changed. Please reconnect and try again.';
       default:
         final who = s.partnerName;
         return '${who.isEmpty ? "linked" : "linked with $who"} · RTT ${s.rttMs}ms · D=${s.delay} · '

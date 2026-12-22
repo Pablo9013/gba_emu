@@ -57,7 +57,8 @@ typedef struct GbaTogetherSession {
 	int role, port, inputDelay;  // role = localPlayer (host 0 / guest 1); inputDelay<=0 => adaptive
 	uint32_t appVersion;
 	uint32_t nextRemoteFetch;    // next remote frame to pull from the word channel
-	_Atomic int netState;        // 0 connecting, 1 running, 2 rejected, 3 lost/error, 4 ROM mismatch
+	_Atomic int netState;        // 0 connecting, 1 running, 2 rejected, 3 lost/error, 4 ROM
+	                             // mismatch, 5 desync-abort (terminal; see the hash-check loop)
 	uint64_t romHashA, romHashB; // this peer's ROM identity, exchanged + compared at connect (§17)
 	char partnerDisplay[128];    // partner's HELLO display name (hash suffix stripped), once known
 
@@ -293,6 +294,15 @@ static void* together_net_thread(void* arg) {
 			}
 		}
 
+		// Desync abort (§17): once the hash oracle finds a real mismatch, the two peers'
+		// simulations have already permanently diverged — every further frame races against
+		// garbage, not a recoverable blip. Stop simulating immediately instead of running
+		// forever (previously: silently corrupted the local video/state until the GAME ITSELF
+		// noticed and errored, or a player gave up — see the live run 2026-12-18). netState=5
+		// is terminal; the write-back in stop() checks it and refuses to persist this diverged
+		// state as if it were a real save.
+		if (atomic_load(&s->desyncs) > 0) { atomic_store(&s->netState, 5); break; }
+
 		// per-frame work timing (for the overlay / headless perf report).
 		uint32_t busyUs = (uint32_t) ((now_ns() - t0) / 1000.0);
 		uint32_t prevWorst = atomic_load(&s->worstFrameUs);
@@ -371,7 +381,9 @@ GBA_API GbaTogetherSession* gba_together_session_start_net(const char* romA, con
 }
 
 // Connection/engine state of a networked session: 0 connecting/handshake, 1 running,
-// 2 rejected (role/version), 3 lost/error. Always 1 for a solo session once started.
+// 2 rejected (role/version), 3 lost/error, 4 ROM mismatch, 5 desync-abort (confirmed diverged
+// from the partner — terminal, stops simulating, does NOT write back the console save).
+// Always 1 for a solo session once started.
 GBA_API int gba_together_session_net_state(GbaTogetherSession* s) {
 	return s ? atomic_load(&s->netState) : 3;
 }
@@ -402,7 +414,13 @@ GBA_API void gba_together_session_stop(GbaTogetherSession* s) {
 	// Per-console save write-back (§17): networked — only OUR local console is ours to keep
 	// (the remote console's canonical save lives on the other phone); solo — this phone owns
 	// both. Safe here (not before): the engine thread that was mutating the cores has joined.
-	if (s->link) {
+	// Skipped entirely if the session ended via desync-abort (netState==5): that state is
+	// known-diverged garbage, not a real save, and must never overwrite the player's actual
+	// progress (found live 2026-12-18 — a diverged session's write-back was contaminating the
+	// NEXT session's "fresh" starting data, compounding the original problem on every retry).
+	if (atomic_load(&s->netState) == 5) {
+		// desynced: leave whatever save already existed on disk untouched.
+	} else if (s->link) {
 		writeback_save(s->eng, s->role, s->role == 0 ? s->saveA : s->saveB);
 	} else if (s->eng) {
 		writeback_save(s->eng, 0, s->saveA);
