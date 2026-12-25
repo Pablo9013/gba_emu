@@ -160,6 +160,19 @@ static void together_audio_setup(GbaTogetherSession* s) {
 	mAudioResamplerInit(&s->resampler, mINTERPOLATOR_COSINE);
 	mAudioResamplerSetSource(&s->resampler, gba_together_local_audio_buffer(s->eng), s->audioCoreRate, true);
 	mAudioResamplerSetDestination(&s->resampler, &s->resampleDest, deviceRate);
+	// Pre-fill a small silence cushion BEFORE starting playback. The frame loop (not audio) is the
+	// pacer and produces audio in ~16.7ms bursts, so starting from an empty ring leaves it hovering
+	// near empty — any frame-loop jitter or brief remote-input stall then drains it and the device
+	// callback underruns (fades to silence => a faint crackle). ~60ms of cushion absorbs that jitter
+	// while keeping audio latency low enough to stay in step with the video.
+	size_t cushion = (size_t) deviceRate / 16; // ~62 ms of frames
+	int16_t sil[512 * 2] = { 0 };
+	while (cushion > 0) {
+		size_t n = cushion > 512 ? 512 : cushion;
+		size_t w = audio_backend_write(s->audio, sil, n);
+		if (!w) break;
+		cushion -= w;
+	}
 	audio_backend_start(s->audio);
 	s->audioOk = true;
 }
@@ -172,17 +185,13 @@ static void together_audio_pump(GbaTogetherSession* s) {
 		s->audioCoreRate = nowRate;
 	}
 	mAudioResamplerProcess(&s->resampler);
+	// Non-blocking: the frame loop is the pacer and the cushion absorbs jitter, so just write what
+	// fits. A drop only happens if the ring is a full ~170ms ahead (we're running fast) — harmless
+	// and rare; never waiting here keeps the netplay loop responsive.
 	int16_t chunk[TOGETHER_AUDIO_CHUNK * 2];
 	size_t got;
 	while ((got = mAudioBufferRead(&s->resampleDest, chunk, TOGETHER_AUDIO_CHUNK)) > 0) {
-		size_t off = 0;
-		while (off < got) {
-			if (!atomic_load(&s->running)) return;
-			audio_backend_wait_space(s->audio, got - off, 20); // bounded: never hang the loop
-			size_t w = audio_backend_write(s->audio, chunk + off * 2, got - off);
-			off += w;
-			if (w == 0) return; // ring still full after the wait: drop the rest this frame
-		}
+		audio_backend_write(s->audio, chunk, got);
 		if (got < TOGETHER_AUDIO_CHUNK) break;
 	}
 }
