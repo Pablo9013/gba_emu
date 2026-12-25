@@ -280,7 +280,7 @@ if(GBA_BRIDGE_TESTS)
 		# I2.3b: headless two-endpoint driver over the SHIPPING bridge path (start_net).
 		# Compiles the bridge + engine + transport directly with GBA_ENABLE_TOGETHER.
 		add_executable(together_bridge_p2p test/together_bridge_p2p.c
-			gba_together_bridge.c gba_together.c gba_link_net.c)
+			gba_together_bridge.c gba_together.c gba_link_net.c audio_null.c)
 		target_include_directories(together_bridge_p2p PRIVATE
 			"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
 		target_compile_definitions(together_bridge_p2p PRIVATE ${MGBA_DEFINES} GBA_ENABLE_TOGETHER USE_PTHREADS)

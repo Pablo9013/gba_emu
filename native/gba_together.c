@@ -162,6 +162,12 @@ GbaTogether* gba_together_create(const char* romA, const char* saveA,
 	}
 	for (int i = 0; i < 2; ++i) t->pl[i] = TableLookup(&t->coord.players, t->c[i].drv.lockstepId);
 	if (!t->pl[0] || !t->pl[1]) { gba_together_destroy(t); return NULL; }
+	// Audio comes from the LOCAL console only (the one we display). Size its audio buffer so the
+	// bridge can resample+play it. The remote console's audio is left undrained — mGBA's audio
+	// buffer is a plain circle buffer (drops when full, never blocks the APU) and its contents
+	// never feed back into CPU/RAM, so this stays bit-identical with the peer where that same
+	// console is the local, drained one.
+	t->c[localPlayer].core->setAudioBufferSize(t->c[localPlayer].core, 2048);
 	// Warm both consoles to a shared baseline (identical on both peers: same ROMs, zero input).
 	for (int f = 0; f < 180; ++f) run_one(t, 0, 0);
 	return t;
@@ -232,6 +238,15 @@ uint32_t gba_together_confirmed_frame(const GbaTogether* t) { return (uint32_t) 
 
 const uint32_t* gba_together_local_video(const GbaTogether* t) {
 	return (const uint32_t*) t->c[t->localPlayer].video;
+}
+
+// The LOCAL console's live audio buffer + its current sample rate (may change at boot — e.g.
+// FireRed switches to 65536Hz), for the bridge to resample and play.
+struct mAudioBuffer* gba_together_local_audio_buffer(GbaTogether* t) {
+	return t->c[t->localPlayer].core->getAudioBuffer(t->c[t->localPlayer].core);
+}
+unsigned gba_together_local_audio_rate(GbaTogether* t) {
+	return t->c[t->localPlayer].core->audioSampleRate(t->c[t->localPlayer].core);
 }
 
 size_t gba_together_console_save(GbaTogether* t, int which, uint8_t* buf, size_t cap) {

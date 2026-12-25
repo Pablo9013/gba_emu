@@ -53,7 +53,8 @@ add_executable(together_bridge_p2p
 	"${CMAKE_CURRENT_SOURCE_DIR}/../test/together_bridge_p2p.c"
 	"${CMAKE_CURRENT_SOURCE_DIR}/../gba_together_bridge.c"
 	"${CMAKE_CURRENT_SOURCE_DIR}/../gba_together.c"
-	"${CMAKE_CURRENT_SOURCE_DIR}/../gba_link_net.c")
+	"${CMAKE_CURRENT_SOURCE_DIR}/../gba_link_net.c"
+	"${CMAKE_CURRENT_SOURCE_DIR}/../audio_null.c")
 target_include_directories(together_bridge_p2p PRIVATE
 	"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
 target_compile_definitions(together_bridge_p2p PRIVATE ${MGBA_DEFINES} USE_PTHREADS GBA_ENABLE_TOGETHER HASH_EVERY=5)

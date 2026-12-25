@@ -14,6 +14,10 @@
 
 #include "gba_together.h"
 #include "gba_link_net.h" // reuse the v2.0 Wi-Fi transport for the input stream (§17)
+#include "audio_backend.h" // local-console audio output (Oboe on Android, silent null elsewhere)
+
+#include <mgba-util/audio-buffer.h>
+#include <mgba-util/audio-resampler.h>
 
 #include <math.h>
 #include <pthread.h>
@@ -31,6 +35,8 @@
 #define HASH_EVERY 30     // cross-peer committed-hash cadence (frames); -D override for diagnostics
 #endif
 #define HASH_RING 128     // my-hash history for comparison (HASH_RING*HASH_EVERY frames)
+#define TOGETHER_AUDIO_CHUNK 512    // frames per resample read
+#define TOGETHER_RESAMPLE_DEST 8192 // device-rate resample scratch (frames)
 
 typedef struct GbaTogetherSession {
 	GbaTogether* eng;
@@ -49,6 +55,13 @@ typedef struct GbaTogetherSession {
 	struct { uint32_t frame; uint16_t keys; } rq[REMOTE_Q];
 	int rqHead, rqTail;
 	pthread_mutex_t rqMtx;
+
+	// local-console audio: resample the engine's local audio to the device rate and play it.
+	AudioBackend* audio;
+	struct mAudioResampler resampler;
+	struct mAudioBuffer resampleDest;
+	bool audioOk;
+	unsigned audioCoreRate;
 
 	_Atomic uint32_t headFrame, confirmedFrame, rollbacks;
 	bool soloIdle; // one-phone debug: auto-feed idle remote input so it never stalls
@@ -133,8 +146,58 @@ static void publish_video(GbaTogetherSession* s, const uint32_t* v) {
 	pthread_mutex_unlock(&s->videoMtx);
 }
 
+// --- local-console audio (producer side; called on the engine thread) ----------------------
+// Only the LOCAL console is played (the one we display). Setup opens the device and points a
+// resampler at the engine's local audio buffer; pump resamples each frame's samples and writes
+// them, lightly paced by the ring (the frame loop is the primary pacer, so the wait is bounded —
+// audio must never hang the netplay loop). All non-fatal: a device-open failure just runs silent.
+static void together_audio_setup(GbaTogetherSession* s) {
+	if (!s->audio || !s->eng) return;
+	int deviceRate = audio_backend_open(s->audio, 0, 2);
+	if (deviceRate <= 0) return;
+	s->audioCoreRate = gba_together_local_audio_rate(s->eng);
+	mAudioBufferInit(&s->resampleDest, TOGETHER_RESAMPLE_DEST, 2);
+	mAudioResamplerInit(&s->resampler, mINTERPOLATOR_COSINE);
+	mAudioResamplerSetSource(&s->resampler, gba_together_local_audio_buffer(s->eng), s->audioCoreRate, true);
+	mAudioResamplerSetDestination(&s->resampler, &s->resampleDest, deviceRate);
+	audio_backend_start(s->audio);
+	s->audioOk = true;
+}
+static void together_audio_pump(GbaTogetherSession* s) {
+	if (!s->audioOk) return;
+	// re-point the resampler if the core's rate changed (e.g. FireRed -> 65536Hz at boot).
+	unsigned nowRate = gba_together_local_audio_rate(s->eng);
+	if (nowRate && nowRate != s->audioCoreRate) {
+		mAudioResamplerSetSource(&s->resampler, gba_together_local_audio_buffer(s->eng), nowRate, true);
+		s->audioCoreRate = nowRate;
+	}
+	mAudioResamplerProcess(&s->resampler);
+	int16_t chunk[TOGETHER_AUDIO_CHUNK * 2];
+	size_t got;
+	while ((got = mAudioBufferRead(&s->resampleDest, chunk, TOGETHER_AUDIO_CHUNK)) > 0) {
+		size_t off = 0;
+		while (off < got) {
+			if (!atomic_load(&s->running)) return;
+			audio_backend_wait_space(s->audio, got - off, 20); // bounded: never hang the loop
+			size_t w = audio_backend_write(s->audio, chunk + off * 2, got - off);
+			off += w;
+			if (w == 0) return; // ring still full after the wait: drop the rest this frame
+		}
+		if (got < TOGETHER_AUDIO_CHUNK) break;
+	}
+}
+static void together_audio_teardown(GbaTogetherSession* s) {
+	if (!s->audioOk) return;
+	audio_backend_pause(s->audio);
+	audio_backend_close(s->audio);
+	mAudioResamplerDeinit(&s->resampler);
+	mAudioBufferDeinit(&s->resampleDest);
+	s->audioOk = false;
+}
+
 static void* together_thread(void* arg) {
 	GbaTogetherSession* s = arg;
+	together_audio_setup(s);
 	double next = now_ns();
 	while (atomic_load(&s->running)) {
 		// drain remote inputs that arrived since last frame.
@@ -162,8 +225,9 @@ static void* together_thread(void* arg) {
 		atomic_store(&s->confirmedFrame, gba_together_confirmed_frame(s->eng));
 		atomic_store(&s->rollbacks, gba_together_rollbacks(s->eng));
 
-		// publish the local console's latest frame.
+		// publish the local console's latest frame + play its audio.
 		publish_video(s, gba_together_local_video(s->eng));
+		together_audio_pump(s);
 
 		// pace to 59.7 fps.
 		next += FRAME_NS;
@@ -171,6 +235,7 @@ static void* together_thread(void* arg) {
 		if (slack > 0) { struct timespec w = { 0, (long) slack }; nanosleep(&w, NULL); }
 		else { next = now_ns(); } // fell behind; resync
 	}
+	together_audio_teardown(s);
 	return NULL;
 }
 
@@ -244,6 +309,7 @@ static void* together_net_thread(void* arg) {
 	// partner's stream begins at frame D (the first D frames use neutral input with no network dep).
 	// Start pulling the partner's words at D to match.
 	s->nextRemoteFetch = (uint32_t) D;
+	together_audio_setup(s);
 	atomic_store(&s->netState, 1);
 
 	// 4. the input-exchange loop.
@@ -281,6 +347,7 @@ static void* together_net_thread(void* arg) {
 		atomic_store(&s->confirmedFrame, conf);
 		atomic_store(&s->rollbacks, gba_together_rollbacks(s->eng));
 		publish_video(s, gba_together_local_video(s->eng));
+		together_audio_pump(s);
 
 		// desync tripwire: on a fresh confirmed frame at the cadence, hash our committed
 		// state, send it, and compare against the peer's hash when it lands (§17 oracle).
@@ -327,6 +394,7 @@ static void* together_net_thread(void* arg) {
 		if (slack > 0) { struct timespec w = { 0, (long) slack }; nanosleep(&w, NULL); }
 		else { next = now_ns(); }
 	}
+	together_audio_teardown(s);
 	return NULL;
 }
 
@@ -339,13 +407,15 @@ GBA_API GbaTogetherSession* gba_together_session_start(const char* romA, const c
 	s->soloIdle = soloIdle != 0;
 	// kept only for the save write-back at stop() — solo mode owns both consoles locally.
 	s->saveA = dup_str(saveA); s->saveB = dup_str(saveB);
+	s->audio = audio_backend_create(); // opened on the engine thread; NULL => silent
 	s->bufBack = 0; s->bufReady = 1; s->bufFront = 2;
 	pthread_mutex_init(&s->videoMtx, NULL);
 	pthread_mutex_init(&s->rqMtx, NULL);
 	atomic_store(&s->running, true);
 	atomic_store(&s->netState, 1); // solo: no transport to wait on
 	if (pthread_create(&s->thread, NULL, together_thread, s) != 0) {
-		gba_together_destroy(s->eng); free(s); return NULL;
+		if (s->audio) audio_backend_destroy(s->audio);
+		gba_together_destroy(s->eng); free(s->saveA); free(s->saveB); free(s); return NULL;
 	}
 	return s;
 }
@@ -365,6 +435,7 @@ GBA_API GbaTogetherSession* gba_together_session_start_net(const char* romA, con
 	s->romA = dup_str(romA); s->saveA = dup_str(saveA);
 	s->romB = dup_str(romB); s->saveB = dup_str(saveB);
 	s->host = dup_str(host); s->name = dup_str(name);
+	s->audio = audio_backend_create(); // opened on the net thread once the engine is built
 	s->bufBack = 0; s->bufReady = 1; s->bufFront = 2;
 	pthread_mutex_init(&s->videoMtx, NULL);
 	pthread_mutex_init(&s->rqMtx, NULL);
@@ -385,6 +456,7 @@ GBA_API GbaTogetherSession* gba_together_session_start_net(const char* romA, con
 	atomic_store(&s->running, true);
 	if (pthread_create(&s->thread, NULL, together_net_thread, s) != 0) {
 		GbaNetLinkStop(s->link);
+		if (s->audio) audio_backend_destroy(s->audio);
 		pthread_mutex_destroy(&s->videoMtx); pthread_mutex_destroy(&s->rqMtx);
 		free(s->romA); free(s->saveA); free(s->romB); free(s->saveB); free(s->host); free(s->name);
 		free(s); return NULL;
@@ -447,6 +519,7 @@ GBA_API void gba_together_session_stop(GbaTogetherSession* s) {
 		writeback_save(s->eng, 1, s->saveB);
 	}
 	if (s->link) GbaNetLinkStop(s->link);
+	if (s->audio) audio_backend_destroy(s->audio); // thread already tore down the stream + resampler
 	gba_together_destroy(s->eng);
 	pthread_mutex_destroy(&s->videoMtx);
 	pthread_mutex_destroy(&s->rqMtx);

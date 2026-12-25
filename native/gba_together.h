@@ -49,9 +49,15 @@ void gba_together_pending_send(const GbaTogether* t, uint32_t* frame, uint16_t* 
 uint32_t gba_together_head_frame(const GbaTogether* t);
 uint32_t gba_together_confirmed_frame(const GbaTogether* t); // == frames simulated (all final)
 
-// The LOCAL console's current framebuffer (240x160 XRGB), valid after step() — the newest
-// (head) image; a rollback silently re-renders it before the next step returns. Show this.
+// The LOCAL console's current framebuffer (240x160 XRGB), valid after step() — the newest image.
 const uint32_t* gba_together_local_video(const GbaTogether* t);
+
+// The LOCAL console's audio: its live sample buffer + current sample rate (the bridge resamples
+// this to the device rate and plays it; the remote console's audio is not played). The rate can
+// change at boot (FireRed → 65536Hz), so re-read it and re-point the resampler when it does.
+struct mAudioBuffer;
+struct mAudioBuffer* gba_together_local_audio_buffer(GbaTogether* t);
+unsigned gba_together_local_audio_rate(GbaTogether* t);
 
 // Per-console battery save (for write-back at session end): copies up to `cap` bytes of
 // console `which` (0/1)'s save data into `buf`; returns the save size (0 if none).
