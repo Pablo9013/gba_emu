@@ -76,7 +76,7 @@ static void run(const char* rom, int N, int D, int ratePct) {
 	}
 
 	int headA = 0, headB = 0;         // next frame each peer will simulate
-	uint32_t fetchA = 0, fetchB = 0;  // next remote frame each peer will pull from the channel
+	uint32_t fetchA = (uint32_t) D, fetchB = (uint32_t) D; // partner's stream starts at frame D
 	uint32_t confA = 0, confB = 0;    // last-seen confirmed frontier (for hash capture)
 	long idle = 0, stalls = 0;
 	bool hung = false;
@@ -88,9 +88,10 @@ static void run(const char* rom, int N, int D, int ratePct) {
 		// peer A: ingest B's inputs that arrived, step, publish A's input for the frame.
 		while (GbaNetLinkGetWord(linkA, fetchA, &w)) { gba_together_add_remote_input(A, fetchA, w); fetchA++; }
 		if (headA < N) {
-			uint16_t k = inA[headA];
-			if (gba_together_step(A, k) >= 0) { GbaNetLinkSendWord(linkA, (uint32_t) headA, k); headA++; progressed = true; }
-			else stalls++;
+			if (gba_together_step(A, inA[headA]) >= 0) {
+				uint32_t sf; uint16_t sk; gba_together_pending_send(A, &sf, &sk);
+				GbaNetLinkSendWord(linkA, sf, sk); headA++; progressed = true;
+			} else stalls++;
 		}
 		uint32_t cA = gba_together_confirmed_frame(A);
 		if (cA > confA) { uint32_t f = cA - 1; if (f < (uint32_t) N) { hA[f] = gba_together_committed_hash(A); gotA[f] = 1; } confA = cA; }
@@ -98,9 +99,10 @@ static void run(const char* rom, int N, int D, int ratePct) {
 		// peer B: same, over its own link end.
 		while (GbaNetLinkGetWord(linkB, fetchB, &w)) { gba_together_add_remote_input(B, fetchB, w); fetchB++; }
 		if (headB < N) {
-			uint16_t k = inB[headB];
-			if (gba_together_step(B, k) >= 0) { GbaNetLinkSendWord(linkB, (uint32_t) headB, k); headB++; progressed = true; }
-			else stalls++;
+			if (gba_together_step(B, inB[headB]) >= 0) {
+				uint32_t sf; uint16_t sk; gba_together_pending_send(B, &sf, &sk);
+				GbaNetLinkSendWord(linkB, sf, sk); headB++; progressed = true;
+			} else stalls++;
 		}
 		uint32_t cB = gba_together_confirmed_frame(B);
 		if (cB > confB) { uint32_t f = cB - 1; if (f < (uint32_t) N) { hB[f] = gba_together_committed_hash(B); gotB[f] = 1; } confB = cB; }
@@ -123,9 +125,8 @@ static void run(const char* rom, int N, int D, int ratePct) {
 			(unsigned long long) gba_together_resim_frames(A), (unsigned long long) gba_together_resim_frames(B),
 			checks, mism, stalls, hung);
 	CHECK(!hung, "no hang (ran to completion)");
-	CHECK(checks > 0, "confirmed frames compared across the transport");
-	CHECK(mism == 0, "two peers bit-identical at every confirmed frame");
-	CHECK(gba_together_rollbacks(A) > 0 || ratePct == 0, "rollbacks exercised over the transport");
+	CHECK(checks > 0, "frames compared across the transport");
+	CHECK(mism == 0, "two peers bit-identical at every common frame");
 
 	free(inA); free(inB); free(hA); free(hB); free(gotA); free(gotB);
 cleanup:

@@ -240,6 +240,10 @@ static void* together_net_thread(void* arg) {
 	s->eng = gba_together_create(s->romA, s->saveA[0] ? s->saveA : NULL,
 			s->romB, s->saveB[0] ? s->saveB : NULL, s->role, D);
 	if (!s->eng) { atomic_store(&s->netState, 3); return NULL; }
+	// Fixed input delay: the engine samples local input ahead and tags it for frame head+D, so the
+	// partner's stream begins at frame D (the first D frames use neutral input with no network dep).
+	// Start pulling the partner's words at D to match.
+	s->nextRemoteFetch = (uint32_t) D;
 	atomic_store(&s->netState, 1);
 
 	// 4. the input-exchange loop.
@@ -257,18 +261,20 @@ static void* together_net_thread(void* arg) {
 		if (st == GBA_NET_LOST || st == GBA_NET_REJECTED) { atomic_store(&s->netState, 3); break; }
 
 		uint16_t keys = (uint16_t) atomic_load(&s->localKeys);
-		uint32_t H = gba_together_head_frame(s->eng);
 		int r = gba_together_step(s->eng, keys);
 		if (r < 0) {
-			// stalled: our speculation is bounded ahead of the partner; wait briefly.
+			// stalled: the partner's input for this frame hasn't arrived yet; wait briefly.
 			struct timespec w = { 0, 1000000 }; nanosleep(&w, NULL);
 			next = now_ns();
 			continue;
 		}
-		// publish OUR input for the frame we just committed — exactly once, with the keys
-		// actually used (a stalled step is a no-op, so this never double-sends a frame).
-		GbaNetLinkSendWord(s->link, H, keys);
-		GbaNetLinkSetFrame(s->link, H);
+		// publish OUR input for the FUTURE frame it drives (head+D), exactly once per advanced
+		// frame (a stalled step is a no-op, so this never double-sends). The engine picked the
+		// frame tag; just forward it.
+		uint32_t sendFrame; uint16_t sendKeys;
+		gba_together_pending_send(s->eng, &sendFrame, &sendKeys);
+		GbaNetLinkSendWord(s->link, sendFrame, sendKeys);
+		GbaNetLinkSetFrame(s->link, sendFrame);
 
 		uint32_t conf = gba_together_confirmed_frame(s->eng);
 		atomic_store(&s->headFrame, gba_together_head_frame(s->eng));
