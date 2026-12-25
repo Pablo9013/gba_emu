@@ -41,6 +41,7 @@ extern uint32_t gba_together_session_worst_us(GbaTogetherSession*);
 extern uint32_t gba_together_session_avg_us(GbaTogetherSession*);
 extern uint32_t gba_together_session_hash_checks(GbaTogetherSession*);
 extern uint32_t gba_together_session_desyncs(GbaTogetherSession*);
+extern uint64_t gba_together_session_local_hash(GbaTogetherSession*, uint32_t* frame);
 extern const char* gba_together_session_partner_name(GbaTogetherSession*);
 
 #define APPVER 1u
@@ -60,26 +61,24 @@ static uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s; 
 int main(int argc, char** argv) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	mLogSetDefaultLogger(&gLog);
-	if (argc < 5) { fprintf(stderr, "usage: %s host|join <ip> <port> <romA> [romB] [seconds]\n", argv[0]); return 2; }
+	if (argc < 7) { fprintf(stderr, "usage: %s host|join <ip> <port> <romA> <romB> <seconds> [saveA] [saveB]\n", argv[0]); return 2; }
 	bool host = !strcmp(argv[1], "host");
 	const char* ip = argv[2];
 	int port = atoi(argv[3]);
 	const char* romA = argv[4];
-	// Optional romB (so the pair matches an app peer running two different games); if the
-	// next arg is a readable file it's romB, otherwise it's the duration. Default romB=romA.
-	const char* romB = romA;
-	int seconds = 60;
-	if (argc >= 6) {
-		if (access(argv[5], R_OK) == 0) { romB = argv[5]; if (argc >= 7) seconds = atoi(argv[6]); }
-		else seconds = atoi(argv[5]);
-	}
+	const char* romB = argv[5];
+	int seconds = atoi(argv[6]);
+	// Optional saveA/saveB: load real saves to reproduce the APP's with-save config exactly.
+	const char* saveA = (argc >= 8 && argv[7][0]) ? argv[7] : NULL;
+	const char* saveB = (argc >= 9 && argv[8][0]) ? argv[8] : NULL;
 	int role = host ? 0 : 1;
 
-	printf("=== Together I2.3b bridge P2P (%s) romA=%s romB=%s %ds ===\n",
-			host ? "host/player0" : "join/player1", romA, romB, seconds);
+	printf("=== Together I2.3b bridge P2P (%s) romA=%s romB=%s %ds saveA=%s saveB=%s ===\n",
+			host ? "host/player0" : "join/player1", romA, romB, seconds,
+			saveA ? saveA : "(none)", saveB ? saveB : "(none)");
 
 	// Both endpoints must run the SAME (romA, romB) pair → consoles match cross-peer.
-	GbaTogetherSession* s = gba_together_session_start_net(romA, NULL, romB, NULL, role,
+	GbaTogetherSession* s = gba_together_session_start_net(romA, saveA, romB, saveB, role,
 			ip, port, APPVER, host ? "bridge-host" : "bridge-join", 0 /* adaptive delay */);
 	if (!s) { fprintf(stderr, "start_net failed (release build? alloc?)\n"); return 2; }
 
@@ -99,17 +98,21 @@ int main(int argc, char** argv) {
 	printf("    connected to \"%s\": RTT %d ms, input delay D=%d\n",
 			gba_together_session_partner_name(s), gba_together_session_rtt_ms(s), gba_together_session_delay(s));
 
-	// Run: churn local inputs (role-seeded, so the two streams differ → mispredicts) and let
-	// the bridge drive. Sample head at the ends for sustained fps.
+	// Diagnostic run: ZERO input on both ends (matches together_fingerprint exactly, so a
+	// divergence here is purely the live/networked path). Print each new per-frame committed
+	// hash so the two peers' sequences can be diffed to find the exact first live-divergence
+	// frame. (void) lcg to keep it available without the input churn.
+	(void) lcg;
 	uint32_t head0 = gba_together_session_head(s);
 	double wall0 = now_ms();
-	uint32_t rng = host ? 0xA11CEu : 0xB0Bu;
-	uint16_t keys = 0;
 	double end = wall0 + seconds * 1000.0;
+	uint32_t lastHashFrame = 0xFFFFFFFFu;
 	while (now_ms() < end) {
-		if (lcg(&rng) % 100 < 12) { keys = (uint16_t) (lcg(&rng) & 0x3FF); gba_together_session_set_keys(s, keys); }
-		if (gba_together_session_net_state(s) != 1) { fprintf(stderr, "link dropped mid-run\n"); break; }
-		sleep_ms(8);
+		uint32_t hf;
+		uint64_t h = gba_together_session_local_hash(s, &hf);
+		if (hf != lastHashFrame) { lastHashFrame = hf; printf("frame %5u  hash %016llx\n", hf, (unsigned long long) h); }
+		if (gba_together_session_net_state(s) != 1) { fprintf(stderr, "link state=%d mid-run\n", gba_together_session_net_state(s)); break; }
+		sleep_ms(4);
 	}
 	double wall = (now_ms() - wall0) / 1000.0;
 	uint32_t head1 = gba_together_session_head(s);

@@ -27,7 +27,9 @@
 #define PIXEL_COUNT (240 * 160)
 #define REMOTE_Q 256
 #define FRAME_NS (1000000000.0 / 59.727)
-#define HASH_EVERY 30     // cross-peer committed-hash cadence (frames)
+#ifndef HASH_EVERY
+#define HASH_EVERY 30     // cross-peer committed-hash cadence (frames); -D override for diagnostics
+#endif
 #define HASH_RING 128     // my-hash history for comparison (HASH_RING*HASH_EVERY frames)
 
 typedef struct GbaTogetherSession {
@@ -69,6 +71,8 @@ typedef struct GbaTogetherSession {
 	_Atomic uint64_t sumFrameUs;   // Σ per-frame work (µs); avg = sum/samples
 	_Atomic uint32_t frameSamples;
 	_Atomic uint32_t hashChecks, desyncs; // cross-peer committed-hash tripwire
+	_Atomic uint64_t lastLocalHash;       // latest locally-computed committed hash (diagnostics)
+	_Atomic uint32_t lastLocalHashFrame;  // the frame that hash covers
 	// my committed hashes keyed by frame, to compare when the peer's arrives.
 	uint64_t myHash[HASH_RING]; uint32_t myHashFrame[HASH_RING];
 	uint32_t lastPeerHashSeq;
@@ -281,6 +285,8 @@ static void* together_net_thread(void* arg) {
 				uint64_t h = gba_together_committed_hash(s->eng);
 				int idx = (int) ((cf / HASH_EVERY) % HASH_RING);
 				s->myHash[idx] = h; s->myHashFrame[idx] = (uint32_t) cf;
+				atomic_store(&s->lastLocalHash, h);
+				atomic_store(&s->lastLocalHashFrame, (uint32_t) cf);
 				GbaNetLinkSendHash(s->link, (uint32_t) cf, h);
 			}
 			uint32_t pf, pseq; uint64_t ph;
@@ -400,6 +406,14 @@ GBA_API uint32_t gba_together_session_avg_us(GbaTogetherSession* s) {
 GBA_API uint32_t gba_together_session_hash_checks(GbaTogetherSession* s) { return s ? atomic_load(&s->hashChecks) : 0; }
 GBA_API uint32_t gba_together_session_desyncs(GbaTogetherSession* s) { return s ? atomic_load(&s->desyncs) : 0; }
 
+// Latest locally-computed committed hash + the frame it covers (diagnostics: diff two peers'
+// per-frame sequences to find the exact first live-divergence frame).
+GBA_API uint64_t gba_together_session_local_hash(GbaTogetherSession* s, uint32_t* frame) {
+	if (!s) { if (frame) *frame = 0; return 0; }
+	if (frame) *frame = atomic_load(&s->lastLocalHashFrame);
+	return atomic_load(&s->lastLocalHash);
+}
+
 // Partner's HELLO display name (hash suffix stripped), once the handshake + ROM-match check
 // land; "" before then / for a solo session.
 GBA_API const char* gba_together_session_partner_name(GbaTogetherSession* s) {
@@ -480,6 +494,7 @@ GBA_API uint32_t gba_together_session_worst_us(GbaTogetherSession* s) { (void) s
 GBA_API uint32_t gba_together_session_avg_us(GbaTogetherSession* s) { (void) s; return 0; }
 GBA_API uint32_t gba_together_session_hash_checks(GbaTogetherSession* s) { (void) s; return 0; }
 GBA_API uint32_t gba_together_session_desyncs(GbaTogetherSession* s) { (void) s; return 0; }
+GBA_API uint64_t gba_together_session_local_hash(GbaTogetherSession* s, uint32_t* frame) { (void) s; if (frame) *frame = 0; return 0; }
 GBA_API const char* gba_together_session_partner_name(GbaTogetherSession* s) { (void) s; return ""; }
 GBA_API void gba_together_session_stop(GbaTogetherSession* s) { (void) s; }
 GBA_API void gba_together_session_set_keys(GbaTogetherSession* s, uint32_t keys) { (void) s; (void) keys; }

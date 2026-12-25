@@ -56,7 +56,7 @@ add_executable(together_bridge_p2p
 	"${CMAKE_CURRENT_SOURCE_DIR}/../gba_link_net.c")
 target_include_directories(together_bridge_p2p PRIVATE
 	"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
-target_compile_definitions(together_bridge_p2p PRIVATE ${MGBA_DEFINES} USE_PTHREADS GBA_ENABLE_TOGETHER)
+target_compile_definitions(together_bridge_p2p PRIVATE ${MGBA_DEFINES} USE_PTHREADS GBA_ENABLE_TOGETHER HASH_EVERY=5)
 target_link_libraries(together_bridge_p2p PRIVATE mgba)
 if(ANDROID)
 	target_link_libraries(together_bridge_p2p PRIVATE log)

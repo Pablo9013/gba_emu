@@ -125,7 +125,14 @@ static void save_core(struct mCore* core, uint8_t** buf, size_t* cap, size_t* le
 }
 static void load_core(struct mCore* core, const uint8_t* buf, size_t len) {
 	struct VFile* vf = VFileFromConstMemory(buf, len);
-	mCoreLoadStateNamed(core, vf, SAVESTATE_RTC); vf->close(vf);
+	// MUST match save_core's flags (RB_FLAGS): a snapshot saves the savedata (flash/SRAM), so
+	// the restore has to reload it too, or a rollback/committed-hash slot-load restores RAM+CPU
+	// while leaving the flash at its current (post-snapshot) state. Harmless with an empty save
+	// (no flash activity) — which is why it passed every null-save test — but with a REAL save
+	// and live flash writes the two peers' flash diverges and they desync within a few frames
+	// (found 2026-12-25: null-save P2P bit-identical for 2590 frames, but with the real FireRed/
+	// LeafGreen saves attached it desynced at frame 5). Load must be symmetric with save.
+	mCoreLoadStateNamed(core, vf, RB_FLAGS); vf->close(vf);
 }
 static uint64_t hash_ram(struct mCore* core) {
 	uint64_t h = 1469598103934665603ULL;
