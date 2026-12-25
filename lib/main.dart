@@ -494,35 +494,33 @@ class _LibraryScreenState extends State<LibraryScreen> {
       await widget.linkLaunchOverride!(a, b);
       return;
     }
-    // Debug builds only: offer the experimental "Together" engine (v2.2) alongside the
-    // normal local link. The engine is compiled out of release, so this choice never appears
-    // in a shipping build.
-    if (kDebugMode && mounted) {
-      final together = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Link mode (debug)'),
-          content: const Text('Local link = the normal two-games-on-one-phone link.\n'
-              'Together (debug) = the new input-rollback engine, solo render test.'),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Local link')),
-            TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Together (debug)')),
-          ],
-        ),
-      );
-      if (together == true) {
-        if (!mounted) return;
-        await Navigator.of(context).push(MaterialPageRoute<void>(
-          builder: (_) => TogetherLauncher(gameA: a, gameB: b),
-        ));
-        await widget.onReturnFromGame();
-        await _refresh();
-        return;
-      }
-    }
+    // Choose how to link: "together" over Wi-Fi on two devices (v2.2 — trade/battle with a
+    // friend, each phone runs both games and syncs inputs), or the local two-games-on-one-phone
+    // link. Together is the headline option.
     if (!mounted) return;
+    final mode = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Link play'),
+        content: const Text(
+            'Link together — play on two devices over Wi-Fi: each phone runs both games so '
+            'you can trade or battle with a friend.\n\n'
+            'Same device — run both games here on one screen.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, 'local'),
+              child: const Text('Same device')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, 'together'),
+              child: const Text('Link together')),
+        ],
+      ),
+    );
+    if (mode == null || !mounted) return;
     await Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => LinkedEmulatorScreen(gameA: a, gameB: b),
+      builder: (_) => mode == 'together'
+          ? TogetherLauncher(gameA: a, gameB: b)
+          : LinkedEmulatorScreen(gameA: a, gameB: b),
     ));
     await widget.onReturnFromGame();
     await _refresh();

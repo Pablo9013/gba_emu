@@ -1,18 +1,20 @@
-// together_debug_screen.dart — v2.2 I2.2(c)/I2.3b DEBUG screens.
+// together_debug_screen.dart — v2.2 Together ("Link together") UI. SHIPPED as of I2.5.
 //
-// TogetherLauncher: pick Solo / Host / Join. Solo runs both consoles in-process (idle remote)
-// to confirm the render path (I2.2c). Host/Join run a NETWORKED Together session — each phone
-// runs both consoles and exchanges only per-frame inputs over the real Wi-Fi transport (I2.3).
-// Join offers the existing NSD discovery list plus a manual IP field (NSD/mDNS doesn't cross
-// a NATed virtual network, e.g. a PC Android emulator's virtual adapter).
+// TogetherLauncher: pick Host / Join (or Solo practice). Host/Join run a NETWORKED Together
+// session — each phone runs both consoles and exchanges only per-frame inputs over the real
+// Wi-Fi transport. Join offers NSD discovery plus a manual IP field (NSD/mDNS doesn't cross a
+// NATed network, and some routers isolate clients — a hotspot is the fallback). Solo runs both
+// consoles on one phone (idle remote) for practice / render check.
 //
-// TogetherDebugScreen: drives one session and renders the LOCAL console via a Ticker + painter.
-// Debug builds only (the engine is compiled out of release). Not the shipping UI (I2.4).
+// TogetherDebugScreen: drives one session and renders the LOCAL console via a Ticker + painter,
+// with audio. The on-screen engine counters show only in debug builds; shipping shows a short
+// status line. (Class/file keep the historical "debug" name; it is the real shipping screen.)
 
 import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -93,7 +95,7 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Together (debug)')),
+      appBar: AppBar(title: const Text('Link together')),
       body: Padding(
         padding: const EdgeInsets.all(20),
         child:
@@ -101,22 +103,24 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
           Text(_label, style: const TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 6),
           const Text(
-              'Both phones must pick the SAME two games. Host runs console A '
-              '(first game); Join runs console B (second game).',
+              'Both phones must have the SAME two games and be on the same Wi-Fi. '
+              'One player taps Host, the other taps Join and picks it from the list.\n'
+              'Tip: if Join can’t find the host, use one phone’s Wi-Fi hotspot (some '
+              'routers block phone-to-phone connections).',
               style: TextStyle(fontSize: 12, color: Colors.grey)),
           const SizedBox(height: 20),
           FilledButton(
-              onPressed: () => _open(TogetherMode.solo),
-              child: const Text('Solo (this phone only)')),
-          const SizedBox(height: 10),
-          FilledButton(
               onPressed: () => _open(TogetherMode.host),
-              child: const Text('Host over Wi-Fi')),
+              child: const Text('Host')),
           const SizedBox(height: 10),
           OutlinedButton(
               onPressed: _browsing ? null : _startBrowsing,
               child:
-                  Text(_browsing ? 'Searching for hosts…' : 'Join over Wi-Fi')),
+                  Text(_browsing ? 'Searching for hosts…' : 'Join')),
+          const SizedBox(height: 10),
+          TextButton(
+              onPressed: () => _open(TogetherMode.solo),
+              child: const Text('Solo (one phone, practice)')),
           const SizedBox(height: 10),
           // Manual fallback: NSD/mDNS discovery doesn't cross a NATed virtual network
           // (e.g. an Android emulator's virtual adapter), so a joiner there needs to type
@@ -147,8 +151,14 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
             Expanded(
               child: _hosts.isEmpty
                   ? const Center(
-                      child: Text('No hosts yet…',
-                          style: TextStyle(color: Colors.grey)))
+                      child: Padding(
+                          padding: EdgeInsets.all(16),
+                          child: Text(
+                              'No hosts found yet…\nMake sure the other phone tapped Host and '
+                              'both are on the same Wi-Fi. If it still doesn’t appear, try one '
+                              'phone’s hotspot and type its IP below.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: Colors.grey))))
                   : ListView(children: [
                       for (final h in _hosts)
                         ListTile(
@@ -385,6 +395,25 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     }
   }
 
+  // Short, user-facing status (no dev counters) shown under the game in shipping builds.
+  String _userLine(TogetherSession s) {
+    switch (s.netState) {
+      case 0:
+        return widget.mode == TogetherMode.host ? 'waiting for a friend…' : 'connecting…';
+      case 2:
+        return 'could not link (version mismatch)';
+      case 3:
+        return 'disconnected';
+      case 4:
+        return 'game files don’t match your friend’s';
+      case 5:
+        return 'link lost — your save is safe; reconnect to try again';
+      default:
+        final who = s.partnerName;
+        return who.isEmpty ? 'linked · in sync' : 'linked with $who · in sync';
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = _session;
@@ -393,7 +422,7 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
-          title: const Text('Together (debug)'), backgroundColor: Colors.black),
+          title: const Text('Together'), backgroundColor: Colors.black),
       body: _error != null
           ? Center(
               child: Padding(
@@ -453,9 +482,12 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
                   Padding(
                     padding: const EdgeInsets.all(6),
                     child: Text(
-                      'head ${s?.headFrame ?? 0} · confirmed ${s?.confirmedFrame ?? 0} · '
-                      'rollbacks ${s?.rollbacks ?? 0} · ui ${_fps.toStringAsFixed(0)} fps'
-                      '${_networked && s != null ? "\n${_netLine(s)}" : ""}',
+                      // Shipping: a short status line. Debug: full engine counters for diagnosis.
+                      kDebugMode
+                          ? 'head ${s?.headFrame ?? 0} · confirmed ${s?.confirmedFrame ?? 0} · '
+                              'rollbacks ${s?.rollbacks ?? 0} · ui ${_fps.toStringAsFixed(0)} fps'
+                              '${_networked && s != null ? "\n${_netLine(s)}" : ""}'
+                          : (_networked && s != null ? _userLine(s) : ''),
                       textAlign: TextAlign.center,
                       style: TextStyle(
                           color: (_networked && s != null && s.desyncs > 0)
