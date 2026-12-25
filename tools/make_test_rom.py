@@ -686,6 +686,84 @@ def _build_keylink() -> bytes:
     return _pack_rom(code, b"KEYLINK\0\0", b"ZKEY")
 
 
+def _build_keylinkdata() -> bytes:
+    """Like keylink, but the CABLE PAYLOAD depends on input. Each loop:
+        acc = acc*5 + KEYINPUT        (fold input into EWRAM acc, as keylink)
+        SIOMLT_SEND = acc             (send the acc over the cable — not a constant)
+        <transfer>
+        acc = acc + partnerSlot       (fold the RECEIVED partner word back into state)
+    So a mispredicted input changes what crosses the cable AND what the partner
+    receives — exercising rollback-resim of a transfer whose payload depends on the
+    (divergent) simulated state. Plain keylink sends a constant id+1, so its transfers
+    are input-INDEPENDENT and never stress this path; a real Pokémon trade's bytes ARE
+    game state, exactly like this. Screen is filled a constant color (irrelevant to the
+    EWRAM/IWRAM desync oracle). r13 = &acc (EWRAM)."""
+    MULTI = 0x2000
+    START = 0x80
+    SLAVE = 0x04
+    RED = 0x001F
+    code = [
+        dp_imm(MOV, 0, 0, 0x04000000),      # 0: I/O base
+        dp_imm(ADD, 1, 0, 0x100),           # 1: SIO window base (0x04000100)
+        dp_imm(MOV, 2, 0, 0x400),           # 2
+        dp_imm(ORR, 2, 2, 0x3),             # 3
+        strh_imm(2, 0, 0x00),               # 4: DISPCNT = mode 3 + BG2
+        dp_imm(MOV, 2, 0, 0x00),            # 5
+        strh_imm(2, 1, 0x34),               # 6: RCNT = 0 (serial)
+        dp_imm(MOV, 13, 0, 0x02000000),     # 7: r13 = &acc (EWRAM)
+        dp_imm(MOV, 2, 0, 0x00),            # 8: acc = 0
+        strh_imm(2, 13, 0x00),              # 9: [acc] = 0
+        dp_imm(MOV, 2, 0, MULTI),           # 10
+        strh_imm(2, 1, 0x28),               # 11: SIOCNT = multi
+        # loop: (index 12) — fold KEYINPUT into acc.
+        ldrh_imm(2, 1, 0x30),               # 12: r2 = KEYINPUT
+        ldrh_imm(3, 13, 0x00),              # 13: r3 = acc
+        dp_reg(ADD, 3, 3, 3, LSL, 2),       # 14: acc*5
+        dp_reg(ADD, 3, 3, 2),               # 15: + KEYINPUT
+        strh_imm(3, 13, 0x00),              # 16: acc = acc*5 + key
+        # --- SIO body: SEND acc (input-dependent payload) ---
+        dp_imm(MOV, 3, 0, MULTI),           # 17
+        strh_imm(3, 1, 0x28),               # 18: SIOCNT refresh (id/slave)
+        ldrh_imm(2, 1, 0x28),               # 19: r2 = SIOCNT
+        ldrh_imm(4, 13, 0x00),              # 20: r4 = acc  (payload)
+        strh_imm(4, 1, 0x2A),               # 21: SIOMLT_SEND = acc
+        dp_imm(TST, 0, 2, SLAVE, s=1),      # 22: child?
+        0,                                  # 23: bne recv (patched)
+        dp_imm(MOV, 5, 0, MULTI | START),   # 24
+        strh_imm(5, 1, 0x28),               # 25: SIOCNT = start (owner)
+        # spin: (index 26)
+        ldrh_imm(6, 1, 0x28),               # 26: r6 = SIOCNT
+        dp_imm(TST, 0, 6, START, s=1),      # 27: busy?
+        0,                                  # 28: bne spin (patched)
+        # recv: (index 29) read partner slot and fold it into acc.
+        dp_reg(MOV, 3, 0, 2, LSR, 4),       # 29: r3 = id
+        dp_imm(AND, 3, 3, 0x3),             # 30
+        dp_imm(EOR, 6, 3, 0x1),             # 31: partnerId
+        dp_imm(ADD, 7, 1, 0x20),            # 32: &SIOMULTI0
+        dp_reg(ADD, 7, 7, 6, LSL, 1),       # 33: += partnerId*2
+        ldrh_imm(8, 7, 0x00),               # 34: r8 = partner slot (partner's acc)
+        ldrh_imm(9, 13, 0x00),              # 35: r9 = acc
+        dp_reg(ADD, 9, 9, 8),               # 36: acc + partner
+        strh_imm(9, 13, 0x00),              # 37: acc += partner slot
+        # fill: constant color (screen irrelevant to the hash oracle).
+        dp_imm(MOV, 10, 0, RED),            # 38
+        dp_reg(ORR, 10, 10, 10, LSL, 16),   # 39
+        dp_imm(MOV, 11, 0, 0x06000000),     # 40: VRAM
+        dp_imm(MOV, 12, 0, 0x12C00),        # 41: 240*160*2
+        # fill: (index 42)
+        str_post(10, 11, 4),                # 42
+        dp_imm(SUB, 12, 12, 0x4, s=1),      # 43
+        0,                                  # 44: bne fill (patched)
+        0,                                  # 45: b loop (patched)
+    ]
+    loop_i, spin_i, recv_i, fill_i = 12, 26, 29, 42
+    code[23] = branch(NE, CODE + 23 * 4, CODE + recv_i * 4)
+    code[28] = branch(NE, CODE + 28 * 4, CODE + spin_i * 4)
+    code[44] = branch(NE, CODE + 44 * 4, CODE + fill_i * 4)
+    code[45] = branch(AL, CODE + 45 * 4, CODE + loop_i * 4)
+    return _pack_rom(code, b"KEYLNKD\0", b"ZKYD")
+
+
 def build_link(mode: str = "multi") -> bytes:
     """A link-cable test ROM.
 
@@ -711,6 +789,8 @@ def build_link(mode: str = "multi") -> bytes:
         return _build_rbvar()
     if mode == "keylink":
         return _build_keylink()
+    if mode == "keylinkdata":
+        return _build_keylinkdata()
     if mode != "multi":
         raise ValueError(f"unsupported link mode {mode!r}")
     MULTI = 0x2000            # SIOCNT multiplayer mode
@@ -792,8 +872,10 @@ if __name__ == "__main__":
     rbfix = "--link-rbfix" in args
     rbvar = "--link-rbvar" in args
     keylink = "--link-keylink" in args
+    keylinkdata = "--link-keylinkdata" in args
     flags = ("--soundbias", "--link", "--link-n32-owner", "--link-n32-child",
-             "--link-strict", "--link-rbfix", "--link-rbvar", "--link-keylink")
+             "--link-strict", "--link-rbfix", "--link-rbvar", "--link-keylink",
+             "--link-keylinkdata")
     args = [a for a in args if a not in flags]
     if n32_owner:
         data, kind, default = build_link("n32owner"), " (link cable, normal-32 owner)", "link_n32_owner.gba"
@@ -803,6 +885,8 @@ if __name__ == "__main__":
         data, kind, default = build_link("rbfix"), " (link cable, fixed-cadence rollback)", "link_rbfix.gba"
     elif rbvar:
         data, kind, default = build_link("rbvar"), " (link cable, variable-cadence rollback)", "link_rbvar.gba"
+    elif keylinkdata:
+        data, kind, default = build_link("keylinkdata"), " (link cable, sends KEYINPUT acc over the wire)", "link_keylinkdata.gba"
     elif keylink:
         data, kind, default = build_link("keylink"), " (link cable, folds KEYINPUT into RAM)", "link_keylink.gba"
     elif strict:

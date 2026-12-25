@@ -244,6 +244,19 @@ if(GBA_BRIDGE_TESTS)
 		target_compile_definitions(together_rtc_race_test PRIVATE _GNU_SOURCE)
 	endif()
 	target_link_libraries(together_rtc_race_test PRIVATE mgba Threads::Threads)
+	# Diagnostic (2026-12-25): compare a speculating+rollback engine against a non-speculative
+	# reference to localize the input-dependent-transfer rollback desync (keylinkdata ROM).
+	add_executable(together_rollback_ref_test test/together_rollback_ref_test.c gba_together.c)
+	target_include_directories(together_rollback_ref_test PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(together_rollback_ref_test PRIVATE ${MGBA_DEFINES})
+	if(NOT WIN32)
+		target_compile_definitions(together_rollback_ref_test PRIVATE USE_PTHREADS)
+	endif()
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		target_compile_definitions(together_rollback_ref_test PRIVATE _GNU_SOURCE)
+	endif()
+	target_link_libraries(together_rollback_ref_test PRIVATE mgba Threads::Threads)
 	# Regression (2026-12-18): a REAL two-different-ROM pair (every other test used one ROM
 	# for both slots), matching the live two-device scenario exactly.
 	add_executable(together_pair_test test/together_pair_test.c gba_together.c)

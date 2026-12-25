@@ -147,7 +147,14 @@ static uint64_t hash_ram(struct mCore* core) {
 	return h;
 }
 
-// Raw lockstep snapshot/restore (workaround for mGBA's event-leak, §16.6).
+// Raw lockstep snapshot/restore (workaround for mGBA's event-leak, §16.6). A byte-exact copy of
+// the live shared coordinator + both player structs, overwriting mGBA's own extdata restore after
+// each core load. REQUIRED, not optional: mGBA's lockstep (de)serialize is lossy for this foreign
+// cooperative setup and drains a player's event free-list over repeated rollback save/loads,
+// segfaulting in _enqueueEvent (lockstep.c:887 — confirmed via ASan 2026-12-25 the instant this is
+// removed). The raw copy is strictly MORE faithful than the extdata rebuild (exact bytes incl. the
+// intra-player event list and an in-flight transfer), so it is the correct restore, not a
+// corruption. Keep it.
 static void lock_cap(GbaTogether* t, uint8_t* coordDst, uint8_t plDst[2][sizeof(struct GBASIOLockstepPlayer)]) {
 	memcpy(coordDst, &t->coord, sizeof(t->coord));
 	memcpy(plDst[0], t->pl[0], sizeof(struct GBASIOLockstepPlayer));
@@ -317,3 +324,27 @@ uint64_t gba_together_committed_hash(GbaTogether* t) {
 }
 uint32_t gba_together_rollbacks(const GbaTogether* t) { return t->rollbacks; }
 uint64_t gba_together_resim_frames(const GbaTogether* t) { return t->resimFrames; }
+
+// Diagnostic (2026-12-25): per-core, per-region committed fingerprint + the acc word, so a test
+// can see WHICH console/region diverges after a rollback. out[0..3] = {c0 EWRAM, c0 IWRAM,
+// c1 EWRAM, c1 IWRAM} FNV hashes; out[4]/out[5] = c0/c1 EWRAM[0] (keylinkdata's acc).
+static uint64_t hash_region(struct mCore* core, uint32_t lo, uint32_t hi) {
+	uint64_t h = 1469598103934665603ULL;
+	for (uint32_t a = lo; a < hi; a += 4) {
+		uint32_t v = core->busRead32(core, a);
+		for (int k = 0; k < 4; ++k) { h ^= (v >> (8 * k)) & 0xFF; h *= 1099511628211ULL; }
+	}
+	return h;
+}
+void gba_together_committed_probe(GbaTogether* t, uint64_t out[6]) {
+	for (int i = 0; i < 6; ++i) out[i] = 0;
+	if (t->lastConfirmed < 0) return;
+	slot_load(t, t->lastConfirmed % RING);
+	out[0] = hash_region(t->c[0].core, 0x02000000u, 0x02040000u);
+	out[1] = hash_region(t->c[0].core, 0x03000000u, 0x03008000u);
+	out[2] = hash_region(t->c[1].core, 0x02000000u, 0x02040000u);
+	out[3] = hash_region(t->c[1].core, 0x03000000u, 0x03008000u);
+	out[4] = t->c[0].core->busRead32(t->c[0].core, 0x02000000u);
+	out[5] = t->c[1].core->busRead32(t->c[1].core, 0x02000000u);
+	if (t->head > 0) slot_load(t, (int) (t->head - 1) % RING);
+}

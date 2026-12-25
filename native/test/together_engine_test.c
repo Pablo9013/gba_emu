@@ -70,6 +70,7 @@ int main(int argc, char** argv) {
 	if (argc < 2) { fprintf(stderr, "usage: %s keylink.gba [N]\n", argv[0]); return 2; }
 	int N = argc >= 3 ? atoi(argv[2]) : 120;
 	printf("=== Together I2.1: gba_together engine, two peers ===\n");
+	run(argv[1], N, 3, 2, 0); // control: no mispredict (isolates ROM nondeterminism from rollback bugs)
 	run(argv[1], N, 3, 2, 5);
 	run(argv[1], N, 3, 2, 20);
 	run(argv[1], N, 4, 3, 50);
