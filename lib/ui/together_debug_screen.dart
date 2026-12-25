@@ -11,6 +11,8 @@
 // status line. (Class/file keep the historical "debug" name; it is the real shipping screen.)
 
 import 'dart:async';
+import 'dart:io' show Platform;
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -21,6 +23,7 @@ import 'package:flutter/scheduler.dart';
 import '../emulator/game_library.dart';
 import '../emulator/together_core.dart';
 import '../emulator/together_save_sync.dart';
+import 'bt_link.dart';
 import 'video.dart';
 import 'wifi_discovery.dart';
 
@@ -36,7 +39,9 @@ const int _kRight = 0x010,
 // Fixed port for Together debug sessions (distinct, debug-only).
 const int _togetherPort = 47900;
 
-enum TogetherMode { solo, host, join }
+enum TogetherMode { solo, host, join, btHost, btJoin }
+
+bool _isBt(TogetherMode m) => m == TogetherMode.btHost || m == TogetherMode.btJoin;
 
 // ---------------------------------------------------------------------------
 // Launcher: Solo / Host / Join, reusing the Wi-Fi (NSD) discovery for Join.
@@ -57,6 +62,9 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
   bool _browsing = false;
   final _ipController = TextEditingController();
 
+  BtLink? _bt;
+  StreamSubscription<BtLinkEvent>? _btSub;
+
   String get _label => '${widget.gameA.name} ↔ ${widget.gameB.name}';
 
   @override
@@ -64,7 +72,198 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
     _sub?.cancel();
     _discovery.dispose();
     _ipController.dispose();
+    _btSub?.cancel();
+    _bt?.stop(); // if we navigated to the screen, _bt is already null (ownership handed over)
     super.dispose();
+  }
+
+  void _snack(String m) {
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+  }
+
+  // --- Bluetooth connect (reuses the v2.0 BT connect flow, then runs a Together session) ------
+  String _code() => (1000 + math.Random().nextInt(9000)).toString();
+
+  Future<void> _btHostTap() async {
+    final bt = _bt ??= BtLink();
+    if (!await bt.ensurePermissions()) {
+      _snack('Allow Bluetooth / Nearby devices, then tap again.');
+      return;
+    }
+    await _btListen();
+    final code = _code();
+    await bt.host(code);
+    if (mounted) _showHosting(code);
+  }
+
+  Future<void> _btJoinTap() async {
+    final bt = _bt ??= BtLink();
+    if (!await bt.ensurePermissions()) {
+      _snack('Allow Bluetooth / Nearby devices, then tap again.');
+      return;
+    }
+    if (mounted) _showBtDevices();
+  }
+
+  // Shared event handler for the connect phase (host accept / join code).
+  Future<void> _btListen() async {
+    await _btSub?.cancel();
+    _btSub = _bt!.events().listen((e) async {
+      switch (e.type) {
+        case 'connected': // host: a joiner connected (our code is on screen)
+          if (mounted) Navigator.of(context, rootNavigator: true).maybePop(); // close hosting dialog
+          await _goBt(TogetherMode.btHost);
+        case 'codeReceived': // join: confirm the code matches the host's screen
+          final ok = await _confirmCode(e.code ?? '????', e.remote ?? 'the other phone');
+          if (ok) {
+            await _goBt(TogetherMode.btJoin);
+          } else {
+            await _bt?.stop();
+            _bt = null;
+          }
+        case 'error':
+          if (mounted) Navigator.of(context, rootNavigator: true).maybePop();
+          _snack('Bluetooth: ${e.message ?? 'failed'}');
+          await _bt?.stop();
+          _bt = null;
+      }
+    });
+  }
+
+  // Hand the connected link to the render screen (it does save-sync + startNetBt + attach).
+  Future<void> _goBt(TogetherMode mode) async {
+    await _btSub?.cancel();
+    _btSub = null;
+    final bt = _bt;
+    _bt = null; // ownership moves to the screen, which stops it on dispose
+    if (bt == null || !mounted) {
+      bt?.stop();
+      return;
+    }
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => TogetherDebugScreen(
+          gameA: widget.gameA, gameB: widget.gameB, mode: mode, btLink: bt),
+    ));
+  }
+
+  Future<bool> _confirmCode(String code, String remote) async {
+    if (!mounted) return false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Confirm the code'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          Text('Connected to $remote.'),
+          const SizedBox(height: 8),
+          const Text('Does this code match the other phone?'),
+          const SizedBox(height: 12),
+          Text(code,
+              style: const TextStyle(
+                  fontSize: 32, fontWeight: FontWeight.bold, letterSpacing: 6)),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('No, cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Yes, link')),
+        ],
+      ),
+    );
+    return ok ?? false;
+  }
+
+  void _showHosting(String code) {
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Hosting over Bluetooth'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Text('On the other phone: Link together → Bluetooth → Join → pick this '
+              'device, then confirm this code:'),
+          const SizedBox(height: 12),
+          Text(code,
+              style: const TextStyle(
+                  fontSize: 32, fontWeight: FontWeight.bold, letterSpacing: 6)),
+          const SizedBox(height: 12),
+          const Row(mainAxisSize: MainAxisSize.min, children: [
+            SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+            SizedBox(width: 10),
+            Text('Waiting…'),
+          ]),
+        ]),
+        actions: [
+          TextButton(
+              onPressed: () {
+                Navigator.pop(ctx);
+                _bt?.stop();
+                _bt = null;
+              },
+              child: const Text('Cancel')),
+        ],
+      ),
+    );
+  }
+
+  // Bottom sheet: paired + freshly-discovered devices to join.
+  void _showBtDevices() {
+    final found = <String, BtDevice>{};
+    StreamSubscription<BtLinkEvent>? discSub;
+    var initialized = false;
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setSheet) {
+        if (!initialized) {
+          initialized = true;
+          discSub = _bt!.events().listen((e) {
+            if (e.type == 'found' && e.device != null) {
+              found[e.device!.address] = e.device!;
+              setSheet(() {});
+            }
+          });
+          _bt!.paired().then((list) {
+            for (final d in list) {
+              found.putIfAbsent(d.address, () => d);
+            }
+            if (ctx.mounted) setSheet(() {});
+          });
+          _bt!.startDiscovery();
+        }
+        final devices = found.values.toList();
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Text('Pick the host phone',
+                  style: TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              if (devices.isEmpty)
+                const Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+                      SizedBox(width: 10),
+                      Text('Searching for devices…'),
+                    ])),
+              for (final d in devices)
+                ListTile(
+                  leading: Icon(d.paired ? Icons.bluetooth_connected : Icons.bluetooth),
+                  title: Text(d.name.isEmpty ? d.address : d.name),
+                  subtitle: Text(d.paired ? 'paired' : d.address),
+                  onTap: () async {
+                    await discSub?.cancel();
+                    await _bt!.stopDiscovery();
+                    if (ctx.mounted) Navigator.pop(ctx);
+                    await _btListen();
+                    await _bt!.join(d.address);
+                  },
+                ),
+            ]),
+          ),
+        );
+      }),
+    ).whenComplete(() {
+      discSub?.cancel();
+      _bt?.stopDiscovery();
+    });
   }
 
   Future<void> _open(TogetherMode mode,
@@ -96,28 +295,46 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Link together')),
-      body: Padding(
+      body: SingleChildScrollView(
         padding: const EdgeInsets.all(20),
         child:
             Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           Text(_label, style: const TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 6),
           const Text(
-              'Both phones must have the SAME two games and be on the same Wi-Fi. '
-              'One player taps Host, the other taps Join and picks it from the list.\n'
-              'Tip: if Join can’t find the host, use one phone’s Wi-Fi hotspot (some '
-              'routers block phone-to-phone connections).',
+              'Both phones must have the SAME two games. One player hosts, the other joins. '
+              'Use Wi-Fi (same network) or Bluetooth (no network needed).',
               style: TextStyle(fontSize: 12, color: Colors.grey)),
           const SizedBox(height: 20),
+          const Text('Wi-Fi', style: TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 2),
+          const Text(
+              'Tip: if Join can’t find the host, use one phone’s Wi-Fi hotspot (some routers '
+              'block phone-to-phone connections).',
+              style: TextStyle(fontSize: 11, color: Colors.grey)),
+          const SizedBox(height: 8),
           FilledButton(
               onPressed: () => _open(TogetherMode.host),
-              child: const Text('Host')),
-          const SizedBox(height: 10),
+              child: const Text('Host over Wi-Fi')),
+          const SizedBox(height: 8),
           OutlinedButton(
               onPressed: _browsing ? null : _startBrowsing,
-              child:
-                  Text(_browsing ? 'Searching for hosts…' : 'Join')),
-          const SizedBox(height: 10),
+              child: Text(_browsing ? 'Searching for hosts…' : 'Join over Wi-Fi')),
+          if (Platform.isAndroid) ...[
+            const SizedBox(height: 18),
+            const Text('Bluetooth', style: TextStyle(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 2),
+            const Text('No Wi-Fi needed — pair the two phones in Android settings first for '
+                'the smoothest connect.',
+                style: TextStyle(fontSize: 11, color: Colors.grey)),
+            const SizedBox(height: 8),
+            FilledButton.tonal(
+                onPressed: _btHostTap, child: const Text('Host over Bluetooth')),
+            const SizedBox(height: 8),
+            OutlinedButton(
+                onPressed: _btJoinTap, child: const Text('Join over Bluetooth')),
+          ],
+          const SizedBox(height: 14),
           TextButton(
               onPressed: () => _open(TogetherMode.solo),
               child: const Text('Solo (one phone, practice)')),
@@ -147,29 +364,23 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
             ),
           ]),
           const SizedBox(height: 12),
+          if (_browsing && _hosts.isEmpty)
+            const Padding(
+                padding: EdgeInsets.all(16),
+                child: Text(
+                    'No hosts found yet…\nMake sure the other phone tapped Host and '
+                    'both are on the same Wi-Fi. If it still doesn’t appear, try one '
+                    'phone’s hotspot and type its IP below.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.grey))),
           if (_browsing)
-            Expanded(
-              child: _hosts.isEmpty
-                  ? const Center(
-                      child: Padding(
-                          padding: EdgeInsets.all(16),
-                          child: Text(
-                              'No hosts found yet…\nMake sure the other phone tapped Host and '
-                              'both are on the same Wi-Fi. If it still doesn’t appear, try one '
-                              'phone’s hotspot and type its IP below.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(color: Colors.grey))))
-                  : ListView(children: [
-                      for (final h in _hosts)
-                        ListTile(
-                          leading: const Icon(Icons.wifi),
-                          title: Text(h.name),
-                          subtitle: Text('${h.host}:${h.port}'),
-                          onTap: () => _open(TogetherMode.join,
-                              host: h.host, port: h.port),
-                        ),
-                    ]),
-            ),
+            for (final h in _hosts)
+              ListTile(
+                leading: const Icon(Icons.wifi),
+                title: Text(h.name),
+                subtitle: Text('${h.host}:${h.port}'),
+                onTap: () => _open(TogetherMode.join, host: h.host, port: h.port),
+              ),
         ]),
       ),
     );
@@ -187,12 +398,14 @@ class TogetherDebugScreen extends StatefulWidget {
     this.mode = TogetherMode.solo,
     this.host,
     this.port = _togetherPort,
+    this.btLink,
   });
   final GameFiles gameA;
   final GameFiles gameB;
   final TogetherMode mode;
   final String? host; // for join
   final int port;
+  final BtLink? btLink; // for btHost/btJoin: the already-connected RFCOMM link
 
   @override
   State<TogetherDebugScreen> createState() => _TogetherDebugScreenState();
@@ -221,8 +434,12 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     super.initState();
     if (widget.mode == TogetherMode.solo) {
       _startSolo();
+    } else if (_isBt(widget.mode)) {
+      // Bluetooth: save-sync + session over the already-connected RFCOMM socket.
+      setState(() => _syncingSaves = true);
+      _btSyncThenStart();
     } else {
-      // Networked: sync each console's CURRENT save with the partner BEFORE the engine
+      // Networked (Wi-Fi): sync each console's CURRENT save with the partner BEFORE the engine
       // starts. Together replicate-simulates BOTH consoles on both devices, so mismatched
       // starting save data for either console is a real desync source the I2.4 ROM-match
       // check can't catch (that only hashes the immutable ROM file). See
@@ -230,6 +447,44 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
       setState(() => _syncingSaves = true);
       _syncThenStartNet();
     }
+  }
+
+  // Bluetooth: the RFCOMM socket is already connected (launcher did host/join + code). Sync saves
+  // over it, start the BT session, then attach the Kotlin pump to the native byte-ring transport.
+  Future<void> _btSyncThenStart() async {
+    final a = widget.gameA, b = widget.gameB;
+    final bt = widget.btLink;
+    if (bt == null) {
+      setState(() { _syncingSaves = false; _error = 'Bluetooth link missing.'; });
+      return;
+    }
+    final host = widget.mode == TogetherMode.btHost;
+    try {
+      await bt.exchangeSaves(
+          isHost: host,
+          saveA: a.save.existsSync() ? a.save.path : null,
+          saveB: b.save.existsSync() ? b.save.path : null);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() { _syncingSaves = false; _error = 'Could not sync saves over Bluetooth: $e'; });
+      return;
+    }
+    if (!mounted) return;
+    // Re-read save paths (the exchange may have replaced one with the partner's current save).
+    final saveA = a.save.existsSync() ? a.save.path : null;
+    final saveB = b.save.existsSync() ? b.save.path : null;
+    final s = TogetherSession.startNetBt(
+        romA: a.rom.path, saveA: saveA, romB: b.rom.path, saveB: saveB,
+        role: host ? 0 : 1, name: host ? 'host' : 'join', inputDelay: 0);
+    if (s == null) {
+      setState(() { _syncingSaves = false; _error = 'Together engine unavailable.'; });
+      return;
+    }
+    await bt.attach(s.btTransport); // start pumping the socket <-> the input stream
+    if (!mounted) { s.dispose(); return; }
+    _session = s;
+    setState(() => _syncingSaves = false);
+    _ticker = createTicker(_onTick)..start();
   }
 
   void _startSolo() {
@@ -366,6 +621,9 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   @override
   void dispose() {
     _ticker?.dispose();
+    // BT: stop the Kotlin pump (joins its reader/writer threads) BEFORE the native session frees
+    // the byte-ring transport, so the pump never touches freed memory.
+    widget.btLink?.stop();
     _session?.dispose();
     _image?.dispose();
     super.dispose();

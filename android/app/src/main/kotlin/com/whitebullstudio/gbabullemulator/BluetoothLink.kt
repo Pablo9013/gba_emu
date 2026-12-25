@@ -15,6 +15,9 @@ import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
 
 // BT2: connecting two phones over Bluetooth RFCOMM for link play. Mirrors the Wi-Fi
@@ -61,6 +64,8 @@ class BluetoothLink(private val activity: Activity, messenger: io.flutter.plugin
                 "stopDiscovery" -> { stopDiscovery(); result.success(null) }
                 "host" -> { startHost(call.argument<String>("code") ?: "0000"); result.success(null) }
                 "join" -> { startJoin(call.argument<String>("address")); result.success(null) }
+                "exchangeSaves" -> exchangeSaves(call.argument<Boolean>("isHost") ?: false,
+                    call.argument<String>("saveA"), call.argument<String>("saveB"), result)
                 "attach" -> { attach(call.argument<Long>("handle") ?: 0L); result.success(null) }
                 "stop" -> { stop(); result.success(null) }
                 else -> result.notImplemented()
@@ -188,6 +193,55 @@ class BluetoothLink(private val activity: Activity, messenger: io.flutter.plugin
                 emit(mapOf("event" to "codeReceived", "remote" to deviceName(dev), "code" to code))
             } catch (e: Exception) { emit(err(e.message ?: "connect failed")) }
         }, "gba-bt-join").also { it.start() }
+    }
+
+    // Save-sync over the held RFCOMM socket, BEFORE attach (Together needs both consoles' current
+    // saves equalized or the two phones desync — same exchange as together_save_sync.dart, but BT
+    // has no TCP so it runs here on the socket). Length-prefixed (4B big-endian) per file; 0 = no
+    // save (the receiver deletes its local copy so both start that console fresh). Fixed order:
+    // host sends A then receives B; join receives A then sends B. Runs on a worker; completes the
+    // method result when done. Must happen after the code exchange and before attach (sequential
+    // on the same stream, matched on both sides).
+    private fun exchangeSaves(isHost: Boolean, saveA: String?, saveB: String?, result: MethodChannel.Result) {
+        val sock = socket
+        if (sock == null) { result.error("no_socket", "not connected", null); return }
+        Thread({
+            try {
+                if (isHost) { sendFile(sock, saveA); recvFile(sock, saveB) }
+                else { recvFile(sock, saveA); sendFile(sock, saveB) }
+                main.post { result.success(null) }
+            } catch (e: Exception) {
+                main.post { result.error("exchange_failed", e.message ?: "save sync failed", null) }
+            }
+        }, "gba-bt-savesync").start()
+    }
+
+    private fun sendFile(sock: BluetoothSocket, path: String?) {
+        val f = if (path != null) File(path) else null
+        val bytes = if (f != null && f.exists()) f.readBytes() else ByteArray(0)
+        val len = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(bytes.size).array()
+        sock.outputStream.write(len)
+        if (bytes.isNotEmpty()) sock.outputStream.write(bytes)
+        sock.outputStream.flush()
+    }
+
+    private fun recvFile(sock: BluetoothSocket, path: String?) {
+        val len = ByteBuffer.wrap(readN(sock, 4)).order(ByteOrder.BIG_ENDIAN).int
+        if (len < 0) throw java.io.IOException("bad save length")
+        if (len == 0) { if (path != null) File(path).delete(); return }
+        val data = readN(sock, len)
+        if (path != null) File(path).writeBytes(data)
+    }
+
+    private fun readN(sock: BluetoothSocket, n: Int): ByteArray {
+        val buf = ByteArray(n)
+        var off = 0
+        while (off < n) {
+            val r = sock.inputStream.read(buf, off, n - off)
+            if (r < 0) throw java.io.IOException("socket closed before all bytes arrived")
+            off += r
+        }
+        return buf
     }
 
     // Dart created the native link and gives us the ByteTransport handle: start pumping

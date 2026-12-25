@@ -14,6 +14,7 @@
 
 #include "gba_together.h"
 #include "gba_link_net.h" // reuse the v2.0 Wi-Fi transport for the input stream (§17)
+#include "gba_link_net_internal.h" // BT: byte-ring transport + GbaNetLinkStartWithTransport
 #include "audio_backend.h" // local-console audio output (Oboe on Android, silent null elsewhere)
 
 #include <mgba-util/audio-buffer.h>
@@ -68,6 +69,7 @@ typedef struct GbaTogetherSession {
 
 	// --- networked session (I2.3): inputs over the real Wi-Fi transport --------
 	GbaNetLink* link;            // NULL => solo; else the input stream runs over this
+	void* btTransport;           // BT: ByteTransport* when the link runs over Bluetooth (else NULL)
 	char *romA, *saveA, *romB, *saveB, *host, *name; // owned copies (engine built on the thread)
 	int role, port, inputDelay;  // role = localPlayer (host 0 / guest 1); inputDelay<=0 => adaptive
 	uint32_t appVersion;
@@ -160,12 +162,14 @@ static void together_audio_setup(GbaTogetherSession* s) {
 	mAudioResamplerInit(&s->resampler, mINTERPOLATOR_COSINE);
 	mAudioResamplerSetSource(&s->resampler, gba_together_local_audio_buffer(s->eng), s->audioCoreRate, true);
 	mAudioResamplerSetDestination(&s->resampler, &s->resampleDest, deviceRate);
-	// Pre-fill a small silence cushion BEFORE starting playback. The frame loop (not audio) is the
-	// pacer and produces audio in ~16.7ms bursts, so starting from an empty ring leaves it hovering
-	// near empty — any frame-loop jitter or brief remote-input stall then drains it and the device
-	// callback underruns (fades to silence => a faint crackle). ~60ms of cushion absorbs that jitter
-	// while keeping audio latency low enough to stay in step with the video.
-	size_t cushion = (size_t) deviceRate / 16; // ~62 ms of frames
+	// Pre-fill a silence cushion BEFORE starting playback. The frame loop (not audio) is the pacer
+	// and produces audio in ~16.7ms bursts, so starting from an empty ring leaves it hovering near
+	// empty — any frame-loop jitter or a brief remote-input stall then drains it and the device
+	// callback underruns (fades to silence => a faint crackle). A cushion absorbs that. Bluetooth
+	// has much larger input jitter than Wi-Fi (RTT p95 ~90ms vs ~4ms), so it stalls more often and
+	// needs a deeper cushion (~125ms) than Wi-Fi (~62ms). Capped well under the ~170ms device ring
+	// so there's still headroom for post-stall catch-up bursts.
+	size_t cushion = (size_t) deviceRate / (s->btTransport ? 8 : 16); // ~125 ms (BT) / ~62 ms (Wi-Fi)
 	int16_t sil[512 * 2] = { 0 };
 	while (cushion > 0) {
 		size_t n = cushion > 512 ? 512 : cushion;
@@ -473,6 +477,64 @@ GBA_API GbaTogetherSession* gba_together_session_start_net(const char* romA, con
 	return s;
 }
 
+// Networked Together over BLUETOOTH. Same engine + net thread as start_net, but the input stream
+// runs over a byte-ring transport fed by a connected RFCOMM socket (the Kotlin BluetoothLinkPump)
+// instead of TCP. The caller must already have a connected RFCOMM socket, then: call this, read
+// the transport handle via gba_together_session_bt_transport(), and attach the Kotlin pump to it.
+// Together only ships small per-frame inputs within the fixed delay, so BT's ~30ms RTT stays full
+// speed (unlike the v2.0 synchronous link) and it sidesteps Wi-Fi AP isolation entirely.
+GBA_API GbaTogetherSession* gba_together_session_start_net_bt(const char* romA, const char* saveA,
+		const char* romB, const char* saveB, int role, uint32_t appVersion, const char* name,
+		int inputDelay) {
+	if (role < 0 || role > 1) return NULL;
+	GbaTogetherSession* s = calloc(1, sizeof(*s));
+	if (!s) return NULL;
+	s->role = role; s->appVersion = appVersion; s->inputDelay = inputDelay;
+	s->romA = dup_str(romA); s->saveA = dup_str(saveA);
+	s->romB = dup_str(romB); s->saveB = dup_str(saveB);
+	s->host = dup_str(""); s->name = dup_str(name);
+	s->audio = audio_backend_create();
+	s->bufBack = 0; s->bufReady = 1; s->bufFront = 2;
+	pthread_mutex_init(&s->videoMtx, NULL);
+	pthread_mutex_init(&s->rqMtx, NULL);
+	atomic_store(&s->netState, 0);
+	s->romHashA = hash_file(s->romA);
+	s->romHashB = hash_file(s->romB);
+	char hello[300];
+	snprintf(hello, sizeof(hello), "%.200s\x1f%016llx\x1f%016llx", s->name,
+			(unsigned long long) s->romHashA, (unsigned long long) s->romHashB);
+	ByteTransport* bt = byte_transport_create();
+	if (bt) {
+		s->btTransport = bt;
+		s->link = GbaNetLinkStartWithTransport((enum GbaNetRole) role, appVersion, hello,
+				byte_transport_net(bt));
+	}
+	if (!s->link) {
+		if (bt) byte_transport_destroy(bt);
+		if (s->audio) audio_backend_destroy(s->audio);
+		pthread_mutex_destroy(&s->videoMtx); pthread_mutex_destroy(&s->rqMtx);
+		free(s->romA); free(s->saveA); free(s->romB); free(s->saveB); free(s->host); free(s->name);
+		free(s); return NULL;
+	}
+	atomic_store(&s->running, true);
+	if (pthread_create(&s->thread, NULL, together_net_thread, s) != 0) {
+		byte_transport_mark_closed(bt);
+		GbaNetLinkStop(s->link);
+		byte_transport_destroy(bt);
+		if (s->audio) audio_backend_destroy(s->audio);
+		pthread_mutex_destroy(&s->videoMtx); pthread_mutex_destroy(&s->rqMtx);
+		free(s->romA); free(s->saveA); free(s->romB); free(s->saveB); free(s->host); free(s->name);
+		free(s); return NULL;
+	}
+	return s;
+}
+
+// The BT byte-ring transport handle for a BT session (0 otherwise), to hand to the Kotlin pump's
+// attach() so it starts pumping the connected RFCOMM socket <-> this session's input stream.
+GBA_API int64_t gba_together_session_bt_transport(GbaTogetherSession* s) {
+	return s ? (int64_t) (intptr_t) s->btTransport : 0;
+}
+
 // Connection/engine state of a networked session: 0 connecting/handshake, 1 running,
 // 2 rejected (role/version), 3 lost/error, 4 ROM mismatch, 5 desync-abort (confirmed diverged
 // from the partner — terminal, stops simulating, does NOT write back the console save).
@@ -510,6 +572,9 @@ GBA_API const char* gba_together_session_partner_name(GbaTogetherSession* s) {
 GBA_API void gba_together_session_stop(GbaTogetherSession* s) {
 	if (!s) return;
 	atomic_store(&s->running, false);
+	// BT: mark the byte-ring closed so the net thread's recv returns EOF and the Kotlin pump (which
+	// the caller joins via BtLink.stop() BEFORE calling this) winds down; also unblocks any wait.
+	if (s->btTransport) byte_transport_mark_closed((ByteTransport*) s->btTransport);
 	if (s->link) GbaNetLinkAbortWaits(s->link); // unblock a thread parked in the transport
 	pthread_join(s->thread, NULL); // engine thread has fully stopped past this point
 	// Per-console save write-back (§17): networked — only OUR local console is ours to keep
@@ -528,6 +593,7 @@ GBA_API void gba_together_session_stop(GbaTogetherSession* s) {
 		writeback_save(s->eng, 1, s->saveB);
 	}
 	if (s->link) GbaNetLinkStop(s->link);
+	if (s->btTransport) byte_transport_destroy((ByteTransport*) s->btTransport); // after the net thread joined + pump stopped
 	if (s->audio) audio_backend_destroy(s->audio); // thread already tore down the stream + resampler
 	gba_together_destroy(s->eng);
 	pthread_mutex_destroy(&s->videoMtx);
@@ -575,6 +641,13 @@ GBA_API GbaTogetherSession* gba_together_session_start_net(const char* romA, con
 	(void) romA; (void) saveA; (void) romB; (void) saveB; (void) role; (void) host; (void) port;
 	(void) appVersion; (void) name; (void) inputDelay; return NULL;
 }
+GBA_API GbaTogetherSession* gba_together_session_start_net_bt(const char* romA, const char* saveA,
+		const char* romB, const char* saveB, int role, uint32_t appVersion, const char* name,
+		int inputDelay) {
+	(void) romA; (void) saveA; (void) romB; (void) saveB; (void) role;
+	(void) appVersion; (void) name; (void) inputDelay; return NULL;
+}
+GBA_API int64_t gba_together_session_bt_transport(GbaTogetherSession* s) { (void) s; return 0; }
 GBA_API int gba_together_session_net_state(GbaTogetherSession* s) { (void) s; return 3; }
 GBA_API int gba_together_session_rtt_ms(GbaTogetherSession* s) { (void) s; return -1; }
 GBA_API int gba_together_session_delay(GbaTogetherSession* s) { (void) s; return 0; }

@@ -23,6 +23,12 @@ typedef _StartNetC = Pointer<_Session> Function(Pointer<Utf8>, Pointer<Utf8>, Po
     Pointer<Utf8>, Int32, Pointer<Utf8>, Int32, Uint32, Pointer<Utf8>, Int32);
 typedef _StartNet = Pointer<_Session> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
     Pointer<Utf8>, int, Pointer<Utf8>, int, int, Pointer<Utf8>, int);
+typedef _StartNetBtC = Pointer<_Session> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+    Pointer<Utf8>, Int32, Uint32, Pointer<Utf8>, Int32);
+typedef _StartNetBt = Pointer<_Session> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+    Pointer<Utf8>, int, int, Pointer<Utf8>, int);
+typedef _I64C = Int64 Function(Pointer<_Session>);
+typedef _I64 = int Function(Pointer<_Session>);
 typedef _IntC = Int32 Function(Pointer<_Session>);
 typedef _Int = int Function(Pointer<_Session>);
 typedef _NameC = Pointer<Utf8> Function(Pointer<_Session>);
@@ -42,6 +48,8 @@ class _Bind {
   _Bind(DynamicLibrary lib)
       : start = lib.lookupFunction<_StartC, _Start>('gba_together_session_start'),
         startNet = lib.lookupFunction<_StartNetC, _StartNet>('gba_together_session_start_net'),
+        startNetBt = lib.lookupFunction<_StartNetBtC, _StartNetBt>('gba_together_session_start_net_bt'),
+        btTransport = lib.lookupFunction<_I64C, _I64>('gba_together_session_bt_transport'),
         stop = lib.lookupFunction<_StopC, _Stop>('gba_together_session_stop'),
         setKeys = lib.lookupFunction<_SetKeysC, _SetKeys>('gba_together_session_set_keys'),
         feedRemote = lib.lookupFunction<_FeedC, _Feed>('gba_together_session_feed_remote'),
@@ -57,6 +65,8 @@ class _Bind {
         partnerName = lib.lookupFunction<_NameC, _Name>('gba_together_session_partner_name');
   final _Start start;
   final _StartNet startNet;
+  final _StartNetBt startNetBt;
+  final _I64 btTransport;
   final _Stop stop;
   final _SetKeys setKeys;
   final _Feed feedRemote;
@@ -138,6 +148,41 @@ class TogetherSession {
       malloc.free(hp); malloc.free(nm);
     }
   }
+
+  /// Start a networked session over BLUETOOTH (I2.5): per-frame inputs cross a byte-ring transport
+  /// fed by a connected RFCOMM socket. The caller must already have the RFCOMM socket connected
+  /// (via BtLink.host/join), then: call this, read [btTransport], and BtLink.attach(that handle) to
+  /// start the Kotlin pump. [role] 0 = host, 1 = guest. [inputDelay] 0 = adaptive from measured RTT.
+  /// Returns null if unsupported/compiled-out or the transport couldn't be created.
+  static TogetherSession? startNetBt({
+    required String romA,
+    String? saveA,
+    required String romB,
+    String? saveB,
+    required int role,
+    String name = '',
+    int inputDelay = 0,
+    int appVersion = 1,
+  }) {
+    if (!Platform.isAndroid) return null; // BT is Android-only
+    final b = _Bind(_open());
+    final a0 = romA.toNativeUtf8();
+    final a1 = (saveA ?? '').toNativeUtf8();
+    final b0 = romB.toNativeUtf8();
+    final b1 = (saveB ?? '').toNativeUtf8();
+    final nm = name.toNativeUtf8();
+    try {
+      final h = b.startNetBt(a0, saveA == null ? nullptr : a1, b0, saveB == null ? nullptr : b1,
+          role, appVersion, nm, inputDelay);
+      if (h == nullptr) return null;
+      return TogetherSession._(b, h, calloc<Uint32>());
+    } finally {
+      malloc.free(a0); malloc.free(a1); malloc.free(b0); malloc.free(b1); malloc.free(nm);
+    }
+  }
+
+  /// BT byte-ring transport handle to hand to BtLink.attach() (0 for a non-BT session).
+  int get btTransport => _b.btTransport(_h);
 
   void setKeys(int keys) => _b.setKeys(_h, keys);
   void feedRemote(int frame, int keys) => _b.feedRemote(_h, frame, keys);
