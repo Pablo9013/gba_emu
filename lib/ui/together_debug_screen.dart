@@ -11,7 +11,7 @@
 // status line. (Class/file keep the historical "debug" name; it is the real shipping screen.)
 
 import 'dart:async';
-import 'dart:io' show Platform;
+import 'dart:io' show File, Platform;
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -47,9 +47,12 @@ bool _isBt(TogetherMode m) => m == TogetherMode.btHost || m == TogetherMode.btJo
 // Launcher: Solo / Host / Join, reusing the Wi-Fi (NSD) discovery for Join.
 // ---------------------------------------------------------------------------
 class TogetherLauncher extends StatefulWidget {
-  const TogetherLauncher({super.key, required this.gameA, required this.gameB});
+  const TogetherLauncher(
+      {super.key, required this.gameA, required this.gameB, this.sameGame = false});
   final GameFiles gameA;
   final GameFiles gameB;
+  // sameGame: both players run the SAME one game (gameA == gameB), each with their own save.
+  final bool sameGame;
 
   @override
   State<TogetherLauncher> createState() => _TogetherLauncherState();
@@ -65,7 +68,8 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
   BtLink? _bt;
   StreamSubscription<BtLinkEvent>? _btSub;
 
-  String get _label => '${widget.gameA.name} ↔ ${widget.gameB.name}';
+  String get _label =>
+      widget.sameGame ? widget.gameA.name : '${widget.gameA.name} ↔ ${widget.gameB.name}';
 
   @override
   void dispose() {
@@ -142,7 +146,11 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
     }
     await Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => TogetherDebugScreen(
-          gameA: widget.gameA, gameB: widget.gameB, mode: mode, btLink: bt),
+          gameA: widget.gameA,
+          gameB: widget.gameB,
+          sameGame: widget.sameGame,
+          mode: mode,
+          btLink: bt),
     ));
   }
 
@@ -277,6 +285,7 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
       builder: (_) => TogetherDebugScreen(
           gameA: widget.gameA,
           gameB: widget.gameB,
+          sameGame: widget.sameGame,
           mode: mode,
           host: host,
           port: port),
@@ -399,6 +408,7 @@ class TogetherDebugScreen extends StatefulWidget {
     this.host,
     this.port = _togetherPort,
     this.btLink,
+    this.sameGame = false,
   });
   final GameFiles gameA;
   final GameFiles gameB;
@@ -406,6 +416,7 @@ class TogetherDebugScreen extends StatefulWidget {
   final String? host; // for join
   final int port;
   final BtLink? btLink; // for btHost/btJoin: the already-connected RFCOMM link
+  final bool sameGame; // both players run the same one game (gameA); gameB is ignored
 
   @override
   State<TogetherDebugScreen> createState() => _TogetherDebugScreenState();
@@ -428,6 +439,27 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   Duration _lastFpsAt = Duration.zero;
 
   bool get _networked => widget.mode != TogetherMode.solo;
+  bool get _host =>
+      widget.mode == TogetherMode.host || widget.mode == TogetherMode.btHost ||
+      widget.mode == TogetherMode.solo; // solo drives console A like a host
+
+  // ROM for each console (0 = A, 1 = B). Same-game uses the one ROM for both slots.
+  String get _romA => widget.gameA.rom.path;
+  String get _romB => widget.sameGame ? widget.gameA.rom.path : widget.gameB.rom.path;
+
+  // Save file for each console. Different-game: each game's own save. Same-game: ONE ROM but TWO
+  // saves — OUR real save goes in the console WE drive (host→A, join→B); the other console uses a
+  // partner-slot replica (".partner") that save-sync fills from the friend and which is never
+  // written back as our real save. This keeps each player's own progress intact.
+  File _consoleSave(int console) {
+    if (!widget.sameGame) {
+      return console == 0 ? widget.gameA.save : widget.gameB.save;
+    }
+    final real = widget.gameA.save;
+    final partner = File('${real.path}.partner');
+    // host (and solo) drive A; join drives B.
+    return (console == 0) == _host ? real : partner;
+  }
 
   @override
   void initState() {
@@ -452,18 +484,18 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   // Bluetooth: the RFCOMM socket is already connected (launcher did host/join + code). Sync saves
   // over it, start the BT session, then attach the Kotlin pump to the native byte-ring transport.
   Future<void> _btSyncThenStart() async {
-    final a = widget.gameA, b = widget.gameB;
     final bt = widget.btLink;
     if (bt == null) {
       setState(() { _syncingSaves = false; _error = 'Bluetooth link missing.'; });
       return;
     }
     final host = widget.mode == TogetherMode.btHost;
+    final sa = _consoleSave(0), sb = _consoleSave(1);
     try {
       await bt.exchangeSaves(
           isHost: host,
-          saveA: a.save.existsSync() ? a.save.path : null,
-          saveB: b.save.existsSync() ? b.save.path : null);
+          saveA: sa.existsSync() ? sa.path : null,
+          saveB: sb.existsSync() ? sb.path : null);
     } catch (e) {
       if (!mounted) return;
       setState(() { _syncingSaves = false; _error = 'Could not sync saves over Bluetooth: $e'; });
@@ -471,10 +503,10 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     }
     if (!mounted) return;
     // Re-read save paths (the exchange may have replaced one with the partner's current save).
-    final saveA = a.save.existsSync() ? a.save.path : null;
-    final saveB = b.save.existsSync() ? b.save.path : null;
+    final saveA = sa.existsSync() ? sa.path : null;
+    final saveB = sb.existsSync() ? sb.path : null;
     final s = TogetherSession.startNetBt(
-        romA: a.rom.path, saveA: saveA, romB: b.rom.path, saveB: saveB,
+        romA: _romA, saveA: saveA, romB: _romB, saveB: saveB,
         role: host ? 0 : 1, name: host ? 'host' : 'join', inputDelay: 0);
     if (s == null) {
       setState(() { _syncingSaves = false; _error = 'Together engine unavailable.'; });
@@ -488,12 +520,12 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   }
 
   void _startSolo() {
-    final a = widget.gameA, b = widget.gameB;
+    final sa = _consoleSave(0), sb = _consoleSave(1);
     _session = TogetherSession.start(
-      romA: a.rom.path,
-      saveA: a.save.existsSync() ? a.save.path : null,
-      romB: b.rom.path,
-      saveB: b.save.existsSync() ? b.save.path : null,
+      romA: _romA,
+      saveA: sa.existsSync() ? sa.path : null,
+      romB: _romB,
+      saveB: sb.existsSync() ? sb.path : null,
       localPlayer: 0,
       inputDelay: 2,
       soloIdle: true,
@@ -507,17 +539,16 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   }
 
   Future<void> _syncThenStartNet() async {
-    final a = widget.gameA, b = widget.gameB;
+    final sa = _consoleSave(0), sb = _consoleSave(1);
     try {
       if (widget.mode == TogetherMode.host) {
-        await hostExchangeSaves(
-            port: widget.port + 1, saveA: a.save, saveB: b.save);
+        await hostExchangeSaves(port: widget.port + 1, saveA: sa, saveB: sb);
       } else {
         await joinExchangeSaves(
             host: widget.host ?? '127.0.0.1',
             port: widget.port + 1,
-            saveA: a.save,
-            saveB: b.save);
+            saveA: sa,
+            saveB: sb);
       }
     } catch (e) {
       if (!mounted) return;
@@ -530,13 +561,13 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     if (!mounted) return;
     // Re-read the save paths now — the exchange above may have just overwritten one of them
     // with the partner's current save, so both devices start this console from the same state.
-    final saveA = a.save.existsSync() ? a.save.path : null;
-    final saveB = b.save.existsSync() ? b.save.path : null;
+    final saveA = sa.existsSync() ? sa.path : null;
+    final saveB = sb.existsSync() ? sb.path : null;
     _session = widget.mode == TogetherMode.host
         ? TogetherSession.startNet(
-            romA: a.rom.path,
+            romA: _romA,
             saveA: saveA,
-            romB: b.rom.path,
+            romB: _romB,
             saveB: saveB,
             role: 0,
             host: '0.0.0.0',
@@ -544,9 +575,9 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
             name: 'host',
             inputDelay: 0)
         : TogetherSession.startNet(
-            romA: a.rom.path,
+            romA: _romA,
             saveA: saveA,
-            romB: b.rom.path,
+            romB: _romB,
             saveB: saveB,
             role: 1,
             host: widget.host ?? '127.0.0.1',

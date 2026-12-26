@@ -489,6 +489,19 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   // --- link cable (v2.0 M1) --------------------------------------------------
 
+  // Together with a friend using the SAME game on both phones (each player brings only their own
+  // copy). The engine runs two instances of the one ROM (console A = this player's save, console B
+  // = the partner's, synced at connect); full speed, Wi-Fi or Bluetooth. Loses cross-version
+  // trades, but needs only one game per player. (Cross-version = "Link with another game…".)
+  Future<void> _playTogetherSameGame(GameFiles game) async {
+    if (!mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => TogetherLauncher(gameA: game, gameB: game, sameGame: true),
+    ));
+    await widget.onReturnFromGame();
+    await _refresh();
+  }
+
   Future<void> _playLinked(GameFiles a, GameFiles b) async {
     if (widget.linkLaunchOverride != null) {
       await widget.linkLaunchOverride!(a, b);
@@ -972,6 +985,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 _resume(game);
               case 'start':
                 _start(game);
+              case 'together':
+                _playTogetherSameGame(game);
               case 'link':
                 _linkTwoGames(first: game);
               case 'rename':
@@ -994,6 +1009,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   value: 'resume', child: _MenuRow(Icons.play_arrow_rounded, 'Resume')),
             const PopupMenuItem(
                 value: 'start', child: _MenuRow(Icons.flag_outlined, 'Start from title screen')),
+            const PopupMenuItem(
+                value: 'together',
+                child: _MenuRow(Icons.group_outlined, 'Play with a friend…')),
             if (_games.any((g) => g.id != game.id))
               const PopupMenuItem(
                   value: 'link', child: _MenuRow(Icons.cable, 'Link with another game…')),
