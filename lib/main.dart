@@ -478,13 +478,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
       return;
     }
     final started = DateTime.now();
-    await Navigator.of(context).push(MaterialPageRoute<void>(
+    // The emulator screen returns a GameFiles when the player chose in-game "Play with a friend" —
+    // it exits the game so we can open Together for it here (clean handoff, no two live cores).
+    final linkWith = await Navigator.of(context).push<GameFiles>(MaterialPageRoute<GameFiles>(
       builder: (_) => EmulatorScreen(game: game, resume: resume),
     ));
     // Record the session: last-played = now, add elapsed to play time.
     await _library?.recordPlay(game, DateTime.now().difference(started));
     await widget.onReturnFromGame(); // pick up in-game setting changes
     await _refresh();
+    if (linkWith != null && mounted) await _playTogetherSameGame(linkWith);
   }
 
   // --- link cable (v2.0 M1) --------------------------------------------------
@@ -498,6 +501,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
     await Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => TogetherLauncher(gameA: game, gameB: game, sameGame: true),
     ));
+    // A Together session writes the updated BATTERY save. Any auto-savestate is now stale (pre-
+    // session memory) and would both hide the change and overwrite it on the next in-game save —
+    // so invalidate it; the next launch boots fresh from the updated battery save.
+    try {
+      final auto = game.states.stateFile(SaveStateManager.autoSlot);
+      if (await auto.exists()) await auto.delete();
+    } catch (_) {/* best effort */}
     await widget.onReturnFromGame();
     await _refresh();
   }
