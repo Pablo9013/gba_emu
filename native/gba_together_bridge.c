@@ -259,13 +259,20 @@ static void* together_thread(void* arg) {
 static void* together_net_thread(void* arg) {
 	GbaTogetherSession* s = arg;
 
-	// 1. wait for the HELLO handshake to complete (or fail).
+	// 1. wait for the HELLO handshake to complete (or fail). Bounded: the TCP connect can
+	// succeed yet the HELLO exchange never complete — e.g. a reconnect that rebinds the same
+	// port right after a teardown can land a half-stalled connection whose one direction just
+	// retransmits (seen on-device: host advancing, joiner's HELLO_OK never arrives). Without a
+	// deadline the joiner spins on "connecting…" forever with no way out. Time out so the UI
+	// flips to the Reconnect screen (netState=3); a fresh retry gets new sockets / a clean path.
+	double helloDeadline = now_ns() + 10e9; // 10s after the socket is up
 	for (;;) {
 		if (!atomic_load(&s->running)) return NULL;
 		enum GbaNetState st = GbaNetLinkState(s->link);
 		if (st == GBA_NET_READY) break;
 		if (st == GBA_NET_REJECTED) { atomic_store(&s->netState, 2); return NULL; }
 		if (st == GBA_NET_LOST) { atomic_store(&s->netState, 3); return NULL; }
+		if (now_ns() > helloDeadline) { atomic_store(&s->netState, 3); return NULL; }
 		struct timespec w = { 0, 10000000 }; nanosleep(&w, NULL); // 10ms
 	}
 

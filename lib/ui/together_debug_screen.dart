@@ -661,7 +661,9 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
       case 2:
         return 'rejected (role/version mismatch)';
       case 3:
-        return 'disconnected';
+        return widget.mode == TogetherMode.host
+            ? 'link lost. Tap Reconnect, then host again and have your friend re-join.'
+            : 'link lost. Tap Reconnect, then pick the host again once they re-host.';
       case 4:
         return "ROM mismatch — your partner's copy of one of these games doesn't match yours. "
             'Both phones need the exact same ROM files.';
@@ -684,11 +686,11 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     if (_error != null) {
       overlay = _centerMsg(_error!, icon: Icons.error_outline);
     } else if (_syncingSaves) {
-      overlay = _centerBusy('syncing saves with partner…');
+      overlay = _centerBusy('syncing saves with partner…', cancellable: true);
     } else if (_layout == null) {
       overlay = _centerBusy('loading…');
     } else if (_networked && s != null && s.netState == 0) {
-      overlay = _centerBusy(_netLine(s));
+      overlay = _centerBusy(_netLine(s), cancellable: true);
     } else if (_networked && s != null && s.netState >= 2) {
       // Reconnect (Wi-Fi only for now) is offered on a recoverable drop — lost (3) or desync (5),
       // not a config error (rejected/ROM-mismatch). It restarts a FRESH session from the current
@@ -727,24 +729,14 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     setState(() => _editing = false);
   }
 
-  // Wi-Fi only (for now): after a drop/desync, tear down the dead session and start a FRESH one
-  // with the same role/host/port. dispose() of the old session wrote back each player's own save
-  // (a clean loss) or left it untouched (a desync), so the re-sync below restarts from the right
-  // state. Both players tap Reconnect; the joiner's connect + save-sync retry for a few seconds.
-  void _reconnect() {
-    _ticker?.dispose();
-    _ticker = null;
-    _session?.dispose();
-    _session = null;
-    _image?.dispose();
-    _image = null;
-    _lastSeq = -1;
-    _lastNetState = -1;
-    _keys = 0;
-    _error = null;
-    setState(() => _syncingSaves = true);
-    _syncThenStartNet();
-  }
+  // Wi-Fi only (for now): after a drop/desync, re-establish by returning to the Link-together
+  // screen rather than auto-reconnecting to the cached host:port. An immediate reconnect to the
+  // same fixed port right after a teardown lands a half-stalled TCP connection on some APs (seen
+  // on-device: the host→joiner direction just retransmits, so the joiner never completes the
+  // handshake). A fresh connect — host re-hosts, joiner re-picks it from live discovery — gets a
+  // new socket/path and reliably works. Popping this session triggers dispose(), which writes
+  // back each player's own save (a clean loss) or leaves it untouched (a desync).
+  void _reconnect() => Navigator.of(context).maybePop();
 
   // Game + the standard on-screen gamepad, laid out exactly like the single-player screen.
   Widget _play(BuildContext context, LayoutSettings settings) {
@@ -802,13 +794,21 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     ]);
   }
 
-  Widget _centerBusy(String msg) => Center(
+  Widget _centerBusy(String msg, {bool cancellable = false}) => Center(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           const CircularProgressIndicator(),
           const SizedBox(height: 16),
           Text(msg,
               textAlign: TextAlign.center,
               style: const TextStyle(color: Colors.white70)),
+          // A connect/sync can take a few seconds or (on a flaky path) stall before the
+          // native deadline trips — always leave a way out so the spinner is never a trap.
+          if (cancellable) ...[
+            const SizedBox(height: 20),
+            TextButton(
+                onPressed: () => Navigator.of(context).maybePop(),
+                child: const Text('Back')),
+          ],
         ]),
       );
 
@@ -822,18 +822,17 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white70)),
             const SizedBox(height: 20),
-            Row(mainAxisSize: MainAxisSize.min, children: [
-              if (onReconnect != null) ...[
-                FilledButton.icon(
+            // On a recoverable drop, Reconnect routes back to the Link-together screen, so a
+            // separate Back would land in the same place — show just the one clear action. Config
+            // errors (no onReconnect) only get Back.
+            onReconnect != null
+                ? FilledButton.icon(
                     onPressed: onReconnect,
                     icon: const Icon(Icons.refresh),
-                    label: const Text('Reconnect')),
-                const SizedBox(width: 12),
-              ],
-              TextButton(
-                  onPressed: () => Navigator.of(context).maybePop(),
-                  child: const Text('Back')),
-            ]),
+                    label: const Text('Reconnect'))
+                : TextButton(
+                    onPressed: () => Navigator.of(context).maybePop(),
+                    child: const Text('Back')),
           ]),
         ),
       );
