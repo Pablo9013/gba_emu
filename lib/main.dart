@@ -525,9 +525,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Link play'),
-        content: const Text(
-            'Link together — play on two devices over Wi-Fi: each phone runs both games so '
-            'you can trade or battle with a friend.\n\n'
+        content: Text(
+            'Link together — play on two devices (Wi-Fi or Bluetooth) to trade or battle with a '
+            'friend. Each phone runs both games; the host plays ${a.name}, the friend plays '
+            '${b.name}.\n\n'
             'Same device — run both games here on one screen.'),
         actions: [
           TextButton(

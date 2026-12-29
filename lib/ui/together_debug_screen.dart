@@ -16,7 +16,6 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -24,17 +23,11 @@ import '../emulator/game_library.dart';
 import '../emulator/together_core.dart';
 import '../emulator/together_save_sync.dart';
 import 'bt_link.dart';
+import 'gamepad.dart';
+import 'gamepad_editor.dart';
+import 'gamepad_layout.dart';
 import 'video.dart';
 import 'wifi_discovery.dart';
-
-// GBA KEYINPUT bit order (matches gba_set_keys).
-const int _kA = 0x001, _kB = 0x002, _kSelect = 0x004, _kStart = 0x008;
-const int _kRight = 0x010,
-    _kLeft = 0x020,
-    _kUp = 0x040,
-    _kDown = 0x080,
-    _kR = 0x100,
-    _kL = 0x200;
 
 // Fixed port for Together debug sessions (distinct, debug-only).
 const int _togetherPort = 47900;
@@ -70,6 +63,19 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
 
   String get _label =>
       widget.sameGame ? widget.gameA.name : '${widget.gameA.name} ↔ ${widget.gameB.name}';
+
+  // Cross-version: show which game each role plays (Host = console A = first game; Join = B).
+  Widget _rolePlays(String role, String game) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2),
+        child: Row(children: [
+          const Icon(Icons.arrow_right, size: 18, color: Colors.grey),
+          Text('$role ', style: const TextStyle(fontWeight: FontWeight.w600)),
+          Expanded(
+              child: Text('plays $game',
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.grey))),
+        ]),
+      );
 
   @override
   void dispose() {
@@ -310,10 +316,17 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
             Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           Text(_label, style: const TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 6),
-          const Text(
-              'Both phones must have the SAME two games. One player hosts, the other joins. '
-              'Use Wi-Fi (same network) or Bluetooth (no network needed).',
-              style: TextStyle(fontSize: 12, color: Colors.grey)),
+          Text(
+              widget.sameGame
+                  ? 'Both phones run ${widget.gameA.name}. One player hosts, the other joins — '
+                      'each keeps their own save.'
+                  : 'Both phones need both games. Your role decides which game you play:',
+              style: const TextStyle(fontSize: 12, color: Colors.grey)),
+          if (!widget.sameGame) ...[
+            const SizedBox(height: 8),
+            _rolePlays('Host', widget.gameA.name),
+            _rolePlays('Join', widget.gameB.name),
+          ],
           const SizedBox(height: 20),
           const Text('Wi-Fi', style: TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 2),
@@ -433,10 +446,10 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   String? _error;
   bool _syncingSaves = false;
 
-  // fps meter
-  int _frames = 0;
-  double _fps = 0;
-  Duration _lastFpsAt = Duration.zero;
+  // On-screen gamepad layout/skin — the same one single-player uses.
+  final LayoutRepository _layoutRepo = LayoutRepository(FileLayoutStore());
+  LayoutSettings? _layout;
+  bool _editing = false; // showing the button-layout editor over the running session
 
   bool get _networked => widget.mode != TogetherMode.solo;
   bool get _host =>
@@ -464,6 +477,9 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   @override
   void initState() {
     super.initState();
+    _layoutRepo.load().then((l) {
+      if (mounted) setState(() => _layout = l);
+    });
     if (widget.mode == TogetherMode.solo) {
       _startSolo();
     } else if (_isBt(widget.mode)) {
@@ -614,39 +630,6 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
         setState(() => _image = img);
       });
     }
-    _frames++;
-    if ((now - _lastFpsAt).inMilliseconds >= 500) {
-      final dt = (now - _lastFpsAt).inMicroseconds / 1e6;
-      setState(() => _fps = dt > 0 ? _frames / dt : 0);
-      _frames = 0;
-      _lastFpsAt = now;
-    }
-  }
-
-  void _press(int bit, bool down) {
-    setState(() => _keys = down ? (_keys | bit) : (_keys & ~bit));
-    _session?.setKeys(_keys);
-  }
-
-  Widget _btn(String label, int bit, {double size = 52}) {
-    return Listener(
-      onPointerDown: (_) => _press(bit, true),
-      onPointerUp: (_) => _press(bit, false),
-      onPointerCancel: (_) => _press(bit, false),
-      child: Container(
-        width: size,
-        height: size,
-        margin: const EdgeInsets.all(3),
-        decoration: BoxDecoration(
-          color: (_keys & bit) != 0 ? Colors.orange : Colors.white24,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        alignment: Alignment.center,
-        child: Text(label,
-            style: const TextStyle(
-                color: Colors.white, fontWeight: FontWeight.bold)),
-      ),
-    );
   }
 
   @override
@@ -684,137 +667,158 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     }
   }
 
-  // Short, user-facing status (no dev counters) shown under the game in shipping builds.
-  String _userLine(TogetherSession s) {
-    switch (s.netState) {
-      case 0:
-        return widget.mode == TogetherMode.host ? 'waiting for a friend…' : 'connecting…';
-      case 2:
-        return 'could not link (version mismatch)';
-      case 3:
-        return 'disconnected';
-      case 4:
-        return 'game files don’t match your friend’s';
-      case 5:
-        return 'link lost — your save is safe; reconnect to try again';
-      default:
-        final who = s.partnerName;
-        return who.isEmpty ? 'linked · in sync' : 'linked with $who · in sync';
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final s = _session;
-    final connecting = _networked && s != null && s.netState == 0;
-    final netErrored = _networked && s != null && s.netState >= 2;
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-          title: const Text('Together'), backgroundColor: Colors.black),
-      body: _error != null
-          ? Center(
-              child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Text(_error!,
-                      style: const TextStyle(color: Colors.white))))
-          : _syncingSaves
-              ? const Center(
-                  child: Column(mainAxisSize: MainAxisSize.min, children: [
-                    CircularProgressIndicator(),
-                    SizedBox(height: 16),
-                    Text('syncing saves with partner…',
-                        style: TextStyle(color: Colors.white70)),
-                  ]),
-                )
-              : Column(children: [
-                  Expanded(
-                    child: Center(
-                      child: connecting
-                          ? Column(mainAxisSize: MainAxisSize.min, children: [
-                              const CircularProgressIndicator(),
-                              const SizedBox(height: 16),
-                              Text(_netLine(s),
-                                  style:
-                                      const TextStyle(color: Colors.white70)),
-                            ])
-                          : netErrored
-                              ? Padding(
-                                  padding: const EdgeInsets.all(24),
-                                  child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        const Icon(Icons.link_off,
-                                            color: Colors.redAccent, size: 40),
-                                        const SizedBox(height: 16),
-                                        Text(_netLine(s),
-                                            textAlign: TextAlign.center,
-                                            style: const TextStyle(
-                                                color: Colors.white70)),
-                                      ]),
-                                )
-                              : AspectRatio(
-                                  aspectRatio: 240 / 160,
-                                  child: _image == null
-                                      ? const ColoredBox(color: Colors.black)
-                                      : CustomPaint(
-                                          painter: GameScreenPainter(
-                                            image: _image!,
-                                            filter: VideoFilter.sharp,
-                                            intensity: 1.0,
-                                            colorCorrection: false,
-                                          ),
-                                        ),
-                                ),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.all(6),
-                    child: Text(
-                      // Shipping: a short status line. Debug: full engine counters for diagnosis.
-                      kDebugMode
-                          ? 'head ${s?.headFrame ?? 0} · confirmed ${s?.confirmedFrame ?? 0} · '
-                              'rollbacks ${s?.rollbacks ?? 0} · ui ${_fps.toStringAsFixed(0)} fps'
-                              '${_networked && s != null ? "\n${_netLine(s)}" : ""}'
-                          : (_networked && s != null ? _userLine(s) : ''),
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                          color: (_networked && s != null && s.desyncs > 0)
-                              ? Colors.redAccent
-                              : Colors.greenAccent,
-                          fontSize: 12),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 16),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                      children: [
-                        Column(children: [
-                          _btn('↑', _kUp),
-                          Row(mainAxisSize: MainAxisSize.min, children: [
-                            _btn('←', _kLeft),
-                            _btn('→', _kRight)
-                          ]),
-                          _btn('↓', _kDown),
-                        ]),
-                        Column(children: [
-                          Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [_btn('L', _kL), _btn('R', _kR)]),
-                          Row(mainAxisSize: MainAxisSize.min, children: [
-                            _btn('SEL', _kSelect, size: 44),
-                            _btn('STA', _kStart, size: 44)
-                          ]),
-                        ]),
-                        Column(children: [
-                          _btn('A', _kA),
-                          _btn('B', _kB),
-                        ]),
-                      ],
-                    ),
-                  ),
-                ]),
+    // Full-screen like single-player: the local console fills the screen with the same on-screen
+    // gamepad overlaid. Setup/connection states show a centered message instead of the game.
+    Widget? overlay;
+    if (_error != null) {
+      overlay = _centerMsg(_error!, icon: Icons.error_outline);
+    } else if (_syncingSaves) {
+      overlay = _centerBusy('syncing saves with partner…');
+    } else if (_layout == null) {
+      overlay = _centerBusy('loading…');
+    } else if (_networked && s != null && s.netState == 0) {
+      overlay = _centerBusy(_netLine(s));
+    } else if (_networked && s != null && s.netState >= 2) {
+      overlay = _centerMsg(_netLine(s), icon: Icons.link_off);
+    }
+    return PopScope(
+      canPop: !_editing, // back exits the editor first, not the session
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _editing) setState(() => _editing = false);
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: overlay != null ? SafeArea(child: overlay) : _play(context, _layout!),
+      ),
+    );
+  }
+
+  void _commitLayout(Orientation o, GamepadLayout layout, double opacity) {
+    final settings = _layout;
+    if (settings == null) return;
+    settings.setCustom(o, layout);
+    settings.opacity = opacity;
+    _layoutRepo.save(settings);
+    setState(() => _editing = false);
+  }
+
+  void _resetLayout(Orientation o) {
+    final settings = _layout;
+    if (settings == null) return;
+    settings.resetToAuto(o);
+    _layoutRepo.save(settings);
+    setState(() => _editing = false);
+  }
+
+  // Game + the standard on-screen gamepad, laid out exactly like the single-player screen.
+  Widget _play(BuildContext context, LayoutSettings settings) {
+    final mq = MediaQuery.of(context);
+    final available = mq.size;
+    final orientation = mq.orientation;
+    final vp = mq.viewPadding;
+    final gi = mq.systemGestureInsets;
+    final safe = EdgeInsets.fromLTRB(
+      math.max(vp.left, gi.left), math.max(vp.top, gi.top),
+      math.max(vp.right, gi.right), math.max(vp.bottom, gi.bottom));
+    final game = GamepadLayout.gameRect(
+        available, safe, orientation, GamepadLayout.gbaAspect);
+    final drawRect = videoDrawRect(game, mq.devicePixelRatio, settings.videoScaling);
+    final layout = settings.resolve(
+        orientation, available, safe, GamepadLayout.gbaAspect);
+    return Stack(children: [
+      Positioned.fromRect(
+        rect: drawRect,
+        child: _image == null
+            ? const ColoredBox(color: Colors.black)
+            : CustomPaint(
+                size: Size.infinite,
+                painter: GameScreenPainter(
+                  image: _image!,
+                  filter: settings.videoFilter,
+                  intensity: settings.filterIntensity,
+                  colorCorrection: settings.colorCorrection,
+                )),
+      ),
+      Positioned.fill(
+        child: _editing
+            ? GamepadEditor(
+                layout: layout,
+                opacity: settings.opacity,
+                landscape: orientation == Orientation.landscape,
+                onCommit: (l, op) => _commitLayout(orientation, l, op),
+                onReset: () => _resetLayout(orientation),
+              )
+            : GbaGamepad(
+                layout: layout,
+                opacity: settings.opacity,
+                haptics: settings.haptics,
+                gameRect: game,
+                onKeysChanged: (mask) {
+                  _keys = mask;
+                  _session?.setKeys(mask);
+                },
+                // Fast-forward would break lockstep with the partner; the menu lets you leave/edit.
+                onFastForward: () => ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Fast-forward is off while linked'))),
+                onMenu: _openMenu,
+              ),
+      ),
+    ]);
+  }
+
+  Widget _centerBusy(String msg) => Center(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const CircularProgressIndicator(),
+          const SizedBox(height: 16),
+          Text(msg,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white70)),
+        ]),
+      );
+
+  Widget _centerMsg(String msg, {required IconData icon}) => Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Icon(icon, color: Colors.redAccent, size: 40),
+            const SizedBox(height: 16),
+            Text(msg,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white70)),
+            const SizedBox(height: 20),
+            TextButton(
+                onPressed: () => Navigator.of(context).maybePop(),
+                child: const Text('Back')),
+          ]),
+        ),
+      );
+
+  void _openMenu() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+            leading: const Icon(Icons.gamepad_outlined),
+            title: const Text('Customize buttons'),
+            onTap: () {
+              Navigator.pop(ctx);
+              setState(() => _editing = true);
+            },
+          ),
+          ListTile(
+            leading: const Icon(Icons.link_off),
+            title: const Text('Leave'),
+            onTap: () {
+              Navigator.pop(ctx);
+              Navigator.of(context).maybePop();
+            },
+          ),
+        ]),
+      ),
     );
   }
 }
