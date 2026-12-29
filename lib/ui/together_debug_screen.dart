@@ -682,7 +682,13 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     } else if (_networked && s != null && s.netState == 0) {
       overlay = _centerBusy(_netLine(s));
     } else if (_networked && s != null && s.netState >= 2) {
-      overlay = _centerMsg(_netLine(s), icon: Icons.link_off);
+      // Reconnect (Wi-Fi only for now) is offered on a recoverable drop — lost (3) or desync (5),
+      // not a config error (rejected/ROM-mismatch). It restarts a FRESH session from the current
+      // saves with the same role/host/port; both players tap it (the joiner's connect retries).
+      final canReconnect =
+          widget.btLink == null && (s.netState == 3 || s.netState == 5);
+      overlay = _centerMsg(_netLine(s),
+          icon: Icons.link_off, onReconnect: canReconnect ? _reconnect : null);
     }
     return PopScope(
       canPop: !_editing, // back exits the editor first, not the session
@@ -711,6 +717,24 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     settings.resetToAuto(o);
     _layoutRepo.save(settings);
     setState(() => _editing = false);
+  }
+
+  // Wi-Fi only (for now): after a drop/desync, tear down the dead session and start a FRESH one
+  // with the same role/host/port. dispose() of the old session wrote back each player's own save
+  // (a clean loss) or left it untouched (a desync), so the re-sync below restarts from the right
+  // state. Both players tap Reconnect; the joiner's connect + save-sync retry for a few seconds.
+  void _reconnect() {
+    _ticker?.dispose();
+    _ticker = null;
+    _session?.dispose();
+    _session = null;
+    _image?.dispose();
+    _image = null;
+    _lastSeq = -1;
+    _keys = 0;
+    _error = null;
+    setState(() => _syncingSaves = true);
+    _syncThenStartNet();
   }
 
   // Game + the standard on-screen gamepad, laid out exactly like the single-player screen.
@@ -779,7 +803,7 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
         ]),
       );
 
-  Widget _centerMsg(String msg, {required IconData icon}) => Center(
+  Widget _centerMsg(String msg, {required IconData icon, VoidCallback? onReconnect}) => Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
@@ -789,9 +813,18 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white70)),
             const SizedBox(height: 20),
-            TextButton(
-                onPressed: () => Navigator.of(context).maybePop(),
-                child: const Text('Back')),
+            Row(mainAxisSize: MainAxisSize.min, children: [
+              if (onReconnect != null) ...[
+                FilledButton.icon(
+                    onPressed: onReconnect,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Reconnect')),
+                const SizedBox(width: 12),
+              ],
+              TextButton(
+                  onPressed: () => Navigator.of(context).maybePop(),
+                  child: const Text('Back')),
+            ]),
           ]),
         ),
       );
