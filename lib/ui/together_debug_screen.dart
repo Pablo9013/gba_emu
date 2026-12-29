@@ -445,6 +445,7 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   int _keys = 0;
   String? _error;
   bool _syncingSaves = false;
+  int _lastNetState = -1; // rebuild the UI when the link state changes (drop/desync/connect)
 
   // On-screen gamepad layout/skin — the same one single-player uses.
   final LayoutRepository _layoutRepo = LayoutRepository(FileLayoutStore());
@@ -630,6 +631,13 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
         setState(() => _image = img);
       });
     }
+    // The engine stops producing frames when the link drops/stalls, so a netState change (drop,
+    // desync, connect→running) wouldn't repaint on its own. Poll it each vsync and rebuild on a
+    // change so the error/Reconnect screen (and the connect→game transition) always shows.
+    if (s.netState != _lastNetState) {
+      _lastNetState = s.netState;
+      if (mounted) setState(() {});
+    }
   }
 
   @override
@@ -731,6 +739,7 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     _image?.dispose();
     _image = null;
     _lastSeq = -1;
+    _lastNetState = -1;
     _keys = 0;
     _error = null;
     setState(() => _syncingSaves = true);
