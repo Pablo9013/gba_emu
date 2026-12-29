@@ -91,7 +91,11 @@ Future<void> hostExchangeSaves({
   required int port,
   required File saveA,
   required File saveB,
-  Duration timeout = const Duration(seconds: 30),
+  // Generous: this is mostly the host WAITING for the friend to find the host in discovery and
+  // tap it — which realistically takes longer than a tight 30s (discovery lag + the friend
+  // navigating, and on a reconnect they must re-pick the host). The spinner has a Back button, so
+  // a too-long wait is cancellable rather than a hang. The actual exchange once connected is tiny.
+  Duration timeout = const Duration(seconds: 120),
 }) async {
   final server = await ServerSocket.bind(InternetAddress.anyIPv4, port);
   try {
@@ -117,7 +121,9 @@ Future<void> joinExchangeSaves({
   required int port,
   required File saveA,
   required File saveB,
-  Duration timeout = const Duration(seconds: 30),
+  // Match the host's generous window: the joiner retries the connect for this long (the host may
+  // not have bound its save-sync socket yet, or the friend tapped Join first). Cancellable Back.
+  Duration timeout = const Duration(seconds: 120),
 }) async {
   // Retry the connect for a few seconds: the joiner can tap "Join" before the host's
   // ServerSocket is bound, which gives an immediate connection-refused. The native link
