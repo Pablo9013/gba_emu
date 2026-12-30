@@ -446,6 +446,7 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   String? _error;
   bool _syncingSaves = false;
   int _lastNetState = -1; // rebuild the UI when the link state changes (drop/desync/connect)
+  String? _hostIp; // this device's LAN IP, shown on the host wait screen for manual-join fallback
 
   // On-screen gamepad layout/skin — the same one single-player uses.
   final LayoutRepository _layoutRepo = LayoutRepository(FileLayoutStore());
@@ -481,6 +482,13 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     _layoutRepo.load().then((l) {
       if (mounted) setState(() => _layout = l);
     });
+    if (widget.mode == TogetherMode.host) {
+      // Show the host's own LAN IP while it waits, so a joiner whose Wi-Fi can't auto-discover
+      // (router filtering mDNS/broadcast) can type it into "Join IP" instead.
+      localWifiIp().then((ip) {
+        if (mounted && ip != null) setState(() => _hostIp = ip);
+      });
+    }
     if (widget.mode == TogetherMode.solo) {
       _startSolo();
     } else if (_isBt(widget.mode)) {
@@ -655,9 +663,13 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   String _netLine(TogetherSession s) {
     switch (s.netState) {
       case 0:
-        return widget.mode == TogetherMode.host
-            ? 'waiting for a peer to join…'
-            : 'connecting…';
+        if (widget.mode == TogetherMode.host) {
+          return _hostIp == null
+              ? 'waiting for a peer to join…'
+              : 'waiting for a peer to join…\n\nIf your friend can’t find you, have them tap '
+                  '“Join IP” and type:\n$_hostIp';
+        }
+        return 'connecting…';
       case 2:
         return 'rejected (role/version mismatch)';
       case 3:
