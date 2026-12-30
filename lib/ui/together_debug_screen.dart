@@ -673,6 +673,11 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
       case 2:
         return 'rejected (role/version mismatch)';
       case 3:
+        if (_isBt(widget.mode)) {
+          return widget.mode == TogetherMode.btHost
+              ? 'link lost. Tap Reconnect, then Host over Bluetooth again and have your friend re-join.'
+              : 'link lost. Tap Reconnect, then Join over Bluetooth and reconnect to the host.';
+        }
         return widget.mode == TogetherMode.host
             ? 'link lost. Tap Reconnect, then host again and have your friend re-join.'
             : 'link lost. Tap Reconnect, then pick the host again once they re-host.';
@@ -704,11 +709,10 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     } else if (_networked && s != null && s.netState == 0) {
       overlay = _centerBusy(_netLine(s), cancellable: true);
     } else if (_networked && s != null && s.netState >= 2) {
-      // Reconnect (Wi-Fi only for now) is offered on a recoverable drop — lost (3) or desync (5),
-      // not a config error (rejected/ROM-mismatch). It restarts a FRESH session from the current
-      // saves with the same role/host/port; both players tap it (the joiner's connect retries).
-      final canReconnect =
-          widget.btLink == null && (s.netState == 3 || s.netState == 5);
+      // Reconnect is offered on a recoverable drop — lost (3) or desync (5), not a config error
+      // (rejected/ROM-mismatch). It returns to the Link-together screen to re-establish fresh;
+      // works for both Wi-Fi (re-host / re-pick) and Bluetooth (re-pair / re-join).
+      final canReconnect = s.netState == 3 || s.netState == 5;
       overlay = _centerMsg(_netLine(s),
           icon: Icons.link_off, onReconnect: canReconnect ? _reconnect : null);
     }
