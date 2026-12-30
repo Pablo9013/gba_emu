@@ -357,10 +357,9 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
                 onPressed: _btJoinTap, child: const Text('Join over Bluetooth')),
           ],
           const SizedBox(height: 14),
-          TextButton(
-              onPressed: () => _open(TogetherMode.solo),
-              child: const Text('Solo (one phone, practice)')),
-          const SizedBox(height: 10),
+          // (The engine's solo mode — TogetherMode.solo / _startSolo — is kept for tests, but the
+          // menu entry was removed: with no partner the second console just idles, so there's
+          // nothing to actually practice against.)
           // Manual fallback: NSD/mDNS discovery doesn't cross a NATed virtual network
           // (e.g. an Android emulator's virtual adapter), so a joiner there needs to type
           // the host's LAN IP directly.
