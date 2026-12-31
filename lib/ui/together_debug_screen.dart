@@ -32,6 +32,16 @@ import 'wifi_discovery.dart';
 // Fixed port for Together debug sessions (distinct, debug-only).
 const int _togetherPort = 47900;
 
+// Fixed input delay (frames) for Bluetooth. MUST be a constant both peers share: the engine's
+// per-peer ADAPTIVE delay (inputDelay<=0) each measures its own RTT and computes
+// D=round(RTT/16.7)+1 — fine on Wi-Fi (RTT ~4ms → both get D=1), but on Bluetooth (median
+// ~30ms, p95 ~90ms, jittery) the two phones' RTT medians can land on opposite sides of a
+// rounding boundary and pick DIFFERENT D, which misaligns the input streams and desyncs
+// immediately (reproduced on two real phones: Wi-Fi in-sync, BT desync-on-connect). A fixed
+// shared D removes the mismatch; 4 covers BT's higher latency with few stalls, and the extra
+// ~3 frames of self-latency are invisible for a menu-paced trade/battle.
+const int _btInputDelay = 4;
+
 enum TogetherMode { solo, host, join, btHost, btJoin }
 
 bool _isBt(TogetherMode m) => m == TogetherMode.btHost || m == TogetherMode.btJoin;
@@ -256,19 +266,29 @@ class _TogetherLauncherState extends State<TogetherLauncher> {
                       SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
                       SizedBox(width: 10),
                       Text('Searching for devices…'),
-                    ])),
-              for (final d in devices)
-                ListTile(
-                  leading: Icon(d.paired ? Icons.bluetooth_connected : Icons.bluetooth),
-                  title: Text(d.name.isEmpty ? d.address : d.name),
-                  subtitle: Text(d.paired ? 'paired' : d.address),
-                  onTap: () async {
-                    await discSub?.cancel();
-                    await _bt!.stopDiscovery();
-                    if (ctx.mounted) Navigator.pop(ctx);
-                    await _btListen();
-                    await _bt!.join(d.address);
-                  },
+                    ]))
+              else
+                // Scroll the device list: paired + discovered can easily exceed the sheet height
+                // (overflowed on a real phone with a few paired BT devices).
+                Flexible(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final d in devices)
+                        ListTile(
+                          leading: Icon(d.paired ? Icons.bluetooth_connected : Icons.bluetooth),
+                          title: Text(d.name.isEmpty ? d.address : d.name),
+                          subtitle: Text(d.paired ? 'paired' : d.address),
+                          onTap: () async {
+                            await discSub?.cancel();
+                            await _bt!.stopDiscovery();
+                            if (ctx.mounted) Navigator.pop(ctx);
+                            await _btListen();
+                            await _bt!.join(d.address);
+                          },
+                        ),
+                    ],
+                  ),
                 ),
             ]),
           ),
@@ -531,7 +551,7 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     final saveB = sb.existsSync() ? sb.path : null;
     final s = TogetherSession.startNetBt(
         romA: _romA, saveA: saveA, romB: _romB, saveB: saveB,
-        role: host ? 0 : 1, name: host ? 'host' : 'join', inputDelay: 0);
+        role: host ? 0 : 1, name: host ? 'host' : 'join', inputDelay: _btInputDelay);
     if (s == null) {
       setState(() { _syncingSaves = false; _error = 'Together engine unavailable.'; });
       return;
