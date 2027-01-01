@@ -600,9 +600,19 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
       }
     } catch (e) {
       if (!mounted) return;
+      // A failure here is almost always the two phones not being able to reach each other over
+      // Wi-Fi — usually the router isolating its clients (guest / ISP Wi-Fi), which no app can work
+      // around. Show the two paths that DO work instead of a raw socket exception.
+      final msg = widget.mode == TogetherMode.host
+          ? 'Your friend couldn’t connect over Wi-Fi. This network may block phone-to-phone '
+              'connections. Try Bluetooth instead, or turn on this phone’s Wi-Fi hotspot and have '
+              'your friend join it.'
+          : 'Couldn’t reach the host over Wi-Fi. This network may block phone-to-phone '
+              'connections. Try Bluetooth instead, or have one phone turn on its Wi-Fi hotspot '
+              'and join that.';
       setState(() {
         _syncingSaves = false;
-        _error = 'Could not sync saves with the partner before starting: $e';
+        _error = msg;
       });
       return;
     }
