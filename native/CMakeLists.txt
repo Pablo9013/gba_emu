@@ -40,6 +40,12 @@ if(GBA_ENABLE_TOGETHER)
 	set(GBA_TOGETHER_SRC gba_together.c)
 endif()
 
+# Emit the native diagnostic logs (gba.netlink / gba.link / gba.audio / mGBA) to Android logcat.
+# OFF by default so RELEASE builds stay silent (no link-drop reasons etc. in logcat); the Gradle
+# debug buildType turns it ON. Only gates the Android __android_log_print path — desktop/test
+# builds always log to stderr regardless.
+option(GBA_DEBUG_LOG "Emit native diagnostic logs to Android logcat (debug builds only)" OFF)
+
 set(MGBA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mgba")
 if(NOT EXISTS "${MGBA_DIR}/CMakeLists.txt")
 	message(FATAL_ERROR "mGBA not found at ${MGBA_DIR}. Run: git submodule update --init --recursive")
@@ -92,6 +98,9 @@ if(GBA_ENABLE_ROLLBACK)
 endif()
 if(GBA_ENABLE_TOGETHER)
 	target_compile_definitions(gbabridge PRIVATE GBA_ENABLE_TOGETHER)
+endif()
+if(GBA_DEBUG_LOG)
+	target_compile_definitions(gbabridge PRIVATE GBA_DEBUG_LOG)
 endif()
 
 # pthreads for the emulation thread (no-op on Android, -pthread on Linux).

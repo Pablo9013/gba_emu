@@ -157,8 +157,10 @@ static void set_state(GbaNetLink* link, enum GbaNetState s) {
 // Marks the link terminally lost and wakes a host blocked in WaitAck.
 static void mark_lost(GbaNetLink* link, const char* reason) {
 #ifdef __ANDROID__
+#	ifdef GBA_DEBUG_LOG
 	__android_log_print(ANDROID_LOG_INFO, "gba.netlink",
 			"role=%d LOST: %s (state was %d)", link->role, reason, atomic_load(&link->state));
+#	endif
 #else
 	fprintf(stderr, "gba.netlink: role=%d LOST: %s\n", link->role, reason);
 #endif

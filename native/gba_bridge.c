@@ -251,7 +251,9 @@ static void bridgeLog(struct mLogger* logger, int category, enum mLogLevel level
 	char message[512];
 	vsnprintf(message, sizeof(message), format, args);
 #ifdef __ANDROID__
+#	ifdef GBA_DEBUG_LOG
 	__android_log_print(ANDROID_LOG_ERROR, "mGBA", "%s: %s", mLogCategoryName(category), message);
+#	endif
 #else
 	fprintf(stderr, "mGBA %s: %s\n", mLogCategoryName(category), message);
 #endif
@@ -708,9 +710,11 @@ static void linkRateLog(GbaEmu* emu) {
 	uint32_t dx = total - emu->linkLogXfers;
 	unsigned tpf100 = df ? (dx * 100u + df / 2) / df : 0; // transfers/frame x100
 #ifdef __ANDROID__
+#	ifdef GBA_DEBUG_LOG
 	__android_log_print(ANDROID_LOG_INFO, "gba.link",
 			"transfers/frame=%u.%02u (%uf window); cumulative multi=%u normal=%u",
 			tpf100 / 100, tpf100 % 100, df, multi, normal);
+#	endif
 #else
 	fprintf(stderr, "gba.link: transfers/frame=%u.%02u (%uf); multi=%u normal=%u\n",
 			tpf100 / 100, tpf100 % 100, df, multi, normal);
@@ -1375,9 +1379,11 @@ static void* emuThreadMain(void* arg) {
 		double ratio = coreRate ? (double) deviceRate / (double) coreRate : 0.0;
 		size_t ringCap = audio_backend_capacity(emu->audio);
 #ifdef __ANDROID__
+#	ifdef GBA_DEBUG_LOG
 		__android_log_print(ANDROID_LOG_INFO, "gba.audio",
 				"device=%dHz core=%uHz ratio=%.4f ringCap=%zuframes chunk=%dframes",
 				deviceRate, coreRate, ratio, ringCap, AUDIO_CHUNK_FRAMES);
+#	endif
 #else
 		fprintf(stderr, "gba.audio: device=%dHz core=%uHz ratio=%.4f "
 				"ringCap=%zuframes chunk=%dframes\n",

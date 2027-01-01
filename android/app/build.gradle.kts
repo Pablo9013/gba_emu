@@ -90,6 +90,15 @@ android {
                 signingConfigs.getByName("debug")
             }
         }
+        debug {
+            externalNativeBuild {
+                cmake {
+                    // Native diagnostic logs (gba.netlink / gba.link / gba.audio / mGBA) to logcat
+                    // in dev builds only; release stays silent. Merges with defaultConfig's args.
+                    arguments += "-DGBA_DEBUG_LOG=ON"
+                }
+            }
+        }
     }
 }
 
