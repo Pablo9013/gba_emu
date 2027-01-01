@@ -9,6 +9,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
@@ -53,6 +54,13 @@ class BluetoothLink(private val activity: Activity, messenger: io.flutter.plugin
     @Volatile private var pump: BluetoothLinkPump? = null
     @Volatile private var discovering = false
     private var discoveryReceiver: BroadcastReceiver? = null
+
+    // Only log connect/host failures in debuggable (dev) builds — release builds stay silent (and
+    // never emit the paired device's BT address to logcat). Uses the debuggable flag rather than
+    // BuildConfig.DEBUG, which Flutter's Android build doesn't generate by default.
+    private val logDebug: Boolean =
+        (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    private fun logBt(msg: String, e: Throwable) { if (logDebug) Log.e("gba.bt", msg, e) }
 
     init {
         MethodChannel(messenger, METHOD_CHANNEL).setMethodCallHandler { call, result ->
@@ -163,7 +171,7 @@ class BluetoothLink(private val activity: Activity, messenger: io.flutter.plugin
                 sock.outputStream.flush()
                 emit(mapOf("event" to "connected", "remote" to deviceName(sock.remoteDevice), "code" to code))
             } catch (e: Exception) {
-                Log.e("gba.bt", "host failed", e)
+                logBt("host failed", e)
                 emit(err(e.message ?: "host failed"))
             }
         }, "gba-bt-host")
@@ -212,7 +220,7 @@ class BluetoothLink(private val activity: Activity, messenger: io.flutter.plugin
                     return@Thread
                 } catch (e: Exception) {
                     lastErr = e
-                    Log.e("gba.bt", "join connect attempt $attempt to $address failed", e)
+                    logBt("join connect attempt $attempt to $address failed", e)
                     try { sock?.close() } catch (_: Exception) {}
                     try { Thread.sleep(500) } catch (_: InterruptedException) { return@Thread }
                 }
