@@ -1,4 +1,4 @@
-// The v0.6 "Playful" theme: dark/light modes crossed with four accent colours.
+// The v0.6 "Playful" theme: dark/light modes crossed with five accent colours.
 //
 // Everything visual flows from two settings — [AppThemeMode] and [Accent] —
 // through [buildTheme]. Colours that Material's [ColorScheme] doesn't model
@@ -9,7 +9,7 @@
 
 import 'package:flutter/material.dart';
 
-/// The four brand accents. [main] is the fill (black always reads on it);
+/// The five brand accents. [main] is the fill (black always reads on it);
 /// [tint] is a soft wash (B button, chips); [deep] is the accent as *text* on a
 /// light background (never use [main] as text on light).
 enum Accent {
