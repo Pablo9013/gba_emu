@@ -481,18 +481,21 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
   String get _romA => widget.gameA.rom.path;
   String get _romB => widget.sameGame ? widget.gameA.rom.path : widget.gameB.rom.path;
 
-  // Save file for each console. Different-game: each game's own save. Same-game: ONE ROM but TWO
-  // saves — OUR real save goes in the console WE drive (host→A, join→B); the other console uses a
-  // partner-slot replica (".partner") that save-sync fills from the friend and which is never
-  // written back as our real save. This keeps each player's own progress intact.
+  // Save file for each console. Each player DRIVES exactly one console (host/solo → A, join → B),
+  // and only that console's save is really theirs. The OTHER console belongs to the partner: it's
+  // filled by save-sync from the friend's authoritative copy, so it must NOT be written into our own
+  // real save for that game — otherwise joining would clobber our own progress in the game we're not
+  // driving (bug: the joiner's real FireRed save was overwritten by the host's at connect, so it
+  // looked like the .sav never loaded). So the non-driven console reads/writes a throwaway
+  // "<save>.partner" replica instead of the real file. This applies to BOTH same-game (one ROM, two
+  // saves) and cross-version (two ROMs). Solo owns both consoles, so it uses the real saves.
   File _consoleSave(int console) {
-    if (!widget.sameGame) {
-      return console == 0 ? widget.gameA.save : widget.gameB.save;
-    }
-    final real = widget.gameA.save;
-    final partner = File('${real.path}.partner');
-    // host (and solo) drive A; join drives B.
-    return (console == 0) == _host ? real : partner;
+    final real = widget.sameGame
+        ? widget.gameA.save
+        : (console == 0 ? widget.gameA.save : widget.gameB.save);
+    if (!_networked) return real; // solo: one phone owns both consoles
+    final drivesThis = (console == 0) == _host; // host/solo drive A, join drives B
+    return drivesThis ? real : File('${real.path}.partner');
   }
 
   @override
@@ -536,10 +539,11 @@ class _TogetherDebugScreenState extends State<TogetherDebugScreen>
     final host = widget.mode == TogetherMode.btHost;
     final sa = _consoleSave(0), sb = _consoleSave(1);
     try {
-      await bt.exchangeSaves(
-          isHost: host,
-          saveA: sa.existsSync() ? sa.path : null,
-          saveB: sb.existsSync() ? sb.path : null);
+      // Pass the paths unconditionally (not existsSync-gated): the RECEIVING side needs a valid
+      // path to write the partner's save into even when the target (e.g. a fresh ".partner" slot)
+      // doesn't exist yet. The send side handles a missing file as a zero-length save, and a
+      // zero-length receive deletes the local copy — so "start fresh" still propagates correctly.
+      await bt.exchangeSaves(isHost: host, saveA: sa.path, saveB: sb.path);
     } catch (e) {
       if (!mounted) return;
       setState(() { _syncingSaves = false; _error = 'Could not sync saves over Bluetooth: $e'; });
