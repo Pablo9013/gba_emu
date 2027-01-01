@@ -9,12 +9,17 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
 
 // BT2: connecting two phones over Bluetooth RFCOMM for link play. Mirrors the Wi-Fi
@@ -50,6 +55,13 @@ class BluetoothLink(private val activity: Activity, messenger: io.flutter.plugin
     @Volatile private var discovering = false
     private var discoveryReceiver: BroadcastReceiver? = null
 
+    // Only log connect/host failures in debuggable (dev) builds — release builds stay silent (and
+    // never emit the paired device's BT address to logcat). Uses the debuggable flag rather than
+    // BuildConfig.DEBUG, which Flutter's Android build doesn't generate by default.
+    private val logDebug: Boolean =
+        (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    private fun logBt(msg: String, e: Throwable) { if (logDebug) Log.e("gba.bt", msg, e) }
+
     init {
         MethodChannel(messenger, METHOD_CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
@@ -61,6 +73,8 @@ class BluetoothLink(private val activity: Activity, messenger: io.flutter.plugin
                 "stopDiscovery" -> { stopDiscovery(); result.success(null) }
                 "host" -> { startHost(call.argument<String>("code") ?: "0000"); result.success(null) }
                 "join" -> { startJoin(call.argument<String>("address")); result.success(null) }
+                "exchangeSaves" -> exchangeSaves(call.argument<Boolean>("isHost") ?: false,
+                    call.argument<String>("saveA"), call.argument<String>("saveB"), result)
                 "attach" -> { attach(call.argument<Long>("handle") ?: 0L); result.success(null) }
                 "stop" -> { stop(); result.success(null) }
                 else -> result.notImplemented()
@@ -144,8 +158,9 @@ class BluetoothLink(private val activity: Activity, messenger: io.flutter.plugin
         val a = adapter ?: run { emit(err("Bluetooth not available")); return }
         if (!a.isEnabled) { emit(err("Bluetooth is off")); return }
         if (!hasConnect()) { emit(err("Needs the Nearby devices permission")); return }
+        resetLinkState() // drop any leftover socket/server/pump from a previous role (role-swap reconnect)
         requestDiscoverable()
-        worker = Thread({
+        val th = Thread({
             try {
                 val srv = a.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID)
                 server = srv
@@ -155,8 +170,13 @@ class BluetoothLink(private val activity: Activity, messenger: io.flutter.plugin
                 sock.outputStream.write(code.toByteArray(Charsets.US_ASCII)) // send the session code
                 sock.outputStream.flush()
                 emit(mapOf("event" to "connected", "remote" to deviceName(sock.remoteDevice), "code" to code))
-            } catch (e: Exception) { emit(err(e.message ?: "host failed")) }
-        }, "gba-bt-host").also { it.start() }
+            } catch (e: Exception) {
+                logBt("host failed", e)
+                emit(err(e.message ?: "host failed"))
+            }
+        }, "gba-bt-host")
+        worker = th
+        th.start()
     }
 
     // Make this phone discoverable for ~2 min so an unpaired joiner can find it.
@@ -175,19 +195,99 @@ class BluetoothLink(private val activity: Activity, messenger: io.flutter.plugin
         if (address.isNullOrEmpty()) { emit(err("No device selected")); return }
         if (!hasConnect()) { emit(err("Needs the Nearby devices permission")); return }
         stopDiscovery()
-        worker = Thread({
+        resetLinkState() // drop any leftover socket/server/pump from a previous role (role-swap reconnect)
+        val th = Thread({
+            val dev = a.getRemoteDevice(address)
+            // Retry the connect: the host's accept() may not be listening yet right after a reconnect,
+            // and on a role swap (this phone was the host last session) Android can hand back a stale
+            // SDP/RFCOMM channel for the reverse-direction connect — a single attempt then fails and
+            // the joiner never gets the code. Each attempt makes a FRESH socket (a failed
+            // BluetoothSocket can't be reused) which re-runs SDP, so a retry picks up the right record.
+            var lastErr: Exception? = null
+            for (attempt in 0 until 6) {
+                if (Thread.currentThread() !== worker) return@Thread // superseded by a newer call / stop()
+                var sock: BluetoothSocket? = null
+                try {
+                    a.cancelDiscovery() // active discovery starves RFCOMM connects
+                    sock = dev.createRfcommSocketToServiceRecord(SERVICE_UUID)
+                    sock.connect() // triggers OS pairing if not yet bonded; blocks until connected
+                    socket = sock
+                    val buf = ByteArray(CODE_LEN)
+                    var off = 0
+                    while (off < CODE_LEN) { val n = sock.inputStream.read(buf, off, CODE_LEN - off); if (n < 0) break; off += n }
+                    val code = String(buf, 0, off, Charsets.US_ASCII)
+                    emit(mapOf("event" to "codeReceived", "remote" to deviceName(dev), "code" to code))
+                    return@Thread
+                } catch (e: Exception) {
+                    lastErr = e
+                    logBt("join connect attempt $attempt to $address failed", e)
+                    try { sock?.close() } catch (_: Exception) {}
+                    try { Thread.sleep(500) } catch (_: InterruptedException) { return@Thread }
+                }
+            }
+            emit(err(lastErr?.message ?: "connect failed"))
+        }, "gba-bt-join")
+        worker = th
+        th.start()
+    }
+
+    // Close any leftover socket/server/pump before starting a new host/join. stop() already does this
+    // on a clean teardown, but re-starting in the OTHER role reuses this one Kotlin object, so be
+    // defensive: a lingering server record or half-open socket from the previous role breaks the
+    // reverse-direction RFCOMM connect.
+    private fun resetLinkState() {
+        pump?.stop(); pump = null
+        try { server?.close() } catch (_: Exception) {}; server = null
+        try { socket?.close() } catch (_: Exception) {}; socket = null
+    }
+
+    // Save-sync over the held RFCOMM socket, BEFORE attach (Together needs both consoles' current
+    // saves equalized or the two phones desync — same exchange as together_save_sync.dart, but BT
+    // has no TCP so it runs here on the socket). Length-prefixed (4B big-endian) per file; 0 = no
+    // save (the receiver deletes its local copy so both start that console fresh). Fixed order:
+    // host sends A then receives B; join receives A then sends B. Runs on a worker; completes the
+    // method result when done. Must happen after the code exchange and before attach (sequential
+    // on the same stream, matched on both sides).
+    private fun exchangeSaves(isHost: Boolean, saveA: String?, saveB: String?, result: MethodChannel.Result) {
+        val sock = socket
+        if (sock == null) { result.error("no_socket", "not connected", null); return }
+        Thread({
             try {
-                val dev = a.getRemoteDevice(address)
-                val sock = dev.createRfcommSocketToServiceRecord(SERVICE_UUID)
-                sock.connect() // triggers OS pairing if not yet bonded; blocks until connected
-                socket = sock
-                val buf = ByteArray(CODE_LEN)
-                var off = 0
-                while (off < CODE_LEN) { val n = sock.inputStream.read(buf, off, CODE_LEN - off); if (n < 0) break; off += n }
-                val code = String(buf, 0, off, Charsets.US_ASCII)
-                emit(mapOf("event" to "codeReceived", "remote" to deviceName(dev), "code" to code))
-            } catch (e: Exception) { emit(err(e.message ?: "connect failed")) }
-        }, "gba-bt-join").also { it.start() }
+                if (isHost) { sendFile(sock, saveA); recvFile(sock, saveB) }
+                else { recvFile(sock, saveA); sendFile(sock, saveB) }
+                main.post { result.success(null) }
+            } catch (e: Exception) {
+                main.post { result.error("exchange_failed", e.message ?: "save sync failed", null) }
+            }
+        }, "gba-bt-savesync").start()
+    }
+
+    private fun sendFile(sock: BluetoothSocket, path: String?) {
+        val f = if (path != null) File(path) else null
+        val bytes = if (f != null && f.exists()) f.readBytes() else ByteArray(0)
+        val len = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(bytes.size).array()
+        sock.outputStream.write(len)
+        if (bytes.isNotEmpty()) sock.outputStream.write(bytes)
+        sock.outputStream.flush()
+    }
+
+    private fun recvFile(sock: BluetoothSocket, path: String?) {
+        val len = ByteBuffer.wrap(readN(sock, 4)).order(ByteOrder.BIG_ENDIAN).int
+        if (len < 0) throw java.io.IOException("bad save length")
+        if (len == 0) { if (path != null) File(path).delete(); return }
+        val data = readN(sock, len)
+        if (path != null) File(path).writeBytes(data)
+    }
+
+    private fun readN(sock: BluetoothSocket, n: Int): ByteArray {
+        val buf = ByteArray(n)
+        var off = 0
+        while (off < n) {
+            val r = sock.inputStream.read(buf, off, n - off)
+            if (r < 0) throw java.io.IOException("socket closed before all bytes arrived")
+            off += r
+        }
+        return buf
     }
 
     // Dart created the native link and gives us the ByteTransport handle: start pumping

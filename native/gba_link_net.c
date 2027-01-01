@@ -40,7 +40,15 @@ struct OutMsg {
 	uint64_t hash;  // RBHASH: committed I/O-history hash (§13 rollback desync tripwire)
 };
 
-#define OUTBOX_CAP 64
+// Together (§17) streams one RBWORD (per-frame input) through here every emulated frame. A
+// dropped word is permanently lost — there is no retry for this channel — so the two peers'
+// simulations silently diverge from that exact frame with no error raised (found 2026-12-18:
+// the old 64-slot cap could fill during nothing worse than a brief real-world network hiccup,
+// ~1 second of backlog at 60fps). Sized generously enough that only a sustained outage could
+// ever fill it — and a sustained outage is already caught explicitly by the 5s liveness
+// timeout before this buffer could matter. See outbox_push: a genuine overflow now marks the
+// link LOST (explicit failure) instead of silently dropping the message.
+#define OUTBOX_CAP 4096
 #define INBOX_CAP 64      // guest: pending incoming TRANSFERs
 #define RECV_CAP 4096
 #define NAME_CAP 256
@@ -149,8 +157,10 @@ static void set_state(GbaNetLink* link, enum GbaNetState s) {
 // Marks the link terminally lost and wakes a host blocked in WaitAck.
 static void mark_lost(GbaNetLink* link, const char* reason) {
 #ifdef __ANDROID__
+#	ifdef GBA_DEBUG_LOG
 	__android_log_print(ANDROID_LOG_INFO, "gba.netlink",
 			"role=%d LOST: %s (state was %d)", link->role, reason, atomic_load(&link->state));
+#	endif
 #else
 	fprintf(stderr, "gba.netlink: role=%d LOST: %s\n", link->role, reason);
 #endif
@@ -169,11 +179,17 @@ static void mark_lost(GbaNetLink* link, const char* reason) {
 static void outbox_push(GbaNetLink* link, const struct OutMsg* m) {
 	pthread_mutex_lock(&link->mtx);
 	int next = (link->outTail + 1) % OUTBOX_CAP;
-	if (next != link->outHead) { // drop silently if full (should never happen)
+	bool full = next == link->outHead;
+	if (!full) {
 		link->outbox[link->outTail] = *m;
 		link->outTail = next;
 	}
 	pthread_mutex_unlock(&link->mtx);
+	// Never silently drop: a full outbox after OUTBOX_CAP's generous sizing means the
+	// connection is genuinely broken (the net thread can't keep up / the socket is stuck), not
+	// a transient blip — treat it exactly like any other transport failure (explicit LOST),
+	// not a silently corrupted input stream.
+	if (full) { mark_lost(link, "outbox overflow (would have dropped a message)"); return; }
 	uint8_t b = 1;
 	ssize_t w = write(link->wake[1], &b, 1); // nudge the poll() loop
 	(void) w;
@@ -526,9 +542,16 @@ static bool handle_msg(GbaNetLink* link, const uint8_t* buf, size_t len) {
 	case GBA_NET_MSG_RBHASH: {
 		uint32_t frame = get_u32(buf + 1);
 		uint64_t hash = (uint64_t) get_u32(buf + 5) | ((uint64_t) get_u32(buf + 9) << 32);
+		// Publish the (frame, hash, seq) triple as a unit under the mutex. Without this, the
+		// reader (GbaNetLinkGetPeerHash) could tear across the three stores — e.g. read a new
+		// `hash` with an old `frame` — producing a FALSE desync. That was always a latent race,
+		// but it became able to kill a healthy session once a detected desync became a hard
+		// abort (gba_together_bridge, 2026-12-18). The reader takes the same mutex.
+		pthread_mutex_lock(&link->mtx);
 		atomic_store(&link->rbPeerHash, hash);
 		atomic_store(&link->rbPeerHashFrame, frame);
 		atomic_fetch_add(&link->rbPeerHashSeq, 1);
+		pthread_mutex_unlock(&link->mtx);
 		return true;
 	}
 	case GBA_NET_MSG_TRANSFER_ACK: {
@@ -573,6 +596,13 @@ static void set_nodelay(int fd) {
 }
 
 // Guest: connect to host:port. Returns a connected fd or -1.
+//
+// Retries for a few seconds (the host's own do_accept below polls, so it's always the one
+// waiting — a bare single attempt here spuriously fails the whole session if the guest's
+// connect() lands in the brief window before the host has gotten around to listen()ing, e.g.
+// right after a preceding handshake on another port, as Together's save-sync pre-phase does:
+// both peers finish that exchange at nearly the same instant and immediately proceed straight
+// to this connect/listen with no further user-driven delay to cover the race).
 static int do_connect(GbaNetLink* link) {
 	char portStr[16];
 	snprintf(portStr, sizeof(portStr), "%d", link->port);
@@ -582,13 +612,18 @@ static int do_connect(GbaNetLink* link) {
 		return -1;
 	}
 	int fd = -1;
-	for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
-		fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-		if (fd < 0) continue;
-		if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
-		close(fd);
-		fd = -1;
+	for (int attempt = 0; attempt < 50 && !atomic_load(&link->stopping); ++attempt) {
+		for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+			fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+			if (fd < 0) continue;
+			if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) goto connected;
+			close(fd);
+			fd = -1;
+		}
+		struct timespec w = { 0, 100000000L }; // 100ms
+		nanosleep(&w, NULL);
 	}
+connected:
 	freeaddrinfo(res);
 	if (fd >= 0) set_nodelay(fd);
 	return fd;
@@ -944,12 +979,18 @@ void GbaNetLinkSendHash(GbaNetLink* link, uint32_t frame, uint64_t hash) {
 // number that increments on each new hash (so the caller can tell when it changed).
 int GbaNetLinkGetPeerHash(const GbaNetLink* link, uint32_t* frame, uint64_t* hash, uint32_t* seq) {
 	GbaNetLink* l = (GbaNetLink*) link;
+	// Read the triple atomically as a unit (see the RBHASH handler) so frame/hash/seq are
+	// always from the SAME peer message — never a torn mix that reads as a false desync.
+	pthread_mutex_lock(&l->mtx);
 	uint32_t s = atomic_load(&l->rbPeerHashSeq);
-	if (s == 0) return 0;
-	if (frame) *frame = atomic_load(&l->rbPeerHashFrame);
-	if (hash) *hash = atomic_load(&l->rbPeerHash);
-	if (seq) *seq = s;
-	return 1;
+	bool have = s != 0;
+	if (have) {
+		if (frame) *frame = atomic_load(&l->rbPeerHashFrame);
+		if (hash) *hash = atomic_load(&l->rbPeerHash);
+		if (seq) *seq = s;
+	}
+	pthread_mutex_unlock(&l->mtx);
+	return have ? 1 : 0;
 }
 
 void GbaNetLinkAbortWaits(GbaNetLink* link) {
@@ -958,6 +999,14 @@ void GbaNetLinkAbortWaits(GbaNetLink* link) {
 	pthread_cond_broadcast(&link->ackCv);
 	pthread_cond_broadcast(&link->grantCv);
 	pthread_mutex_unlock(&link->mtx);
+}
+
+void GbaNetLinkPingStop(GbaNetLink* link) {
+	// Clear ping mode: the host's ACK handler won't fire the next ping and the
+	// guest won't echo further TRANSFERs. Any message already in flight is
+	// harmless (a stray ACK falls through to the unused ack path; a stray
+	// TRANSFER lands in the unused inbox).
+	atomic_store(&link->pingMode, false);
 }
 
 void GbaNetLinkPingStart(GbaNetLink* link) {

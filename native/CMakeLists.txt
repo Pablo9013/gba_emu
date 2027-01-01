@@ -28,6 +28,24 @@ if(GBA_BRIDGE_TESTS)
 	set(GBA_ENABLE_ROLLBACK ON)
 endif()
 
+# v2.2 "Together" input-layer netplay (docs §16-17): the engine (gba_together.c) is compiled
+# into libgbabridge ONLY when this is ON — OFF by default so release omits it. The bridge
+# wrapper (gba_together_bridge.c) is always compiled, but becomes FFI stubs when OFF so the
+# symbols still resolve. Desktop tests force it on.
+option(GBA_ENABLE_TOGETHER "Compile the v2.2 Together netplay engine (debug/test only)" OFF)
+if(GBA_BRIDGE_TESTS)
+	set(GBA_ENABLE_TOGETHER ON)
+endif()
+if(GBA_ENABLE_TOGETHER)
+	set(GBA_TOGETHER_SRC gba_together.c)
+endif()
+
+# Emit the native diagnostic logs (gba.netlink / gba.link / gba.audio / mGBA) to Android logcat.
+# OFF by default so RELEASE builds stay silent (no link-drop reasons etc. in logcat); the Gradle
+# debug buildType turns it ON. Only gates the Android __android_log_print path — desktop/test
+# builds always log to stderr regardless.
+option(GBA_DEBUG_LOG "Emit native diagnostic logs to Android logcat (debug builds only)" OFF)
+
 set(MGBA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mgba")
 if(NOT EXISTS "${MGBA_DIR}/CMakeLists.txt")
 	message(FATAL_ERROR "mGBA not found at ${MGBA_DIR}. Run: git submodule update --init --recursive")
@@ -67,7 +85,8 @@ if(ANDROID)
 	set(GBA_BT_SRC gba_bt_jni.c)
 endif()
 
-add_library(gbabridge SHARED gba_bridge.c rollback.c ${GBA_AUDIO_SRC} ${GBA_LINK_SRC} ${GBA_BT_SRC})
+add_library(gbabridge SHARED gba_bridge.c rollback.c gba_together_bridge.c
+	${GBA_AUDIO_SRC} ${GBA_LINK_SRC} ${GBA_BT_SRC} ${GBA_TOGETHER_SRC})
 target_include_directories(gbabridge PRIVATE
 	"${MGBA_DIR}/include"
 	"${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
@@ -76,6 +95,12 @@ target_link_libraries(gbabridge PRIVATE mgba)
 # Gate the shelved rollback run path at compile time (see the option above).
 if(GBA_ENABLE_ROLLBACK)
 	target_compile_definitions(gbabridge PRIVATE GBA_ROLLBACK_ENABLED)
+endif()
+if(GBA_ENABLE_TOGETHER)
+	target_compile_definitions(gbabridge PRIVATE GBA_ENABLE_TOGETHER)
+endif()
+if(GBA_DEBUG_LOG)
+	target_compile_definitions(gbabridge PRIVATE GBA_DEBUG_LOG)
 endif()
 
 # pthreads for the emulation thread (no-op on Android, -pthread on Linux).
@@ -150,6 +175,97 @@ if(GBA_BRIDGE_TESTS)
 		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
 	target_compile_definitions(net_rollback_test PRIVATE ${MGBA_DEFINES})
 	target_link_libraries(net_rollback_test PRIVATE mgba Threads::Threads)
+	# v2.2 Together netplay (spike/together-netplay): linked-pair snapshot/restore/resim
+	# bit-identical — the make-or-break run_linked_frame primitive. Direct mGBA core +
+	# lockstep API, threaded.
+	add_executable(together_test test/together_test.c)
+	target_include_directories(together_test PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(together_test PRIVATE ${MGBA_DEFINES})
+	# This test uses mGBA's lockstep COORDINATOR directly, which embeds a Mutex. Match
+	# mGBA's directory-scoped USE_PTHREADS / _GNU_SOURCE (not captured by the property
+	# above) or Mutex is 8B here vs 40B in libmgba — an ABI mismatch that corrupts the
+	# heap (see the gbabridge target's note).
+	if(NOT WIN32)
+		target_compile_definitions(together_test PRIVATE USE_PTHREADS)
+	endif()
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		target_compile_definitions(together_test PRIVATE _GNU_SOURCE)
+	endif()
+	target_link_libraries(together_test PRIVATE mgba Threads::Threads)
+	# Together steps 2+3: input rollback over run_linked_frame + two-peer gate.
+	add_executable(together_net_test test/together_net_test.c)
+	target_include_directories(together_net_test PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(together_net_test PRIVATE ${MGBA_DEFINES})
+	if(NOT WIN32)
+		target_compile_definitions(together_net_test PRIVATE USE_PTHREADS)
+	endif()
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		target_compile_definitions(together_net_test PRIVATE _GNU_SOURCE)
+	endif()
+	target_link_libraries(together_net_test PRIVATE mgba Threads::Threads)
+	# Together Phase I1: on-device perf benchmark (cross-compiled for arm64, run via adb).
+	add_executable(together_bench test/together_bench.c)
+	target_include_directories(together_bench PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(together_bench PRIVATE ${MGBA_DEFINES})
+	if(NOT WIN32)
+		target_compile_definitions(together_bench PRIVATE USE_PTHREADS)
+	endif()
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		target_compile_definitions(together_bench PRIVATE _GNU_SOURCE)
+	endif()
+	target_link_libraries(together_bench PRIVATE mgba Threads::Threads)
+	# Together Phase I1 final: two-peer P2P over TCP (real Wi-Fi), cross-peer bit-identical.
+	add_executable(together_p2p test/together_p2p.c)
+	target_include_directories(together_p2p PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(together_p2p PRIVATE ${MGBA_DEFINES})
+	if(NOT WIN32)
+		target_compile_definitions(together_p2p PRIVATE USE_PTHREADS)
+	endif()
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		target_compile_definitions(together_p2p PRIVATE _GNU_SOURCE)
+	endif()
+	target_link_libraries(together_p2p PRIVATE mgba Threads::Threads)
+	# I2.1: the production Together engine module + its two-peer desktop test.
+	add_executable(together_engine_test test/together_engine_test.c gba_together.c)
+	target_include_directories(together_engine_test PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(together_engine_test PRIVATE ${MGBA_DEFINES})
+	if(NOT WIN32)
+		target_compile_definitions(together_engine_test PRIVATE USE_PTHREADS)
+	endif()
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		target_compile_definitions(together_engine_test PRIVATE _GNU_SOURCE)
+	endif()
+	target_link_libraries(together_engine_test PRIVATE mgba Threads::Threads)
+	# Targeted regression (2026-12-18): the RTC wall-clock race found on a real two-device run.
+	add_executable(together_rtc_race_test test/together_rtc_race_test.c gba_together.c)
+	target_include_directories(together_rtc_race_test PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(together_rtc_race_test PRIVATE ${MGBA_DEFINES})
+	if(NOT WIN32)
+		target_compile_definitions(together_rtc_race_test PRIVATE USE_PTHREADS)
+	endif()
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		target_compile_definitions(together_rtc_race_test PRIVATE _GNU_SOURCE)
+	endif()
+	target_link_libraries(together_rtc_race_test PRIVATE mgba Threads::Threads)
+	# Regression (2026-12-18): a REAL two-different-ROM pair (every other test used one ROM
+	# for both slots), matching the live two-device scenario exactly.
+	add_executable(together_pair_test test/together_pair_test.c gba_together.c)
+	target_include_directories(together_pair_test PRIVATE
+		"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+	target_compile_definitions(together_pair_test PRIVATE ${MGBA_DEFINES})
+	if(NOT WIN32)
+		target_compile_definitions(together_pair_test PRIVATE USE_PTHREADS)
+	endif()
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		target_compile_definitions(together_pair_test PRIVATE _GNU_SOURCE)
+	endif()
+	target_link_libraries(together_pair_test PRIVATE mgba Threads::Threads)
 	if(NOT WIN32)
 		add_executable(net_link_test test/net_link_test.c)
 		target_link_libraries(net_link_test PRIVATE gbabridge Threads::Threads)
@@ -158,5 +274,28 @@ if(GBA_BRIDGE_TESTS)
 		# from libgbabridge); no mGBA dependency.
 		add_executable(bt_transport_test test/bt_transport_test.c gba_link_net.c)
 		target_link_libraries(bt_transport_test PRIVATE Threads::Threads)
+		# I2.3: the Together engine driven over the REAL Wi-Fi transport (GbaNetLink).
+		# Compiles both the engine and the transport directly (the transport's symbols
+		# aren't exported from libgbabridge). Sockets => POSIX only.
+		add_executable(together_net_engine_test test/together_net_engine_test.c gba_together.c gba_link_net.c)
+		target_include_directories(together_net_engine_test PRIVATE
+			"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+		target_compile_definitions(together_net_engine_test PRIVATE ${MGBA_DEFINES})
+		target_compile_definitions(together_net_engine_test PRIVATE USE_PTHREADS)
+		if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+			target_compile_definitions(together_net_engine_test PRIVATE _GNU_SOURCE)
+		endif()
+		target_link_libraries(together_net_engine_test PRIVATE mgba Threads::Threads)
+		# I2.3b: headless two-endpoint driver over the SHIPPING bridge path (start_net).
+		# Compiles the bridge + engine + transport directly with GBA_ENABLE_TOGETHER.
+		add_executable(together_bridge_p2p test/together_bridge_p2p.c
+			gba_together_bridge.c gba_together.c gba_link_net.c audio_null.c)
+		target_include_directories(together_bridge_p2p PRIVATE
+			"${MGBA_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/mgba/include")
+		target_compile_definitions(together_bridge_p2p PRIVATE ${MGBA_DEFINES} GBA_ENABLE_TOGETHER USE_PTHREADS)
+		if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+			target_compile_definitions(together_bridge_p2p PRIVATE _GNU_SOURCE)
+		endif()
+		target_link_libraries(together_bridge_p2p PRIVATE mgba Threads::Threads)
 	endif()
 endif()

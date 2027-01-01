@@ -179,6 +179,11 @@ int GbaNetLinkGetPeerHash(const GbaNetLink* link, uint32_t* frame, uint64_t* has
 // each side after the link is READY; it runs on the network thread until stop.
 void GbaNetLinkPingStart(GbaNetLink* link);
 
+// Stop the synthetic ping load (host stops firing the next ping; guest stops
+// echoing). Used by Together to measure RTT at session setup for the adaptive
+// input delay, then quiesce the ping traffic before the input stream runs.
+void GbaNetLinkPingStop(GbaNetLink* link);
+
 // RTT (ms) at percentile [pctX100] (5000 = median, 9500 = p95, 10000 = max) over
 // the recent sample window, or -1 if no samples yet. Cheap enough to poll.
 int GbaNetLinkRttPct(GbaNetLink* link, int pctX100);

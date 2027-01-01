@@ -1368,3 +1368,394 @@ Gates: Wi-Fi byte-identical (`net_link_test` 75/75), `flutter analyze` clean, `f
 test` 281, release APK builds. On-device checklist: ✅ full Bluetooth trade (§15.3); ✅ a
 Wi-Fi session still works (BT1 regression); remaining to tick on hardware — Bluetooth
 turned off mid-session shows a clean "Connection lost", and pairing from scratch.
+
+## 16. Input-layer "Together" netplay (the right layer) — v2.2 spike
+
+The three rollback NO-GOs (§13.9.1/.2/.3) and the fixed-delay NO-GO (§14) were **all at
+the serial layer** — trying to carry the GBA link *cable* (SIO words/timing) over the
+network. §13.9.3 pinned the wall: you cannot bootstrap a serial link over the network via
+speculation, because boot needs a synchronous cycle-exact handshake the network can't
+provide cheaply.
+
+**"Together" netplay moves to the input layer** — the approach real emulator netplay uses
+(RetroArch, Dolphin; prior art: ROCKNIX/armGBA "Together", MatyMeatBoy/GBANoCable,
+cartouche). The reframe:
+
+- **Each peer runs BOTH consoles locally**, joined by the **existing M1 local lockstep
+  cable** (`gba_link_local_create`) — full speed, no network cable, boots perfectly
+  because it's the proven in-process link.
+- Over the network we exchange **only per-frame controller inputs** for both players
+  (a few bytes/frame), never the cable traffic.
+- **GGPO-style rollback on the INPUT stream:** a small input delay `D`; predict the
+  partner's next input = **repeat-last** (buttons rarely change frame-to-frame → ~99%
+  hit vs the serial layer's unpredictable words); a ring of whole-session snapshots
+  (BOTH cores); on a mismatched late input, restore + **resim silently** (no draw/sound/
+  pace), present only the newest frame.
+- Both peers run the **identical** two-console lockstep from identical inputs, so their
+  simulations stay **bit-identical** (determinism proven for a single core, §12c; the
+  lockstep's own state is included in mGBA savestates, so the pair snapshots cleanly).
+
+**Why this dodges the §13.9.3 wall:** the cable never crosses the network and never boots
+over it — it boots locally at full speed on each peer. The network only keeps the two
+peers' *input* streams in step, and inputs are highly predictable. There is no coupled-
+over-network boot to fail.
+
+**Saves:** each peer simulates both consoles; because both peers are bit-identical, console
+A's save is the same on both machines. Player 1 keeps console A's save, player 2 keeps
+console B's — a real trade with persistent, per-console saves.
+
+**Snapshot budget** (prior art + §12d): ~740 KB per core per frame, ×2 cores, ×~32-frame
+ring; resim ~1.83 ms/core/frame. A few frames of rollback depth fit the 16.7 ms budget.
+
+### 16.1 `run_linked_frame` — single-threaded cooperative (corrected S2)
+
+**S1 thought this needed threads; S2 found it does not.** mGBA's lockstep does **not** block
+inside `runLoop`. When a core must wait for its partner, `GBASIOLockstepPlayerSleep` sets
+`cpu->nextEvent = 0` so `runLoop` *returns* promptly; the threaded frontend then parks in
+`user->sleep` only as a way to idle *after* `runLoop` has returned. So the pair can be driven
+**single-threaded and cooperatively**: run whichever core is awake; when it is put to sleep,
+its `runLoop` returns and we run the other. The coordinator's own invariant (`_verifyAwake`:
+never *all* players asleep) guarantees forward progress, and `user->sleep`/`wake` become
+trivial flag flips. Single-threaded ⇒ **fully deterministic**, no thread barrier, no
+deadlock, no quiescent-snapshot gymnastics — the pair is just a deterministic, snapshottable
+unit. `run_to(frames)` runs until both cores have advanced `frames`, allowing deterministic
+overshoot (running an awake core past its target to service a partner still behind — a pure
+function of the sim, so it reproduces exactly on a re-run).
+
+### 16.2 S1 gate (desktop) + status
+
+Gate: two coupled peers, each running both cores, over a simulated 0/20/50 ms RTT + jitter
+transport carrying only inputs, with forced input mispredicts → both peers bit-identical
+(state-hash compare), no hang, full speed; a real Pokémon trade completes and each side
+keeps its own console's save.
+
+### 16.3 S1 result (2026-12-11) — **GO on the approach; one primitive left to build**
+
+S1 established the design (§16) and verified, on this branch, that the **three components
+the approach composes already work**:
+
+| Component test | Result | What it proves for Together |
+|---|---|---|
+| `determinism_test` | **1/1** | single-core snapshot + resim is **bit-identical** (§12c) — the basis for cross-peer determinism and silent resim |
+| `rollback_test` | **11/11** | the **rollback ring** (snapshot → predict → resim on mismatch) reconstructs ground truth under maximal misprediction |
+| `link_test` | **12/12** | the **M1 local two-core lockstep** link trades GREEN at full speed, no network |
+
+So the pieces — deterministic snapshot/resim, the rollback ring, and the local two-console
+link — are each proven. Together netplay = composing them, with the network carrying only
+inputs. Unlike the serial-layer attempts, every sub-mechanism here already passes.
+
+**The one genuinely new integration** (and the honest remaining risk) is **snapshotting a
+*live* lockstep pair** so the rollback ring can restore + resim *both* cores together. The
+feasibility study (§16.1) showed this needs the `run_linked_frame` primitive built on the
+**threaded** lockstep (single-threaded cooperative driving is impossible — mGBA's lockstep
+blocks in `wait` and `runFrame` can't be suspended), and that the snapshot must be taken at
+a **quiescent** point (no transfer in flight) — a strict per-frame barrier is unsafe
+because the cable couples across frame boundaries. mGBA 0.11's lockstep carries a
+*serialized* state (it's part of the savestate), which is what makes the pair snapshot
+feasible; wiring that into a deadlock-free quiescent-snapshot barrier is the focused build.
+
+**Verdict: GO on the approach — it is the right layer and sidesteps the §13.9.3 wall, and
+all composed components pass.** S1 did **not** build the full two-peer input-rollback gate;
+the feasibility work showed it hinges entirely on the `run_linked_frame` + quiescent-pair-
+snapshot primitive, which is a focused build of its own (next session), not a rush at the
+tail of S1. No gate result is claimed until that primitive exists and the two-peer
+bit-identical + trade test actually runs.
+
+### 16.4 S2 step 1 result (2026-12-11) — **PASS: the live pair snapshots/resims bit-identically**
+
+`native/test/together_test.c` builds `run_linked_frame` (single-threaded cooperative,
+§16.1) and proves the make-or-break claim: run the M1 lockstep pair to GREEN, snapshot
+**both** cores, run a window, restore both, re-run the same window → compare. Result,
+robust across warmup/window = {240/120, 180/300, 300/500, 240/60}:
+
+- Both cores reach GREEN (local lockstep cable works, no network).
+- **Game RAM (EWRAM+IWRAM) is bit-identical** on *both* cores after restore+resim — the
+  real desync oracle.
+- Both cores still GREEN after resim.
+
+**Key finding for steps 2–3:** the *raw savestate bytes* are **not** byte-idempotent across
+save→load→save — the lockstep's serialized block carries transient fields (pending-event
+timestamps / cycle offsets) that differ after a load-reconcile, even though game state is
+identical (the parent's full savestate happened to match; the child's differed only in those
+transient bytes). So the **cross-peer desync hash must be taken over game RAM (or a
+SIO-excluded state), not the raw savestate.** With that, the live pair is a clean rollback
+unit. **GO to step 2** (input-delay + predict + rollback over `run_linked_frame`).
+
+### 16.5 S2 steps 2+3 result (2026-12-14) — **PASS: input rollback + two-peer gate**
+
+Built the GGPO input-rollback layer over `run_linked_frame` and the two-peer gate.
+
+- **`keylink` test ROM** (`make_test_rom.py --link-keylink`): links like the `multi` ROM
+  (reaches GREEN) but folds `KEYINPUT` into an EWRAM accumulator each frame, so mispredicted
+  inputs actually diverge the sim — otherwise the input-rollback test is vacuous (the
+  strict/multi ROMs ignore the keypad).
+- **`native/test/together_net_test.c`**: each peer runs BOTH consoles on the local lockstep
+  cable; the network carries only per-frame inputs. Input delay `D`; predict partner input =
+  **repeat-last**; a ring of whole-pair snapshots; on a mismatched late input, restore +
+  **silently re-sim**. Desync oracle = EWRAM+IWRAM hash (§16.4).
+
+Gate, N=150 frames, scenarios {0 ms/0 %, 20 ms (D=1)/5 %, asymmetric D=1·D=3/20 %,
+50 ms (D=3)/50 %} — **all pass**:
+
+| Check | Result |
+|---|---|
+| peer0 committed == non-speculative reference | ✅ every frame |
+| peer1 committed == non-speculative reference | ✅ every frame |
+| two peers agree bit-identically (EWRAM+IWRAM) at every confirmed frame | ✅ |
+| no-correct control **diverges** (inputs genuinely affect the sim) | ✅ (non-vacuous) |
+| rollbacks scale with mispredict rate | 0 → 7/8 → 31/24 → **78/85** |
+| no hang, completes (~15 s for 4 scenarios × 150 frames × 4 runs each) | ✅ |
+
+Worst-case resim depth is `D` frames (≤3 here); at ~1.83 ms/frame resim (§12d) that is
+≤ ~5.5 ms, well inside the 16.7 ms budget — so full speed is feasible.
+
+**Verdict: Together netplay is a GO through the desktop gate.** Input-layer netplay — run
+both consoles locally on the real lockstep cable, sync only inputs, GGPO-rollback on the
+input stream — keeps two peers bit-identical under 0–50 ms delay and up to 50 % input
+misprediction, with no hang. This is the full-speed link the three serial-layer rollback
+attempts (§13.9) could never reach, because here the cable never crosses the network.
+
+**Remaining (not in this gate, on-device / real ROMs):** a real Pokémon trade completing
+between the two consoles with each side keeping its own console's save, and the Flutter/
+bridge integration (two in-process cores per device, input exchange over the existing
+Wi-Fi/Bluetooth transports). The desktop foundation — the deterministic snapshottable pair
+(§16.4) + correct input rollback over it (here) — is proven.
+
+### 16.6 Phase I1 on-device perf (2026-12-14, Galaxy A35) — **PASS (perf), + an mGBA lockstep bug found & worked around**
+
+`native/test/together_bench.c`, cross-compiled for arm64 (`native/bench_android/`) and run on
+the A35 via `adb shell`, models the production real-time loop: run BOTH cores one frame,
+snapshot the pair into the rollback ring, and on a late mispredicted input restore + silently
+re-sim. Remote input simulated locally (fixed delay D, mispredict rate) — isolates the CPU
+question with the `keylink` ROM (no commercial ROM).
+
+A35 results, 60 s (3583 frames) each:
+
+| scenario | avg ms | p99 ms | worst ms | frames > 16.7 ms | rollbacks | fps |
+|---|---|---|---|---|---|---|
+| baseline (2 cores + snapshot/frame, no rollback) | 1.09 | 1.31 | 1.50 | 0 | 0 | 59.7 |
+| light (D=1, 5 %) | 1.22 | 4.05 | 4.56 | 0 | 5 % | 59.7 |
+| mid (D=2, 20 %) | 1.89 | 5.47 | 5.96 | 0 | 20 % | 59.7 |
+| D=3, 15 % | 1.85 | 6.49 | 7.01 | 0 | 15 % | 59.7 |
+| **stress (D=3, 50 %)** | 3.93 | 7.56 | **8.28** | **0** | 50 % | 59.7 |
+
+**Perf verdict: GREEN.** Two cores + snapshot-every-frame + rollback resim sustain 59.7 fps on
+the A35 with large headroom — worst single frame 8.28 ms even at 50 % misprediction (half the
+16.7 ms budget), zero dropped frames over 60 s.
+
+**mGBA lockstep bug found (and worked around, no mGBA edit).** Under sustained rollback the
+app crashed (SEGV in `_enqueueEvent`, lockstep.c:887) after ~100+ cumulative save/loads:
+mGBA's lockstep (de)serialization **leaks one event from each player's free-list per
+save/load cycle**, draining it to NULL. Because the coordinator + player structs live at
+stable addresses for the session (events in `player->buffer[]`, all list pointers
+intra-player), the fix is to **raw-snapshot/restore the live lockstep state ourselves**
+(`LockRaw`: memcpy the coordinator + both player structs) and overwrite mGBA's lossy
+deserialize after every core load. Verified: ASan-clean, and 60 s @ 50 % (1811 rollbacks) no
+longer crashes. **The production Together engine will need this same workaround.**
+
+**Caveats / not yet done (Phase I1 remainder + I2):**
+- `keylink` is a trivial ROM, so this measures the **rollback/snapshot machinery overhead**
+  (~1–8 ms), *not* the 2×-real-game CPU. A real GBA game doubles the emulation cost; with the
+  machinery overhead small, real-game feasibility is likely but must be confirmed with a real
+  ROM (I2).
+- The **two-phone Wi-Fi input exchange + bit-identical-over-60 s-at-real-RTT** was not run
+  here (single-device perf harness). Cross-peer bit-identity is already proven on desktop
+  (§16.5); wiring the input exchange over the existing Wi-Fi transport is the next I1 step.
+
+### 16.7 Phase I1 with a REAL game (2026-12-14, A35, Pokémon FireRed)
+
+Re-ran the on-device perf harness (`together_bench`) with a real 16 MB Pokémon FireRed ROM
+(supplied on-device, not committed) instead of the trivial `keylink` — so the 2×-real-game
+CPU is now in the measurement. A35, 60 s (3583 frames) each:
+
+| scenario | avg ms | worst ms | frames > 16.7 ms | rollbacks |
+|---|---|---|---|---|
+| baseline: 2 real cores + snapshot/frame, no rollback | 3.72 | 7.63 | **0 %** | 0 |
+| light (D=1, 5 %) | 3.64 | 14.15 | **0 %** | 5 % |
+| mid (D=2, 20 %) | 5.26 | 18.16 | 0.3 % | 20 % |
+| D=3, 15 % | 5.52 | 23.77 | 11.3 % | 15 % |
+| stress (D=3, 50 %) | 10.58 | 24.10 | 36.9 % | 50 % |
+
+**The 2×-CPU worry is a non-issue:** two real FireRed cores + a full-pair snapshot every
+frame run in **~3.7 ms** (≈22 % of the 16.7 ms budget), 0 frames over budget. The headroom
+the keylink measurement implied holds for a real game.
+
+**The real cost is rollback depth.** A rollback re-sims `D+1` frames in one display frame, and
+for a real game each re-sim frame ≈ the ~3.7 ms per-frame cost, so worst-frame ≈ (D+1)×~4 ms:
+D=1 → ~8–14 ms (fits), D=2 → ~15–18 ms (0.3 % over), D=3 → ~20–24 ms (hitches). So the
+operating envelope is **low input delay**: at D=1–2 (which is what low-RTT local Wi-Fi needs),
+FireRed holds full speed with ~0 % dropped frames even at 15–20 % misprediction. D=3 (for
+higher RTT) hitches on ~11 % of frames — a tunable, not a wall (future: snapshot stride /
+cap re-sim depth / incremental snapshots).
+
+**Verdict (perf): GREEN for realistic conditions.** On the A35, Together with a real game
+sustains 59.7 fps at the input delays local Wi-Fi actually needs; the two-cores + rollback
+machinery fits with room to spare.
+
+**Bit-identical on-device (real ROM):** two independent `together_p2p` instances on the A35
+(real arm64 hardware, FireRed, exchanging per-frame inputs over a TCP socket, localhost
+~0.6 ms RTT) ran bit-identical — **40 cross-peer EWRAM+IWRAM hash checks, zero desync,
+BIT-IDENTICAL: YES**. This proves the full P2P engine on-device: input exchange + rollback +
+the lockstep event-leak workaround + cross-peer determinism, with a real game. (Perf there
+is ~2× a real session because both peers — 4 cores — share one phone; per-phone perf is
+§16.7's `together_bench`.) Bit-identity is RTT-independent (determinism; RTT only changes
+rollback frequency), so this holds at higher RTT too — the only leg not yet run on separate
+hardware is two distinct devices over real Wi-Fi (A35 ↔ a second device), pending a second
+phone or the emulator's adb port.
+
+**I1 status:** real-game 2×-CPU perf GREEN on the A35 (§16.7); on-device cross-peer
+bit-identity YES with a real game. Together netplay is validated on real hardware; the
+two-separate-devices-over-Wi-Fi confirmation is the last optional check before I2.
+
+### 16.8 Phase I1 COMPLETE — two devices, real Wi-Fi, real game (2026-12-16)
+
+Ran the final leg: **A35 (arm64) = host ↔ a second device (x86-64) = join**, over **real Wi-Fi**
+(same LAN, **measured RTT 3.6 ms**), both running Pokémon FireRed, exchanging only per-frame
+inputs over TCP, for **60 s (3583 frames)**:
+
+- **BIT-IDENTICAL: YES on both sides** — 120 cross-peer EWRAM+IWRAM hash checks, **zero
+  desync**. (The two ends are different CPU architectures, so this also demonstrates
+  **cross-architecture determinism** — strictly stronger than two identical phones.)
+- rollbacks ~7–8 % (from real Wi-Fi jitter), stalls handled, no hang.
+
+Note on the numbers: the `together_p2p` harness's per-frame work (host avg ~10 ms, worst
+~150 ms) is inflated by **in-loop instrumentation** — the every-30-frame full-RAM hash
+desync check (2 extra savestate loads + 2×288 KB hashes) and blocking network I/O are all
+timed inside the frame. That is a *measurement* cost, not production. Clean machinery perf is
+§16.7's `together_bench`: **two real cores + snapshot every frame ≈ 3.7 ms**, full speed at
+the input delays local Wi-Fi needs.
+
+**I1 verdict — both unknowns resolved on real hardware:**
+1. **Real-game 2× CPU on the A35:** GREEN — full speed at realistic delay (§16.7).
+2. **Two devices bit-identical over real Wi-Fi at real RTT:** YES (§16.8).
+
+Together netplay is validated end-to-end on real hardware. **Proceed to I2** (the real
+feature: session setup, both-ROMs-present check, per-console saves, the "Link together" UI,
+and a completed Pokémon trade), carrying forward the mGBA lockstep event-leak workaround
+(§16.6) in the production engine.
+
+## 17. v2.2 I2 — the real "Link together" feature (plan)
+
+I1 (§16) validated the approach on real hardware. I2 builds it into the app. Rules unchanged
+(never edit mGBA; gated OUT of release until it ships; the lockstep event-leak workaround
+§16.6 is mandatory in the engine).
+
+**Architecture / decisions (defaults, revisit as needed):**
+- **Driver:** the single-threaded cooperative two-core driver (§16.1) in one dedicated
+  "together" thread — NOT the per-GbaEmu threaded model. Each peer runs BOTH consoles; the
+  network carries only inputs.
+- **Transport:** reuse the existing **Wi-Fi link transport** for the input stream first
+  (Bluetooth later); inputs are a few bytes/frame. Discovery reuses the existing NSD flow.
+- **Input delay:** **adaptive from measured RTT** (D ≈ clamp(round(RTT/16.7)+1, 1, 4)) and
+  **cap the re-sim depth** — I1 showed worst-frame ≈ (D+1)×per-frame, fine at D≤2, hitches at
+  D=3.
+- **ROMs:** each phone must hold BOTH games (it runs both consoles). Session setup does a
+  **ROM-hash exchange** ("I have A; do you have B?") and errors clearly on mismatch.
+- **Saves:** **per-console** — after the session each player keeps their own console's save
+  (write-back the right console's battery save to the right player).
+- **Present/audio:** show + play **only the LOCAL console's COMMITTED frames**; resim is
+  silent (no draw/sound/pacing).
+
+**Milestones:**
+- **I2.1** — native Together engine as a bridge module (`gba_together.*`): two cores +
+  lockstep + input-rollback + workaround, driven by submitted inputs, exposing the local
+  console's committed video + per-console saves + a desync hash. Desktop-verified. Gated OFF
+  in release. ← **DONE (2026-12-16):** `gba_together.{c,h}` + `together_engine_test` — two
+  engine peers bit-identical at every confirmed frame under 5/20/50% mispredict + net lag
+  (keylink AND real FireRed), rollbacks exercised, no stalls; windowed inputs (unbounded
+  session); carries the lockstep workaround. Test-only (not in `gbabridge`) = out of release.
+- **I2.2** — on-device, ONE phone: engine in the app, local console video + real touch input,
+  a real game. ← **DONE (2026-12-17):** (a) threaded bridge wrapper `gba_together_bridge.c`
+  + FFI bindings `together_core.dart`, gated `GBA_ENABLE_TOGETHER` (stubs in release);
+  (b) Gradle passes `-DGBA_ENABLE_TOGETHER=ON` for debug only; (c) `TogetherDebugScreen`
+  renders the LOCAL console via a Ticker + `decodeImageFromPixels`. On the A35: real **FireRed**
+  boots in-app (intro → title screen), `head`/`confirmed` advance at **ui 60 fps, 0 rollbacks**
+  — full path native engine (2 cores + per-frame snapshot) → bridge → FFI → Flutter video,
+  solo-idle. The two-sided **completed trade** is naturally a two-phone test → I2.5.
+- **I2.3** — input exchange over the real Wi-Fi transport; two-phone session + the adaptive
+  delay. ← **DONE (2026-12-17):** (3a) `gba_together_session_start_net(role, host, port, name,
+  inputDelay)` runs the engine over the production `GbaNetLink` transport (inputs via its word
+  channel); adaptive `D = clamp(round(RTT/16.7)+1, 1, 4)` measured with the ping; each frame's
+  input is published exactly once (a stalled step is a no-op → no double-send/desync).
+  `together_net_engine_test`: two engines over a real loopback link bit-identical at 5/20/50%
+  mispredict, ASan-clean. (3b) Dart `TogetherSession.startNet` + a `TogetherLauncher`
+  (Solo/Host/Join) reusing NSD discovery; the bridge records RTT/delay/worst-frame + an in-band
+  committed-hash desync tripwire. Headless `together_bridge_p2p` drives the shipping path on
+  both ends — **A35 (arm64) host ↔ WSL (x86-64) join over REAL Wi-Fi, RTT 4 ms, 60 s:
+  BIT-IDENTICAL YES both sides** (74/72 hash checks, 0 desync, cross-arch), ~56 fps, D=1,
+  rollbacks ~13%. Note: the per-frame worst (~69 ms) is inflated by the in-loop desync hash
+  (2 savestate loads every 30 frames) + rollback coincidence — a tuning knob for I2.4/I2.5
+  (lower cadence / off the hot path); clean engine cost is ~3.7 ms (§16.7).
+- **I2.4** — "Link together" UI: transport choice, discovery, ROM-match check, per-console
+  save write-back. ← **Core DONE (2026-12-17):** ROM-match check — the HELLO name piggybacks
+  a whole-file hash of both ROMs; the net thread compares before building the engine, failing
+  clearly (`netState=4`) instead of silently diverging on mismatched copies. Per-console save
+  write-back — `gba_together_session_stop` writes the LOCAL console's battery save back to its
+  file once the engine thread has joined (networked: only the local player's own console;
+  solo: both). Verified on WSL loopback: correct-size FireRed/LeafGreen saves written, ROM
+  mismatch caught cleanly on both ends (no crash, engine never built), normal bit-identity
+  unaffected. Transport choice = Wi-Fi only (Together isn't wired to Bluetooth yet); discovery
+  reuses the existing NSD `TogetherLauncher` (Host/Join) from I2.3b. **Still debug-gated**, not
+  promoted to a non-debug menu entry — that promotion is a deliberate ship-time decision, not
+  done here.
+- **I2.5** — audio + polish + on-device two-phone **completed trade**, each side keeping its
+  save. ← **IN PROGRESS (2026-12-17):** first real two-device run through the shipping app
+  (A35 phone = Host/console A = FireRed, MuMu Player x86 = Join/console B = LeafGreen, real
+  Wi-Fi). First attempt desynced 100% of checks (72/72, then 45/45) — diagnosed as **divergent
+  starting SAVE data**: Together's per-device write-back (I2.4) had written a real save for the
+  Host's own console after an earlier aborted session, while the Join side's copy of that same
+  game was still the pristine import; since EACH device simulates BOTH consoles locally,
+  mismatched starting SRAM for either console is a real desync source distinct from a ROM
+  mismatch (which the I2.4 hash check does NOT catch — it only hashes the immutable ROM file,
+  never the mutable save). After a full clean slate on both devices (no save files for either
+  game on either side), the SAME two real app instances held zero desync for sustained real
+  play (head 3783, confirmed 3781, 112 hash checks, 0 desync, 0 rollbacks, ~60s, RTT 4ms,
+  D=1) through real navigation (title → new game → the controls tutorial). Confirms the engine
+  + transport + the real app's FFI/launcher path are correct; the problem was purely
+  environmental test-data hygiene.
+  **NEW REQUIRED WORK ITEM found by this test (not yet built):** a save-data sync step at
+  session start. Right now nothing synchronizes each device's local copy of "the other
+  console's" save before the engine starts; any real player will have real progress, so this
+  will reproduce every time without it. Needs: at connect (after the I2.4 ROM-match check,
+  before building the engine), each peer sends its own console's current save bytes to the
+  partner, who adopts them as the authoritative starting state for that console. The I2.4
+  write-back at session END is already correct (per-console, local-player-only) — this is the
+  missing START-of-session counterpart.
+  **Save-sync-at-connect BUILT and verified (same day):** `lib/emulator/together_save_sync.dart`
+  — a tiny one-shot exchange over its own socket (port+1, Dart-layer only, no changes to the
+  shared native transport), run before the engine starts; each peer sends its own console's
+  current save and adopts the partner's. Verified standalone (8/8 checks, desktop loopback).
+  **Live retry surfaced one more real bug:** a pre-existing race in `do_connect`
+  (gba_link_net.c) — the guest's connect() made exactly one attempt, no retry (unlike the
+  host's polling `do_accept`). Always present, but normally masked by the human delay between
+  tapping Join and the host starting to listen; the new save-sync pre-phase removed that
+  slack, so both peers now proceed straight from the exchange into the main link with no gap,
+  occasionally losing the race. **Fixed:** `do_connect` retries up to 50×100ms. General
+  transport robustness fix (benefits v2.0/BT too). After the fix: **A35 (host) + MuMu Player
+  (join) verified live, in sync** (head 2686/confirmed 2684, 76 checks, 0 desync, 0 rollbacks,
+  RTT 4ms) through the full save-sync → connect → render pipeline.
+  **Live extended play surfaced a third real bug: RTC wall-clock nondeterminism.** On a real
+  A35+MuMu run, real play (title → new game → Viridian City, Pokédex 2, playtime 1:25) stayed
+  in sync for a while, then desynced severely (662/682 checks, both devices showing Pokémon's
+  own "Communication error" screen) — user pinpointed it started "right after the intro, when
+  the game starts." Root cause confirmed in mGBA source: `gpio.c`'s `_rtcUpdateClock` falls
+  back to `time(0)` (the HOST's real wall clock) whenever no custom `mRTCSource` is registered
+  — which `gba_together.c` never did. FireRed/LeafGreen query the RTC chip right around when
+  the player gains control (day/night tint, berry growth, Day Care steps) — exactly the
+  observed trigger point. Two physically separate devices can never read bit-identical wall
+  clocks, so this is a structural nondeterminism source independent of the rollback engine
+  (already proven correct repeatedly). No desktop test ever caught it because every test
+  creates both peers in the SAME process microseconds apart — `time_t`'s 1-second resolution
+  means they almost always land on the same second by luck; two real devices, created minutes
+  apart with independently drifting clocks, never get that luck. **Fixed:** register a custom
+  `mRTCSource` on both consoles that always returns one fixed, compile-time-constant timestamp
+  — both peers agree on it without any exchange, since it's a literal constant in code both
+  sides run. `together_rtc_race_test` creates two peers 3 real seconds apart with real
+  FireRed to exercise the structural fix; full regression suite re-verified clean.
+  **Remaining for I2.5:** re-verify live with this fix (did not get to retest on-device before
+  session end); reach and complete an actual two-sided trade in-game (needs real progression,
+  not just the title/intro); confirm each phone keeps its own save after; audio. **Also
+  flagged, not yet built:** the engine detects severe desync (that's what the hash-check
+  counter is for) but doesn't act on it — it keeps simulating indefinitely even after
+  catastrophic divergence instead of stopping and surfacing a clear error. Worth adding before
+  ship so a future break fails fast and loud instead of quietly corrupting a long play session.

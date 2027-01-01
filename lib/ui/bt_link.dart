@@ -78,6 +78,16 @@ class BtLink {
   Future<void> join(String address) =>
       _android ? _method.invokeMethod('join', {'address': address}) : Future.value();
 
+  /// Save-sync over the connected RFCOMM socket, BEFORE attach (Together needs both consoles'
+  /// current saves equalized). [saveA]/[saveB] are file paths (may be missing = no save). Host
+  /// sends A then receives B; join the reverse. Completes when the exchange finishes.
+  Future<void> exchangeSaves(
+          {required bool isHost, String? saveA, String? saveB}) =>
+      _android
+          ? _method.invokeMethod('exchangeSaves',
+              {'isHost': isHost, 'saveA': saveA, 'saveB': saveB})
+          : Future.value();
+
   /// Start pumping the connected socket into the native link (ByteTransport handle).
   Future<void> attach(int handle) =>
       _android ? _method.invokeMethod('attach', {'handle': handle}) : Future.value();

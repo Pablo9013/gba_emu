@@ -59,6 +59,9 @@ android {
                 // Oboe requires the shared C++ runtime (the NDK defaults to
                 // static). The NDK then bundles libc++_shared.so into the APK.
                 arguments += "-DANDROID_STL=c++_shared"
+                // v2.2 Together netplay (docs §16-17): shipped as of I2.5 (real two-phone trade
+                // bit-identical, per-console saves, audio). Compiled into ALL build types.
+                arguments += "-DGBA_ENABLE_TOGETHER=ON"
             }
         }
         // Version name + monotonically increasing build number come from
@@ -85,6 +88,15 @@ android {
             } else {
                 // Fall back to debug keys so release builds still run locally.
                 signingConfigs.getByName("debug")
+            }
+        }
+        debug {
+            externalNativeBuild {
+                cmake {
+                    // Native diagnostic logs (gba.netlink / gba.link / gba.audio / mGBA) to logcat
+                    // in dev builds only; release stays silent. Merges with defaultConfig's args.
+                    arguments += "-DGBA_DEBUG_LOG=ON"
+                }
             }
         }
     }

@@ -18,6 +18,7 @@ import 'ui/controller_mapping_screen.dart';
 import 'ui/emulator_screen.dart';
 import 'ui/gamepad_layout.dart';
 import 'ui/linked_emulator_screen.dart';
+import 'ui/together_debug_screen.dart';
 import 'ui/relative_time.dart';
 import 'ui/settings_screen.dart';
 import 'ui/theme.dart';
@@ -477,24 +478,73 @@ class _LibraryScreenState extends State<LibraryScreen> {
       return;
     }
     final started = DateTime.now();
-    await Navigator.of(context).push(MaterialPageRoute<void>(
+    // The emulator screen returns a GameFiles when the player chose in-game "Play with a friend" —
+    // it exits the game so we can open Together for it here (clean handoff, no two live cores).
+    final linkWith = await Navigator.of(context).push<GameFiles>(MaterialPageRoute<GameFiles>(
       builder: (_) => EmulatorScreen(game: game, resume: resume),
     ));
     // Record the session: last-played = now, add elapsed to play time.
     await _library?.recordPlay(game, DateTime.now().difference(started));
     await widget.onReturnFromGame(); // pick up in-game setting changes
     await _refresh();
+    if (linkWith != null && mounted) await _playTogetherSameGame(linkWith);
   }
 
   // --- link cable (v2.0 M1) --------------------------------------------------
+
+  // Together with a friend using the SAME game on both phones (each player brings only their own
+  // copy). The engine runs two instances of the one ROM (console A = this player's save, console B
+  // = the partner's, synced at connect); full speed, Wi-Fi or Bluetooth. Loses cross-version
+  // trades, but needs only one game per player. (Cross-version = "Link with another game…".)
+  Future<void> _playTogetherSameGame(GameFiles game) async {
+    if (!mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => TogetherLauncher(gameA: game, gameB: game, sameGame: true),
+    ));
+    // A Together session writes the updated BATTERY save. Any auto-savestate is now stale (pre-
+    // session memory) and would both hide the change and overwrite it on the next in-game save —
+    // so invalidate it; the next launch boots fresh from the updated battery save.
+    try {
+      final auto = game.states.stateFile(SaveStateManager.autoSlot);
+      if (await auto.exists()) await auto.delete();
+    } catch (_) {/* best effort */}
+    await widget.onReturnFromGame();
+    await _refresh();
+  }
 
   Future<void> _playLinked(GameFiles a, GameFiles b) async {
     if (widget.linkLaunchOverride != null) {
       await widget.linkLaunchOverride!(a, b);
       return;
     }
+    // Choose how to link: "together" over Wi-Fi on two devices (v2.2 — trade/battle with a
+    // friend, each phone runs both games and syncs inputs), or the local two-games-on-one-phone
+    // link. Together is the headline option.
+    if (!mounted) return;
+    final mode = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Link play'),
+        content: Text(
+            'Link together — play on two devices (Wi-Fi or Bluetooth) to trade or battle with a '
+            'friend. Each phone runs both games; the host plays ${a.name}, the friend plays '
+            '${b.name}.\n\n'
+            'Same device — run both games here on one screen.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, 'local'),
+              child: const Text('Same device')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, 'together'),
+              child: const Text('Link together')),
+        ],
+      ),
+    );
+    if (mode == null || !mounted) return;
     await Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => LinkedEmulatorScreen(gameA: a, gameB: b),
+      builder: (_) => mode == 'together'
+          ? TogetherLauncher(gameA: a, gameB: b)
+          : LinkedEmulatorScreen(gameA: a, gameB: b),
     ));
     await widget.onReturnFromGame();
     await _refresh();
@@ -530,6 +580,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
       {required String title, GameFiles? exclude, String? note}) {
     final c = context.c;
     final choices = [for (final g in _games) if (g.id != exclude?.id) g];
+    // Only one possible pick (e.g. the second game of a two-game library): skip
+    // the sheet and return it directly — nothing to choose between.
+    if (choices.length == 1) return Future.value(choices.first);
     return showModalBottomSheet<GameFiles>(
       context: context,
       backgroundColor: c.surface,
@@ -564,7 +617,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
               ],
             ),
           ),
-          const SizedBox(height: 8),
+          // Reserve space for the Android nav bar: the inner SafeArea /
+          // viewPadding report a 0 bottom inset in this modal context, so without
+          // a fixed margin the last list item sits under the nav bar's touch
+          // zone and can't be tapped.
+          SizedBox(height: 56 + MediaQuery.of(context).viewPadding.bottom),
         ]),
       ),
     );
@@ -939,6 +996,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 _resume(game);
               case 'start':
                 _start(game);
+              case 'together':
+                _playTogetherSameGame(game);
               case 'link':
                 _linkTwoGames(first: game);
               case 'rename':
@@ -961,6 +1020,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   value: 'resume', child: _MenuRow(Icons.play_arrow_rounded, 'Resume')),
             const PopupMenuItem(
                 value: 'start', child: _MenuRow(Icons.flag_outlined, 'Start from title screen')),
+            const PopupMenuItem(
+                value: 'together',
+                child: _MenuRow(Icons.group_outlined, 'Play with a friend…')),
             if (_games.any((g) => g.id != game.id))
               const PopupMenuItem(
                   value: 'link', child: _MenuRow(Icons.cable, 'Link with another game…')),

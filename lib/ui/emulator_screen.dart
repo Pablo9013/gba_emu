@@ -499,23 +499,25 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                   ],
                 ),
               ),
-            if (_gbaCore != null)
+            if (_gbaCore != null && _netActive)
               ListTile(
-                leading: Icon(_netActive ? Icons.link_off : Icons.link),
-                title: Text(_netActive
-                    ? 'Link (${_transportLabel.toLowerCase()}): disconnect'
-                    : 'Link with a friend · Experimental'),
-                subtitle: Text(_netActive
-                    ? _netStatusText()
-                    : 'Play with another phone over Wi-Fi or Bluetooth. Experimental — '
-                        'runs slower than a local two-game link.'),
+                leading: const Icon(Icons.link_off),
+                title: Text('Link (${_transportLabel.toLowerCase()}): disconnect'),
+                subtitle: Text(_netStatusText()),
                 onTap: () {
                   Navigator.pop(context);
-                  if (_netActive) {
-                    _stopNetLink();
-                  } else {
-                    _openNetLink();
-                  }
+                  _stopNetLink();
+                },
+              ),
+            if (_gbaCore != null && !_netActive)
+              ListTile(
+                leading: const Icon(Icons.group_outlined),
+                title: const Text('Play with a friend'),
+                subtitle: const Text('Trade or battle with another phone running this same '
+                    'game, over Wi-Fi or Bluetooth — full speed.'),
+                onTap: () {
+                  Navigator.pop(context);
+                  _openTogether();
                 },
               ),
             // v2.1 rollback study tooling (debug). The trace toggle only makes
@@ -630,6 +632,20 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     );
   }
 
+  // Play with a friend via TOGETHER (input-layer netplay, full speed) using THIS game on both
+  // phones. We EXIT this single-game session rather than pausing it: a trade changes the battery
+  // save, and the paused core holds pre-trade state that must not resume (it would hide the change
+  // and overwrite it on its next save), and a live core would also double the audio. Returning the
+  // game to the library signals it to open Together for it (and invalidate the stale auto-save).
+  void _openTogether() {
+    Navigator.of(context).pop(widget.game);
+  }
+
+  // LEGACY: the old synchronous cable-over-net link (slow: ~27% Wi-Fi / ~5% BT). No longer reached
+  // from the UI — "Play with a friend" now routes to Together (_openTogether) instead. Kept for now
+  // (and the rollback-study trace tooling that hangs off a live link); safe to delete wholesale in a
+  // follow-up cleanup along with _openBtLink/_chooseLinkTransport/_beginNetSession/_startBtLink/etc.
+  // ignore: unused_element
   Future<void> _openNetLink() async {
     final wifi = await _chooseLinkTransport();
     if (wifi == null) return; // dismissed
